@@ -1,0 +1,62 @@
+﻿{
+  "name": "opencode-cheepinfra",
+  "version": "0.1.0",
+  "description": "OpenCode v2 plugin optimizing agentic coding workflows for cheepinfra Cloud TPU parallel batching and prefix KV-caching.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://cheepinfra.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jdominick05/opencode-cheepinfra.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jdominick05/opencode-cheepinfra/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "cheepinfra",
+    "tpu",
+    "moe",
+    "llm",
+    "swarm",
+    "prefix-cache"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "opencode-cheepinfra": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.6.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}

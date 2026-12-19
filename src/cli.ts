@@ -1,0 +1,305 @@
+#!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { CheepInfraClient, resolveConfig } from "./core/index.js";
+
+const PLUGIN_PACKAGE = "opencode-cheepinfra";
+const DEFAULT_BASE_URL = "https://api.cheepinfra.com/v1";
+const DEFAULT_API_KEY_ENV = "CHEEPINFRA_API_KEY";
+const VERSION = "0.1.0";
+
+export interface CliIo {
+  stdout: (text: string) => void;
+  stderr: (text: string) => void;
+  env: Record<string, string | undefined>;
+}
+
+interface ParsedArgs {
+  command?: string;
+  baseUrl?: string;
+  apiKeyEnv?: string;
+  configPath?: string;
+  global: boolean;
+  dryRun: boolean;
+  help: boolean;
+  version: boolean;
+}
+
+function parseArgs(argv: string[]): ParsedArgs {
+  const out: ParsedArgs = {
+    global: false,
+    dryRun: false,
+    help: false,
+    version: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      out.help = true;
+    } else if (arg === "--version" || arg === "-v") {
+      out.version = true;
+    } else if (arg === "--global" || arg === "-g") {
+      out.global = true;
+    } else if (arg === "--dry-run") {
+      out.dryRun = true;
+    } else if (arg === "--base-url" && i + 1 < argv.length) {
+      out.baseUrl = argv[++i];
+    } else if (arg.startsWith("--base-url=")) {
+      out.baseUrl = arg.slice("--base-url=".length);
+    } else if (arg === "--api-key-env" && i + 1 < argv.length) {
+      out.apiKeyEnv = argv[++i];
+    } else if (arg.startsWith("--api-key-env=")) {
+      out.apiKeyEnv = arg.slice("--api-key-env=".length);
+    } else if (arg === "--config" && i + 1 < argv.length) {
+      out.configPath = argv[++i];
+    } else if (arg.startsWith("--config=")) {
+      out.configPath = arg.slice("--config=".length);
+    } else if (!arg.startsWith("-") && !out.command) {
+      out.command = arg;
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return out;
+}
+
+function helpText(): string {
+  return [
+    "opencode-cheepinfra — opencode v2 plugin setup for cheepinfra Cloud TPU inference",
+    "",
+    "usage:",
+    "  opencode-cheepinfra init [--base-url <url>] [--api-key-env <ENV>] [--config <path> | --global] [--dry-run]",
+    "  opencode-cheepinfra doctor [--base-url <url>] [--api-key-env <ENV>]",
+    "  opencode-cheepinfra --help | --version",
+    "",
+    "defaults:",
+    `  --base-url     ${DEFAULT_BASE_URL}`,
+    `  --api-key-env  ${DEFAULT_API_KEY_ENV}`,
+    "  --config       ./opencode.json (--global uses ~/.config/opencode/opencode.json)",
+    "",
+  ].join("\n");
+}
+
+function mergePluginEntry(
+  plugins: unknown,
+  options?: { baseUrl?: string; apiKeyEnv?: string },
+): unknown[] {
+  const list = Array.isArray(plugins) ? [...plugins] : [];
+  const hasCustomOpts =
+    (options?.baseUrl && options.baseUrl !== DEFAULT_BASE_URL) ||
+    (options?.apiKeyEnv && options.apiKeyEnv !== DEFAULT_API_KEY_ENV);
+  const desiredEntry = hasCustomOpts
+    ? {
+        package: PLUGIN_PACKAGE,
+        options: {
+          ...(options?.baseUrl ? { baseUrl: options.baseUrl } : {}),
+          ...(options?.apiKeyEnv ? { apiKeyEnv: options.apiKeyEnv } : {}),
+        },
+      }
+    : PLUGIN_PACKAGE;
+
+  const existingIdx = list.findIndex((item) => {
+    if (typeof item === "string") return item === PLUGIN_PACKAGE;
+    if (item && typeof item === "object") {
+      return (item as Record<string, unknown>).package === PLUGIN_PACKAGE;
+    }
+    return false;
+  });
+
+  if (existingIdx >= 0) {
+    if (hasCustomOpts) {
+      const prev = list[existingIdx];
+      const prevOpts =
+        prev && typeof prev === "object" && typeof (prev as Record<string, unknown>).options === "object"
+          ? ((prev as Record<string, unknown>).options as Record<string, unknown>)
+          : {};
+      list[existingIdx] = {
+        package: PLUGIN_PACKAGE,
+        options: {
+          ...prevOpts,
+          ...(options?.baseUrl ? { baseUrl: options.baseUrl } : {}),
+          ...(options?.apiKeyEnv ? { apiKeyEnv: options.apiKeyEnv } : {}),
+        },
+      };
+    }
+  } else {
+    list.push(desiredEntry);
+  }
+  return list;
+}
+
+async function runInit(args: ParsedArgs, io: CliIo): Promise<number> {
+  const baseUrl = (args.baseUrl ?? io.env.CHEEPINFRA_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const apiKeyEnv = (args.apiKeyEnv ?? DEFAULT_API_KEY_ENV).trim() || DEFAULT_API_KEY_ENV;
+  const targetPath = args.configPath
+    ? path.resolve(args.configPath)
+    : args.global
+      ? path.join(os.homedir(), ".config", "opencode", "opencode.json")
+      : path.resolve("opencode.json");
+
+  let existing: Record<string, unknown> = {};
+  let existed = false;
+  try {
+    const raw = await readFile(targetPath, "utf8");
+    existed = true;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`Existing config at ${targetPath} must be a JSON object.`);
+    }
+    existing = parsed as Record<string, unknown>;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  const nextPlugins = mergePluginEntry(existing.plugins, { baseUrl, apiKeyEnv });
+  const prevProviders =
+    existing.providers && typeof existing.providers === "object" && !Array.isArray(existing.providers)
+      ? ({ ...(existing.providers as Record<string, unknown>) } as Record<string, unknown>)
+      : {};
+  const prevCheep =
+    prevProviders.cheepinfra &&
+    typeof prevProviders.cheepinfra === "object" &&
+    !Array.isArray(prevProviders.cheepinfra)
+      ? (prevProviders.cheepinfra as Record<string, unknown>)
+      : {};
+  const prevSettings =
+    prevCheep.settings && typeof prevCheep.settings === "object" && !Array.isArray(prevCheep.settings)
+      ? (prevCheep.settings as Record<string, unknown>)
+      : {};
+  const prevHeaders =
+    prevCheep.headers && typeof prevCheep.headers === "object" && !Array.isArray(prevCheep.headers)
+      ? (prevCheep.headers as Record<string, unknown>)
+      : {};
+
+  prevProviders.cheepinfra = {
+    ...prevCheep,
+    name: "cheepinfra",
+    package: "@opencode/ai/providers/openai-compatible",
+    env: [apiKeyEnv],
+    settings: {
+      ...prevSettings,
+      baseURL: baseUrl,
+    },
+    headers: {
+      ...prevHeaders,
+      "x-cheepinfra-client": "opencode-plugin",
+    },
+  };
+
+  const merged: Record<string, unknown> = {
+    ...existing,
+    plugins: nextPlugins,
+    providers: prevProviders,
+  };
+  const serialized = `${JSON.stringify(merged, null, 2)}\n`;
+
+  if (args.dryRun) {
+    io.stdout(`# dry-run: would ${existed ? "update" : "create"} ${targetPath}\n${serialized}`);
+    return 0;
+  }
+
+  await mkdir(path.dirname(targetPath), { recursive: true });
+  await writeFile(targetPath, serialized, "utf8");
+  io.stdout(`${existed ? "Updated" : "Created"} ${targetPath} for cheepinfra (${baseUrl}).\n`);
+  return 0;
+}
+
+async function runDoctor(args: ParsedArgs, io: CliIo): Promise<number> {
+  const apiKeyEnv = (args.apiKeyEnv ?? DEFAULT_API_KEY_ENV).trim() || DEFAULT_API_KEY_ENV;
+  const cfg = resolveConfig(
+    {
+      ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
+      apiKeyEnv,
+    },
+    io.env,
+  );
+  const client = new CheepInfraClient(cfg);
+
+  try {
+    const models = await client.discoverModels({ force: true });
+    io.stdout(`cheepinfra doctor: ok\n`);
+    io.stdout(`endpoint: ${cfg.baseUrl}\n`);
+    io.stdout(`api key env: ${cfg.apiKeyEnv} (${cfg.apiKey ? "set" : "unset"})\n`);
+    io.stdout(`models discovered: ${models.length}\n`);
+    if (models.length > 0) {
+      io.stdout("\n");
+      io.stdout("model\tstatus\tefforts\tmax_parallel\toptimal_batches\tcontext\n");
+      for (const m of models) {
+        io.stdout(
+          `${m.id}\t${m.status}\t${m.effortLevels.join(",")}\t${m.swarm.maxParallelAgents}\t[${m.swarm.optimalBatchSizes.join(",")}]\t${m.contextWindow}\n`,
+        );
+      }
+    }
+    return 0;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    io.stderr(`cheepinfra doctor: failed (${cfg.baseUrl}): ${msg}\n`);
+    return 1;
+  }
+}
+
+export async function runCli(
+  argv: string[],
+  customIo?: Partial<CliIo>,
+): Promise<number> {
+  const io: CliIo = {
+    stdout: customIo?.stdout ?? ((text) => process.stdout.write(text)),
+    stderr: customIo?.stderr ?? ((text) => process.stderr.write(text)),
+    env: customIo?.env ?? process.env,
+  };
+
+  let args: ParsedArgs;
+  try {
+    args = parseArgs(argv);
+  } catch (err) {
+    io.stderr(`${err instanceof Error ? err.message : String(err)}\n\n${helpText()}`);
+    return 1;
+  }
+
+  if (args.version) {
+    io.stdout(`${VERSION}\n`);
+    return 0;
+  }
+  if (args.help || !args.command) {
+    io.stdout(helpText());
+    return 0;
+  }
+
+  try {
+    if (args.command === "init") {
+      return await runInit(args, io);
+    }
+    if (args.command === "doctor") {
+      return await runDoctor(args, io);
+    }
+    io.stderr(`Unknown command: ${args.command}\n\n${helpText()}`);
+    return 1;
+  } catch (err) {
+    io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
+function resolveRealPath(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+const isMain =
+  typeof process.argv[1] === "string" &&
+  resolveRealPath(process.argv[1]) === resolveRealPath(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  runCli(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
+}
