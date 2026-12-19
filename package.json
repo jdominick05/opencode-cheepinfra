@@ -44,6 +44,7 @@
   },
   "files": [
     "dist",
+    "index.ts",
     "README.md",
     "LICENSE"
   ],
