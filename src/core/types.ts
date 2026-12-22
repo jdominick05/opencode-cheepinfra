@@ -5,6 +5,18 @@ export type SwarmRole = "coordinator" | "worker" | "verifier" | "solo";
 export type PrefixBarrierMode = "coalesce" | "warm" | "none";
 export type CacheStatus = "hit" | "partial" | "miss" | "coalesced";
 
+export interface CheepInfraStreamMeta {
+  stragglerBoosted?: boolean;
+  coalescedWaitMs?: number;
+  cacheStatus?: CacheStatus;
+  prefixAlignedTokens?: number;
+  prefixUnalignedTokens?: number;
+  queueDepth?: number;
+  batchSize?: number;
+  physicalBatchOccupancy?: number;
+  compiledBatchBucket?: number;
+}
+
 export interface ModelPrefixCacheInfo {
   pageSizeTokens?: number;
   minPrefixTokens?: number;
@@ -121,6 +133,12 @@ export interface SwarmTaskResult {
   coalescedWaitMs?: number;
   pinGrantedS?: number;
   affinityToken?: string;
+  stragglerBoosted?: boolean;
+  prefixAlignedTokens?: number;
+  prefixUnalignedTokens?: number;
+  queueDepth?: number;
+  physicalBatchOccupancy?: number;
+  compiledBatchBucket?: number;
 }
 
 export interface SwarmProgressUpdate {
@@ -152,12 +170,18 @@ export interface SwarmRunOptions {
 
 export interface SwarmRunResult {
   runId: string;
+  executionPath: "runParallelSwarm" | "runSwarmWaves";
   swarmId?: string;
   barrierMode?: PrefixBarrierMode;
   affinityToken?: string;
   model: string;
   effort?: string;
   batchSize: number;
+  requestedConcurrency: number;
+  peakSimultaneousAgents: number;
+  peakServerBatchSize?: number;
+  peakPhysicalBatchOccupancy?: number;
+  avgPhysicalBatchOccupancy?: number;
   effectiveWaveSize?: number;
   waveCount?: number;
   cacheKey: string;
@@ -241,6 +265,7 @@ export interface SwarmWaveTurnSummary {
   turn: number;
   waveId: string;
   activeWorkers: number;
+  peakSimultaneousAgents?: number;
   toolCallsExecuted: number;
   toolBarrierMs: number;
   barrierMs?: number;
@@ -257,10 +282,16 @@ export interface SwarmWaveWorkerResult extends Omit<SwarmTaskResult, "status"> {
 
 export interface SwarmWaveRunResult {
   runId: string;
+  executionPath: "runParallelSwarm" | "runSwarmWaves";
   swarmId: string;
   model: string;
   effort?: string;
   batchSize: number;
+  requestedConcurrency: number;
+  peakSimultaneousAgents: number;
+  peakServerBatchSize?: number;
+  peakPhysicalBatchOccupancy?: number;
+  avgPhysicalBatchOccupancy?: number;
   cacheKey: string;
   barrierMode: PrefixBarrierMode;
   affinityToken?: string;
@@ -283,7 +314,19 @@ export interface SessionTelemetrySnapshot {
   totalRequests: number;
   swarmRuns: number;
   totalSubagents: number;
+  requestedConcurrency: { peak: number; last: number };
+  actualSimultaneousExecution: { peak: number; last: number };
+  serverReportedBatchSize: { peak: number | null; last: number | null };
+  physicalBatchOccupancy: {
+    peak: number | null;
+    last: number | null;
+    avg: number | null;
+    samples: number;
+    lastBucket: number | null;
+  };
+  /** Backward-compatible alias strictly reflecting serverReportedBatchSize.peak ?? 0. */
   peakBatchSize: number;
+  /** Backward-compatible alias strictly reflecting serverReportedBatchSize.last ?? 0. */
   lastBatchSize: number;
   recommendedBatchSize: number | null;
   promptTokens: number;
@@ -293,6 +336,12 @@ export interface SessionTelemetrySnapshot {
   avgTtftMs: number | null;
   barrierP95Ms: number | null;
   avgStragglerRatio: number | null;
+  stragglerBoostCount: number;
+  prefixAlignedTokens: number;
+  prefixUnalignedTokens: number;
+  prefixAlignmentPct: number | null;
+  lastQueueDepth: number | null;
+  peakQueueDepth: number | null;
   cacheStatusCounts: {
     hit: number;
     partial: number;

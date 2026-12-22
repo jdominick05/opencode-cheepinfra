@@ -4,12 +4,12 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CheepInfraClient, resolveConfig } from "./core/index.js";
+import { CheepInfraClient, SWARM_PROTOCOL_VERSION, resolveConfig } from "./core/index.js";
 
 const PLUGIN_PACKAGE = "opencode-cheepinfra";
 const DEFAULT_BASE_URL = "https://api.cheepinfra.com/v1";
 const DEFAULT_API_KEY_ENV = "CHEEPINFRA_API_KEY";
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -189,6 +189,7 @@ async function runInit(args: ParsedArgs, io: CliIo): Promise<number> {
     headers: {
       ...prevHeaders,
       "x-cheepinfra-client": "opencode-plugin",
+      "x-cheepinfra-protocol": SWARM_PROTOCOL_VERSION,
     },
   };
 
@@ -229,10 +230,19 @@ async function runDoctor(args: ParsedArgs, io: CliIo): Promise<number> {
     io.stdout(`models discovered: ${models.length}\n`);
     if (models.length > 0) {
       io.stdout("\n");
-      io.stdout("model\tstatus\tmodalities\tefforts\tmax_parallel\toptimal_batches\tcontext\tmax_out\n");
+      io.stdout(
+        "model\tprotocol\tstatus\tmodalities\tefforts\tmax_parallel\toptimal_batches\tcontext\tmax_out\tcapabilities\n",
+      );
       for (const m of models) {
+        const flags: string[] = [];
+        if (m.prefixCache?.supportsSingleFlight) flags.push("single_flight");
+        if (m.prefixCache?.supportsPrefixWarm) flags.push("warm");
+        if (m.prefixCache?.supportsBoundaryMarker) flags.push("boundary");
+        if (m.swarm.supportsStragglerBoost) flags.push("straggler");
+        if (m.swarm.supportsSwarmRelease) flags.push("release");
+        const caps = flags.length > 0 ? flags.join(",") : "-";
         io.stdout(
-          `${m.id}\t${m.status}\t${m.inputModalities.join(",")}\t${m.effortLevels.join(",")}\t${m.swarm.maxParallelAgents}\t[${m.swarm.optimalBatchSizes.join(",")}]\t${m.contextWindow}\t${m.maxOutputTokens}\n`,
+          `${m.id}\t${m.protocolVersion ?? "openai"}\t${m.status}\t${m.inputModalities.join(",")}\t${m.effortLevels.join(",")}\t${m.swarm.maxParallelAgents}\t[${m.swarm.optimalBatchSizes.join(",")}]\t${m.contextWindow}\t${m.maxOutputTokens}\t${caps}\n`,
         );
       }
     }

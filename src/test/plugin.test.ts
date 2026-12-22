@@ -637,6 +637,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
       const registered = providers.get("cheepinfra");
       assert.ok(registered);
       assert.equal(registered.info.headers?.["x-cheepinfra-client"], undefined);
+      assert.equal(registered.info.headers?.["x-cheepinfra-protocol"], undefined);
       assert.equal(registered.info.headers?.["x-custom"], "keep");
 
       const reqInput = {
@@ -1142,6 +1143,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
       assert.equal(init2, 0);
       const doc2 = JSON.parse(await readFile(cfgPath, "utf8")) as Record<string, any>;
       assert.equal(doc2.plugins.length, 1);
+      assert.equal(doc1.providers.cheepinfra.headers["x-cheepinfra-protocol"], "swarm/1");
 
       // Doctor against mock server
       out = "";
@@ -1150,8 +1152,476 @@ describe("opencode-cheepinfra plugin & cli", () => {
       assert.equal(docCode, 0, err);
       assert.match(out, /cheepinfra doctor: ok/);
       assert.match(out, /gemma-4-26b-a4b/);
+      assert.match(out, /swarm\/1/);
+      assert.match(out, /single_flight/);
+      assert.match(out, /release/);
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("D4: staggered native subagents deduplicate POST /v1/prefix/warm with exact leading messages and fallback on 404", async () => {
+    let warmCalls = 0;
+    let warmBody: Record<string, unknown> | undefined;
+    let warmStatus = 200;
+    const d4Server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(Buffer.from(ch));
+      const text = Buffer.concat(chunks).toString("utf8");
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "m-native-warm",
+                pricing: { prompt: "0.00000100", completion: "0.00000200", input_cache_read: "0.00000010" },
+                cheepinfra: {
+                  protocol_version: "swarm/1",
+                  prefix_cache: {
+                    supports_prefix_warm: true,
+                    supports_single_flight: true,
+                    max_pin_ttl_s: 30,
+                  },
+                  swarm: { max_parallel_agents: 8, supports_swarm_release: true },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/prefix/warm") {
+        warmCalls += 1;
+        warmBody = JSON.parse(text) as Record<string, unknown>;
+        if (warmStatus !== 200) {
+          res.writeHead(warmStatus).end();
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "x-cheepinfra-cache-status": "miss",
+          "x-cheepinfra-cache-pin-granted-s": "30",
+        });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            affinity_token: "aff_native_warm_1",
+            prompt_tokens: 1024,
+            page_aligned_tokens: 1024,
+            pin_ttl_s: 30,
+          }),
+        );
+        return;
+      }
+      res.writeHead(204).end();
+    });
+    await new Promise<void>((resolve) => d4Server.listen(0, "127.0.0.1", resolve));
+    const d4Url = `http://127.0.0.1:${(d4Server.address() as AddressInfo).port}/v1`;
+
+    try {
+      const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void }>>();
+      const commands = new Map<string, any>();
+      const synthetics: any[] = [];
+      let eventEmit: ((evt: any) => void) | undefined;
+      const mockCtx = {
+        location: { project: { id: "proj_d4" } },
+        options: { baseUrl: d4Url, warmThresholdBytes: 16 },
+        provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        session: {
+          hook: async (name: string, cb: (input: any) => Promise<void> | void) => {
+            const list = hooks.get(name) ?? [];
+            list.push({ cb });
+            hooks.set(name, list);
+            return { dispose: async () => {} };
+          },
+          synthetic: async (payload: any) => {
+            synthetics.push(payload);
+            return {};
+          },
+        },
+        tool: { transform: async () => ({ dispose: async () => {} }) },
+        command: {
+          transform: async (cb: (editor: any) => void) => {
+            cb({ add: (cmd: any) => commands.set(cmd.name, cmd) });
+            return { dispose: async () => {} };
+          },
+        },
+        event: {
+          subscribe: () => ({
+            [Symbol.asyncIterator]: () => {
+              const queue: any[] = [];
+              let resolver: ((v: IteratorResult<any>) => void) | undefined;
+              eventEmit = (evt: any) => {
+                if (resolver) {
+                  const r = resolver;
+                  resolver = undefined;
+                  r({ value: evt, done: false });
+                } else {
+                  queue.push(evt);
+                }
+              };
+              return {
+                next: () =>
+                  queue.length > 0
+                    ? Promise.resolve({ value: queue.shift(), done: false })
+                    : new Promise((resolve) => {
+                        resolver = resolve;
+                      }),
+                return: async () => ({ value: undefined, done: true }),
+              };
+            },
+          }),
+        },
+      } as unknown as Plugin.Context;
+
+      const plugin = createCheepInfraPlugin({ baseUrl: d4Url, warmThresholdBytes: 16 });
+      const cleanup = await plugin.setup(mockCtx);
+      try {
+        await new Promise((r) => setTimeout(r, 15));
+        eventEmit?.({ type: "session.created", data: { sessionID: "root_d4" } });
+        eventEmit?.({ type: "session.created", data: { sessionID: "child_a", parentID: "root_d4" } });
+        eventEmit?.({ type: "session.created", data: { sessionID: "child_b", parentID: "root_d4" } });
+        await new Promise((r) => setTimeout(r, 20));
+
+        const httpReqHook = hooks.get("http.request")![0].cb;
+        const sharedSys = "Shared repository architecture prefix text for warming.";
+        const mkReq = (sid: string, user: string) => ({
+          sessionID: sid,
+          kind: "primary",
+          model: { id: "m-native-warm" },
+          request: new Request(`${d4Url}/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              model: "m-native-warm",
+              messages: [
+                { role: "system", content: sharedSys },
+                { role: "user", content: user },
+              ],
+              tools: [
+                {
+                  type: "function",
+                  function: { name: "read", parameters: { properties: { path: { type: "string" } }, type: "object" } },
+                },
+              ],
+            }),
+          }),
+        });
+
+        const reqA = mkReq("child_a", "task A");
+        const reqB = mkReq("child_b", "task B");
+        await Promise.all([httpReqHook(reqA), httpReqHook(reqB)]);
+
+        // Deduplicated to a single warm call with exact leading messages
+        assert.equal(warmCalls, 1);
+        assert.deepEqual(warmBody?.messages, [{ role: "system", content: sharedSys }]);
+        assert.equal(reqA.request.headers.get("x-cheepinfra-prefix-barrier"), "warm");
+        assert.equal(reqB.request.headers.get("x-cheepinfra-prefix-barrier"), "warm");
+        assert.equal(reqA.request.headers.get("x-cheepinfra-affinity-token"), "aff_native_warm_1");
+        assert.equal(reqB.request.headers.get("x-cheepinfra-affinity-token"), "aff_native_warm_1");
+
+        // Verify honest 1x uncached warm billing in /cheepinfra-status
+        await commands.get("cheepinfra-status").execute({ sessionID: "root_d4", prompt: {}, delivery: "queue" });
+        assert.match(synthetics[0].text, /1,024/);
+        assert.match(synthetics[0].text, /0%.*hit/);
+
+        // When /v1/prefix/warm fails with 404 for a new prefix, fall back cleanly to coalesce
+        warmStatus = 404;
+        const reqC = mkReq("child_a", "task C");
+        const bodyObj = JSON.parse(await reqC.request.text());
+        bodyObj.messages[0].content = "Brand new prefix that triggers a 404 warm attempt.";
+        const reqC2 = {
+          ...reqC,
+          request: new Request(`${d4Url}/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(bodyObj),
+          }),
+        };
+        await httpReqHook(reqC2);
+        assert.equal(reqC2.request.headers.get("x-cheepinfra-prefix-barrier"), "coalesce");
+      } finally {
+        await (cleanup as () => Promise<void>)();
+      }
+    } finally {
+      await new Promise<void>((resolve) => d4Server.close(() => resolve()));
+    }
+  });
+
+  it("cheepinfra_swarm supports explicit mode=single_shot vs mode=waves, bridges safe tools, and blocks recursion", async () => {
+    const executedTools: string[] = [];
+    let reqCount = 0;
+    const waveServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(Buffer.from(ch));
+      const text = Buffer.concat(chunks).toString("utf8");
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "m-tool-wave",
+                cheepinfra: {
+                  protocol_version: "swarm/1",
+                  swarm: { max_parallel_agents: 8, supports_swarm_release: true },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        const body = JSON.parse(text) as { messages: Array<{ role: string }>; tools?: Array<{ function: { name: string } }> };
+        reqCount += 1;
+        const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+        const hasToolMsg = body.messages.some((m) => m.role === "tool");
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "x-cheepinfra-batch-size": "2",
+          "x-cheepinfra-batch-occupancy": "0.5",
+          "x-cheepinfra-batch-bucket": "4",
+        });
+        if (hasTools && !hasToolMsg) {
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: `tc_${reqCount}`,
+                        type: "function",
+                        function: { name: "read", arguments: '{"path":"README.md"}' },
+                      },
+                    ],
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 100, completion_tokens: 10 },
+            }),
+          );
+        } else {
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { role: "assistant", content: hasTools ? "wave done" : "single done" } }],
+              usage: { prompt_tokens: 100, completion_tokens: 10 },
+            }),
+          );
+        }
+        return;
+      }
+      res.writeHead(204).end();
+    });
+    await new Promise<void>((resolve) => waveServer.listen(0, "127.0.0.1", resolve));
+    const waveUrl = `http://127.0.0.1:${(waveServer.address() as AddressInfo).port}/v1`;
+
+    try {
+      const tools = new Map<string, any>();
+      const registeredList: any[] = [
+        {
+          id: "read",
+          description: "Read file",
+          input: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+          execute: async (args: any) => {
+            executedTools.push(`read:${args.path}`);
+            return { content: "README contents" };
+          },
+        },
+        {
+          id: "non_schema_tool",
+          description: "Should be skipped",
+          input: { _tag: "EffectSchema" },
+          execute: async () => ({ content: "bad" }),
+        },
+        {
+          id: "bash",
+          description: "Write/exec tool excluded by default read-only allowlist",
+          input: { type: "object", properties: { cmd: { type: "string" } } },
+          execute: async () => {
+            executedTools.push("bash");
+            return { content: "bash output" };
+          },
+        },
+      ];
+      const mockCtx = {
+        location: { project: { id: "proj_waves" } },
+        options: { baseUrl: waveUrl },
+        provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        session: {
+          hook: async () => ({ dispose: async () => {} }),
+          synthetic: async () => ({}),
+        },
+        tool: {
+          transform: async (cb: (editor: any) => void) => {
+            cb({
+              add: (t: any) => {
+                tools.set(t.name, t);
+                registeredList.push({ id: t.name, ...t });
+              },
+            });
+            return { dispose: async () => {} };
+          },
+          list: async () => registeredList,
+        },
+        command: { transform: async () => ({ dispose: async () => {} }) },
+      } as unknown as Plugin.Context;
+
+      const plugin = createCheepInfraPlugin({ baseUrl: waveUrl });
+      const cleanup = await plugin.setup(mockCtx);
+      try {
+        const swarmTool = tools.get("cheepinfra_swarm");
+        assert.ok(swarmTool);
+
+        // 1. Default (no mode, no tools) -> single_shot (runParallelSwarm)
+        const singleOut = await swarmTool.execute(
+          { tasks: [{ title: "A", prompt: "a" }, { title: "B", prompt: "b" }] },
+          { sessionID: "s_w", signal: new AbortController().signal, progress: async () => {} },
+        );
+        assert.equal(singleOut.metadata.executionPath, "runParallelSwarm");
+        assert.match(singleOut.content, /runParallelSwarm/);
+
+        // 2. mode="waves" uses default read-only allowlist (read only; skips bash, non_schema_tool, cheepinfra_*)
+        const waveOut = await swarmTool.execute(
+          {
+            mode: "waves",
+            tasks: [{ title: "W1", prompt: "one" }, { title: "W2", prompt: "two" }],
+          },
+          { sessionID: "s_w", signal: new AbortController().signal, progress: async () => {} },
+        );
+        assert.equal(waveOut.metadata.executionPath, "runSwarmWaves");
+        assert.equal(waveOut.metadata.turnsExecuted, 2);
+        assert.equal(waveOut.metadata.totalToolCallsExecuted, 2);
+        assert.equal(waveOut.metadata.requestedConcurrency, 2);
+        assert.equal(waveOut.metadata.peakSimultaneousAgents, 2);
+        assert.equal(waveOut.metadata.peakServerBatchSize, 2);
+        assert.equal(waveOut.metadata.peakPhysicalBatchOccupancy, 0.5);
+        assert.match(waveOut.content, /runSwarmWaves/);
+        assert.deepEqual(executedTools, ["read:README.md", "read:README.md"]);
+
+        // 3. Explicit recursion request for cheepinfra_swarm MUST fail with zero compatible tools
+        await assert.rejects(
+          () =>
+            swarmTool.execute(
+              {
+                mode: "waves",
+                tools: ["cheepinfra_swarm", "cheepinfra_models"],
+                tasks: [{ title: "R", prompt: "recurse" }],
+              },
+              { sessionID: "s_w", signal: new AbortController().signal, progress: async () => {} },
+            ),
+          /zero compatible JSON-schema tools/i,
+        );
+
+        // 4. Explicit non-JSON-schema tool MUST fail with clear error
+        await assert.rejects(
+          () =>
+            swarmTool.execute(
+              {
+                tools: ["non_schema_tool"],
+                tasks: [{ title: "NS", prompt: "nope" }],
+              },
+              { sessionID: "s_w", signal: new AbortController().signal, progress: async () => {} },
+            ),
+          /zero compatible JSON-schema tools/i,
+        );
+      } finally {
+        await (cleanup as () => Promise<void>)();
+      }
+    } finally {
+      await new Promise<void>((resolve) => waveServer.close(() => resolve()));
+    }
+  });
+
+  it("D3/D7: http.response stream tap records final-chunk cheepinfra metadata without double-counting TTFT headers", async () => {
+    const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void }>>();
+    const commands = new Map<string, any>();
+    const synthetics: any[] = [];
+    const mockCtx = {
+      location: { project: { id: "proj_d3" } },
+      options: { baseUrl },
+      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      session: {
+        hook: async (name: string, cb: (input: any) => Promise<void> | void) => {
+          const list = hooks.get(name) ?? [];
+          list.push({ cb });
+          hooks.set(name, list);
+          return { dispose: async () => {} };
+        },
+        synthetic: async (payload: any) => {
+          synthetics.push(payload);
+          return {};
+        },
+      },
+      tool: { transform: async () => ({ dispose: async () => {} }) },
+      command: {
+        transform: async (cb: (editor: any) => void) => {
+          cb({ add: (cmd: any) => commands.set(cmd.name, cmd) });
+          return { dispose: async () => {} };
+        },
+      },
+    } as unknown as Plugin.Context;
+
+    const plugin = createCheepInfraPlugin({ baseUrl });
+    const cleanup = await plugin.setup(mockCtx);
+    try {
+      const httpResHook = hooks.get("http.response")![0].cb;
+      const ssePayload = [
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "hi" } }] })}\n\n`,
+        `data: ${JSON.stringify({
+          choices: [{ delta: {} }],
+          usage: { prompt_tokens: 400, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 300 } },
+          cheepinfra: {
+            batch_size: 4,
+            cache_status: "hit",
+            coalesced_wait_ms: 15,
+            prefix_aligned_tokens: 256,
+            prefix_unaligned_tokens: 64,
+            queue_depth: 2,
+            straggler_boosted: true,
+            physical_batch_occupancy: 0.5,
+            compiled_batch_bucket: 8,
+          },
+        })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join("");
+      const resIn = {
+        sessionID: "ses_d3",
+        kind: "primary",
+        model: { id: "gemma-4-26b-a4b" },
+        request: new Request(`${baseUrl}/chat/completions`, { method: "POST" }),
+        response: new Response(ssePayload, {
+          status: 200,
+          headers: {
+            "content-type": "text/event-stream",
+            "x-cheepinfra-batch-size": "4",
+            "x-cheepinfra-cache-status": "hit",
+            "x-cheepinfra-coalesced-wait-ms": "15",
+            "x-cheepinfra-prefix-aligned-tokens": "256",
+            "x-cheepinfra-prefix-unaligned-tokens": "64",
+            "x-cheepinfra-queue-depth": "2",
+            "x-cheepinfra-straggler-boosted": "false",
+            "x-cheepinfra-batch-occupancy": "0.5",
+            "x-cheepinfra-batch-bucket": "8",
+          },
+        }),
+      };
+      await httpResHook(resIn);
+      await resIn.response.text();
+
+      await commands.get("cheepinfra-status").execute({ sessionID: "ses_d3", prompt: {}, delivery: "queue" });
+      const receipt = synthetics[0].text as string;
+      // hit=1 (not 2!), aligned=256 (not 512!), unaligned=64 (not 128!), straggler boosted upgraded false->true = 1
+      assert.match(receipt, /cache status:.*hit 1/);
+      assert.match(receipt, /prefix alignment:\*\* aligned 256 \/ 320 tok \(80%\) · unaligned 64 tok/);
+      assert.match(receipt, /straggler boosts:\*\* 1/);
+      assert.match(receipt, /physical batch occupancy:\*\* peak `50\.0%` · avg `50\.0%` · last `50\.0%` \(bucket `8`\)/);
+    } finally {
+      await (cleanup as () => Promise<void>)();
     }
   });
 });

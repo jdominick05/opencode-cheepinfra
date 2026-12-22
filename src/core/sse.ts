@@ -1,3 +1,6 @@
+import { parseCheepInfraStreamMeta } from "./protocol.js";
+import type { CheepInfraStreamMeta } from "./types.js";
+
 export interface ParsedUsage {
   promptTokens?: number;
   cachedTokens?: number;
@@ -29,6 +32,7 @@ export interface ParsedSseEvent {
   reasoningDelta: string;
   toolCallDeltas?: ChatToolCallDelta[];
   usage?: ParsedUsage;
+  cheepinfra?: CheepInfraStreamMeta;
   done: boolean;
 }
 
@@ -36,6 +40,7 @@ export interface ResponseTapResult {
   ttftMs: number | null;
   usage: ParsedUsage;
   hasUsage: boolean;
+  cheepinfra?: CheepInfraStreamMeta;
 }
 
 function asRecord(val: unknown): Record<string, unknown> {
@@ -295,12 +300,14 @@ export function parseSseDataLine(rawLine: string): ParsedSseEvent | null {
   }
 
   const usage = extractUsage(parsed.usage);
+  const cheepinfra = parseCheepInfraStreamMeta(parsed.cheepinfra);
   return {
     firstToken,
     contentDelta,
     reasoningDelta,
     ...(toolCallDeltas.length > 0 ? { toolCallDeltas } : {}),
     ...(usage ? { usage } : {}),
+    ...(cheepinfra ? { cheepinfra } : {}),
     done: false,
   };
 }
@@ -371,12 +378,18 @@ export function tapResponseStream(
   let ttftMs: number | null = null;
   let usage: ParsedUsage = {};
   let hasUsage = false;
+  let cheepinfra: CheepInfraStreamMeta | undefined;
 
   const emitOnce = () => {
     if (finalized) return;
     finalized = true;
     try {
-      opts.onComplete({ ttftMs, usage, hasUsage });
+      opts.onComplete({
+        ttftMs,
+        usage,
+        hasUsage,
+        ...(cheepinfra ? { cheepinfra } : {}),
+      });
     } catch {
       // Telemetry callbacks must never break response streaming.
     }
@@ -391,6 +404,9 @@ export function tapResponseStream(
       if (evt.usage) {
         usage = { ...usage, ...evt.usage };
         hasUsage = true;
+      }
+      if (evt.cheepinfra) {
+        cheepinfra = { ...cheepinfra, ...evt.cheepinfra };
       }
     };
 
@@ -465,6 +481,10 @@ export function tapResponseStream(
       if (parsedUsage) {
         usage = parsedUsage;
         hasUsage = true;
+      }
+      const parsedMeta = parseCheepInfraStreamMeta(parsed.cheepinfra);
+      if (parsedMeta) {
+        cheepinfra = { ...cheepinfra, ...parsedMeta };
       }
     } catch {
       // Ignore non-JSON bodies.

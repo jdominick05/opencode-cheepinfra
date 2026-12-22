@@ -4,6 +4,8 @@ import {
   clampPinTtlS,
   computePrefixFingerprint,
   createSwarmId,
+  mergeSwarmStreamMeta,
+  parseCheepInfraStreamMeta,
   parseSwarmResponseHeaders,
 } from "./protocol.js";
 import {
@@ -29,6 +31,7 @@ import type {
   ChatMessage,
   ChatToolDefinition,
   CheepInfraPluginConfig,
+  CheepInfraStreamMeta,
   ModelLoadStatus,
   NormalizedModel,
   PrefixBarrierMode,
@@ -250,6 +253,12 @@ export interface SwarmWaveSchedulerRequestMeta {
   cacheStatus?: CacheStatus;
   coalescedWaitMs?: number;
   pinGrantedS?: number;
+  stragglerBoosted?: boolean;
+  prefixAlignedTokens?: number;
+  prefixUnalignedTokens?: number;
+  queueDepth?: number;
+  physicalBatchOccupancy?: number;
+  compiledBatchBucket?: number;
 }
 
 export interface SwarmWaveSchedulerDeps {
@@ -276,6 +285,7 @@ export interface SwarmWaveSchedulerDeps {
     prefixHash: string;
     prefixBytes: number;
     prefix: string;
+    messages?: ChatMessage[];
     tools?: ChatToolDefinition[];
     swarmId?: string;
     sessionId?: string;
@@ -321,6 +331,12 @@ interface WorkerState {
   coalescedWaitMs?: number;
   pinGrantedS?: number;
   affinityToken?: string;
+  stragglerBoosted?: boolean;
+  prefixAlignedTokens?: number;
+  prefixUnalignedTokens?: number;
+  queueDepth?: number;
+  physicalBatchOccupancy?: number;
+  compiledBatchBucket?: number;
 }
 
 interface PendingTurnWorker {
@@ -350,6 +366,12 @@ type TurnWorkerOutcome =
       coalescedWaitMs?: number;
       pinGrantedS?: number;
       affinityToken?: string;
+      stragglerBoosted?: boolean;
+      prefixAlignedTokens?: number;
+      prefixUnalignedTokens?: number;
+      queueDepth?: number;
+      physicalBatchOccupancy?: number;
+      compiledBatchBucket?: number;
     }
   | {
       kind: "retry";
@@ -538,6 +560,8 @@ export async function runMultiTurnSwarmWaves(
   let totalToolCallsExecuted = 0;
   let peakWaveSize = 0;
   let lastWaveSize = 0;
+  let activeInflight = 0;
+  let peakSimultaneousAgents = 0;
   const turnSummaries: SwarmWaveTurnSummary[] = [];
   const requestMeta: SwarmWaveSchedulerRequestMeta[] = [];
 
@@ -622,6 +646,7 @@ export async function runMultiTurnSwarmWaves(
       }));
       const turnDurationsMs: number[] = [];
       const turnToolCalls: PendingToolCall[] = [];
+      let turnPeakSimultaneous = 0;
 
       while (queue.length > 0) {
         if (masterController.signal.aborted) {
@@ -749,6 +774,14 @@ export async function runMultiTurnSwarmWaves(
               let coalescedWaitMs: number | undefined;
               let pinGrantedS: number | undefined;
               let responseAffinityToken: string | undefined;
+              let stragglerBoosted: boolean | undefined;
+              let prefixAlignedTokens: number | undefined;
+              let prefixUnalignedTokens: number | undefined;
+              let queueDepth: number | undefined;
+              let physicalBatchOccupancy: number | undefined;
+              let compiledBatchBucket: number | undefined;
+              let streamMeta: CheepInfraStreamMeta | undefined;
+              let countedInflight = false;
 
               try {
                 const extHeaders = buildSwarmRequestHeaders({
@@ -778,6 +811,15 @@ export async function runMultiTurnSwarmWaves(
                   pinTtlS: currentPinTtlS,
                 });
 
+                activeInflight += 1;
+                countedInflight = true;
+                if (activeInflight > peakSimultaneousAgents) {
+                  peakSimultaneousAgents = activeInflight;
+                }
+                if (activeInflight > turnPeakSimultaneous) {
+                  turnPeakSimultaneous = activeInflight;
+                }
+
                 const resp = await deps.fetchImpl(`${deps.config.baseUrl}/chat/completions`, {
                   method: "POST",
                   headers: deps.authHeaders({
@@ -800,6 +842,12 @@ export async function runMultiTurnSwarmWaves(
                 coalescedWaitMs = parsedHeaders.coalescedWaitMs;
                 pinGrantedS = parsedHeaders.pinGrantedS;
                 responseAffinityToken = parsedHeaders.affinityToken;
+                stragglerBoosted = parsedHeaders.stragglerBoosted;
+                prefixAlignedTokens = parsedHeaders.prefixAlignedTokens;
+                prefixUnalignedTokens = parsedHeaders.prefixUnalignedTokens;
+                queueDepth = parsedHeaders.queueDepth;
+                physicalBatchOccupancy = parsedHeaders.physicalBatchOccupancy;
+                compiledBatchBucket = parsedHeaders.compiledBatchBucket;
                 if (responseAffinityToken) {
                   recordAffinity(responseAffinityToken);
                 }
@@ -853,6 +901,7 @@ export async function runMultiTurnSwarmWaves(
                       cachedTokens?: number;
                       completionTokens?: number;
                     };
+                    cheepinfra?: CheepInfraStreamMeta;
                     done: boolean;
                   }) => {
                     if (evt.done) {
@@ -879,6 +928,9 @@ export async function runMultiTurnSwarmWaves(
                         completionTokens = evt.usage.completionTokens;
                       }
                       if (evt.usage.cachedTokens !== undefined) cachedTokens = evt.usage.cachedTokens;
+                    }
+                    if (evt.cheepinfra) {
+                      streamMeta = { ...streamMeta, ...evt.cheepinfra };
                     }
                   };
 
@@ -923,7 +975,22 @@ export async function runMultiTurnSwarmWaves(
                     }
                     if (parsedUsage.cachedTokens !== undefined) cachedTokens = parsedUsage.cachedTokens;
                   }
+                  const parsedMeta = parseCheepInfraStreamMeta(jsonBody.cheepinfra);
+                  if (parsedMeta) {
+                    streamMeta = { ...streamMeta, ...parsedMeta };
+                  }
                 }
+
+                const mergedMeta = mergeSwarmStreamMeta(parsedHeaders, streamMeta);
+                reportedBatchSize = mergedMeta.batchSize;
+                cacheStatus = mergedMeta.cacheStatus;
+                coalescedWaitMs = mergedMeta.coalescedWaitMs;
+                stragglerBoosted = mergedMeta.stragglerBoosted;
+                prefixAlignedTokens = mergedMeta.prefixAlignedTokens;
+                prefixUnalignedTokens = mergedMeta.prefixUnalignedTokens;
+                queueDepth = mergedMeta.queueDepth;
+                physicalBatchOccupancy = mergedMeta.physicalBatchOccupancy;
+                compiledBatchBucket = mergedMeta.compiledBatchBucket;
 
                 const durationMs = Math.max(1, Date.now() - workerStart);
                 prefixKnownWarm = true;
@@ -948,6 +1015,12 @@ export async function runMultiTurnSwarmWaves(
                   ...(coalescedWaitMs !== undefined ? { coalescedWaitMs } : {}),
                   ...(pinGrantedS !== undefined ? { pinGrantedS } : {}),
                   ...(responseAffinityToken !== undefined ? { affinityToken: responseAffinityToken } : {}),
+                  ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
+                  ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
+                  ...(prefixUnalignedTokens !== undefined ? { prefixUnalignedTokens } : {}),
+                  ...(queueDepth !== undefined ? { queueDepth } : {}),
+                  ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
+                  ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
                 };
               } catch (err) {
                 const durationMs = Math.max(1, Date.now() - workerStart);
@@ -973,8 +1046,18 @@ export async function runMultiTurnSwarmWaves(
                   ...(coalescedWaitMs !== undefined ? { coalescedWaitMs } : {}),
                   ...(pinGrantedS !== undefined ? { pinGrantedS } : {}),
                   ...(responseAffinityToken !== undefined ? { affinityToken: responseAffinityToken } : {}),
+                  ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
+                  ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
+                  ...(prefixUnalignedTokens !== undefined ? { prefixUnalignedTokens } : {}),
+                  ...(queueDepth !== undefined ? { queueDepth } : {}),
+                  ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
+                  ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
                 };
               } finally {
+                if (countedInflight) {
+                  activeInflight = Math.max(0, activeInflight - 1);
+                  countedInflight = false;
+                }
                 if (isLeader) {
                   signalLeaderReady?.();
                 }
@@ -1020,6 +1103,24 @@ export async function runMultiTurnSwarmWaves(
           if (outcome.coalescedWaitMs !== undefined) w.coalescedWaitMs = outcome.coalescedWaitMs;
           if (outcome.pinGrantedS !== undefined) w.pinGrantedS = outcome.pinGrantedS;
           if (outcome.affinityToken !== undefined) w.affinityToken = outcome.affinityToken;
+          if (outcome.stragglerBoosted === true) {
+            w.stragglerBoosted = true;
+          } else if (outcome.stragglerBoosted === false && w.stragglerBoosted === undefined) {
+            w.stragglerBoosted = false;
+          }
+          if (outcome.prefixAlignedTokens !== undefined) {
+            w.prefixAlignedTokens = outcome.prefixAlignedTokens;
+          }
+          if (outcome.prefixUnalignedTokens !== undefined) {
+            w.prefixUnalignedTokens = outcome.prefixUnalignedTokens;
+          }
+          if (outcome.queueDepth !== undefined) w.queueDepth = outcome.queueDepth;
+          if (outcome.physicalBatchOccupancy !== undefined) {
+            w.physicalBatchOccupancy = outcome.physicalBatchOccupancy;
+          }
+          if (outcome.compiledBatchBucket !== undefined) {
+            w.compiledBatchBucket = outcome.compiledBatchBucket;
+          }
 
           requestMeta.push({
             ttftMs: outcome.ttftMs,
@@ -1034,6 +1135,22 @@ export async function runMultiTurnSwarmWaves(
               ? { coalescedWaitMs: outcome.coalescedWaitMs }
               : {}),
             ...(outcome.pinGrantedS !== undefined ? { pinGrantedS: outcome.pinGrantedS } : {}),
+            ...(outcome.stragglerBoosted !== undefined
+              ? { stragglerBoosted: outcome.stragglerBoosted }
+              : {}),
+            ...(outcome.prefixAlignedTokens !== undefined
+              ? { prefixAlignedTokens: outcome.prefixAlignedTokens }
+              : {}),
+            ...(outcome.prefixUnalignedTokens !== undefined
+              ? { prefixUnalignedTokens: outcome.prefixUnalignedTokens }
+              : {}),
+            ...(outcome.queueDepth !== undefined ? { queueDepth: outcome.queueDepth } : {}),
+            ...(outcome.physicalBatchOccupancy !== undefined
+              ? { physicalBatchOccupancy: outcome.physicalBatchOccupancy }
+              : {}),
+            ...(outcome.compiledBatchBucket !== undefined
+              ? { compiledBatchBucket: outcome.compiledBatchBucket }
+              : {}),
           });
 
           if (!outcome.ok) {
@@ -1186,6 +1303,7 @@ export async function runMultiTurnSwarmWaves(
         turn,
         waveId: turnFirstWaveId,
         activeWorkers: activeCount,
+        ...(turnPeakSimultaneous > 0 ? { peakSimultaneousAgents: turnPeakSimultaneous } : {}),
         toolCallsExecuted: turnToolCalls.length,
         toolBarrierMs,
         ...(turnBarrier.barrierMs !== undefined ? { barrierMs: turnBarrier.barrierMs } : {}),
@@ -1225,6 +1343,20 @@ export async function runMultiTurnSwarmWaves(
         ...(w.coalescedWaitMs !== undefined ? { coalescedWaitMs: w.coalescedWaitMs } : {}),
         ...(w.pinGrantedS !== undefined ? { pinGrantedS: w.pinGrantedS } : {}),
         ...(w.affinityToken !== undefined ? { affinityToken: w.affinityToken } : {}),
+        ...(w.stragglerBoosted !== undefined ? { stragglerBoosted: w.stragglerBoosted } : {}),
+        ...(w.prefixAlignedTokens !== undefined
+          ? { prefixAlignedTokens: w.prefixAlignedTokens }
+          : {}),
+        ...(w.prefixUnalignedTokens !== undefined
+          ? { prefixUnalignedTokens: w.prefixUnalignedTokens }
+          : {}),
+        ...(w.queueDepth !== undefined ? { queueDepth: w.queueDepth } : {}),
+        ...(w.physicalBatchOccupancy !== undefined
+          ? { physicalBatchOccupancy: w.physicalBatchOccupancy }
+          : {}),
+        ...(w.compiledBatchBucket !== undefined
+          ? { compiledBatchBucket: w.compiledBatchBucket }
+          : {}),
         ...(w.retries > 0 ? { retries: w.retries } : {}),
       };
     });
@@ -1263,12 +1395,37 @@ export async function runMultiTurnSwarmWaves(
           ).inputSavingsUsd
         : undefined;
 
+    const serverBatchValues = requestMeta
+      .map((r) => r.reportedBatchSize)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 1);
+    const peakServerBatchSize =
+      serverBatchValues.length > 0 ? Math.max(...serverBatchValues) : undefined;
+    const occupancyValues = requestMeta
+      .map((r) => r.physicalBatchOccupancy)
+      .filter(
+        (v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1,
+      );
+    const peakPhysicalBatchOccupancy =
+      occupancyValues.length > 0 ? Math.max(...occupancyValues) : undefined;
+    const avgPhysicalBatchOccupancy =
+      occupancyValues.length > 0
+        ? Math.round(
+            (occupancyValues.reduce((a, b) => a + b, 0) / occupancyValues.length) * 10000,
+          ) / 10000
+        : undefined;
+
     const runResult: SwarmWaveRunResult = {
       runId,
+      executionPath: "runSwarmWaves",
       swarmId,
       model: opts.model,
       ...(effort ? { effort } : {}),
       batchSize,
+      requestedConcurrency: batchSize,
+      peakSimultaneousAgents,
+      ...(peakServerBatchSize !== undefined ? { peakServerBatchSize } : {}),
+      ...(peakPhysicalBatchOccupancy !== undefined ? { peakPhysicalBatchOccupancy } : {}),
+      ...(avgPhysicalBatchOccupancy !== undefined ? { avgPhysicalBatchOccupancy } : {}),
       cacheKey,
       barrierMode,
       ...(activeAffinityToken ? { affinityToken: activeAffinityToken } : {}),

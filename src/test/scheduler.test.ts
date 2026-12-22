@@ -913,4 +913,157 @@ describe("CheepInfraClient.runSwarmWaves integration", () => {
       await server.close();
     }
   });
+
+  it("captures executionPath, live simultaneous peak, stream cheepinfra metadata, and mid-swarm affinity rotation", async () => {
+    const seenTokensByTurn = new Map<number, Array<string | undefined>>();
+    let reqIdx = 0;
+
+    const server = await listenMockServer(async (req, res) => {
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "wave-meta",
+                cheepinfra: {
+                  protocol_version: "swarm/1",
+                  prefix_cache: { supports_single_flight: true },
+                  swarm: { max_parallel_agents: 4 },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        const body = JSON.parse(await readRequestBody(req)) as {
+          messages: Array<{ role: string }>;
+        };
+        const isTurn2 = body.messages.some((m) => m.role === "tool");
+        const turn = isTurn2 ? 2 : 1;
+        const list = seenTokensByTurn.get(turn) ?? [];
+        list.push(req.headers["x-cheepinfra-affinity-token"] as string | undefined);
+        seenTokensByTurn.set(turn, list);
+
+        reqIdx += 1;
+        const current = reqIdx;
+        if (turn === 1) {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "x-cheepinfra-affinity-token": "tok_2",
+            "x-cheepinfra-batch-size": "2",
+            "x-cheepinfra-batch-occupancy": "0.5",
+            "x-cheepinfra-batch-bucket": "4",
+          });
+          setTimeout(() => {
+            res.write(
+              sseFrame({
+                choices: [
+                  {
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: `call_${current}`,
+                          type: "function",
+                          function: { name: "read_file", arguments: '{"path":"a.ts"}' },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+            );
+            res.write(
+              sseFrame({
+                choices: [{ delta: {} }],
+                usage: { prompt_tokens: 200, completion_tokens: 15, prompt_tokens_details: { cached_tokens: 100 } },
+                cheepinfra: {
+                  batch_size: 2,
+                  physical_batch_occupancy: 0.5,
+                  compiled_batch_bucket: 4,
+                  straggler_boosted: true,
+                  queue_depth: 3,
+                },
+              }),
+            );
+            res.write("data: [DONE]\n\n");
+            res.end();
+          }, 25);
+        } else {
+          // Non-streaming JSON response on turn 2 with sibling cheepinfra metadata
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "x-cheepinfra-affinity-token": "tok_3",
+          });
+          setTimeout(() => {
+            res.end(
+              JSON.stringify({
+                choices: [{ message: { role: "assistant", content: "final answer" } }],
+                usage: { prompt_tokens: 260, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 200 } },
+                cheepinfra: {
+                  batch_size: 2,
+                  physical_batch_occupancy: 1.0,
+                  compiled_batch_bucket: 2,
+                  prefix_aligned_tokens: 256,
+                  prefix_unaligned_tokens: 4,
+                  queue_depth: 1,
+                },
+              }),
+            );
+          }, 25);
+        }
+        return;
+      }
+      if (req.method === "POST" && req.url?.endsWith("/complete")) {
+        res.writeHead(204).end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      const telemetry = new TelemetryTracker();
+      const client = new CheepInfraClient(
+        resolveConfig({ baseUrl: server.url, autoLoad: false }, {}),
+        telemetry,
+      );
+      await client.discoverModels();
+      const res = await client.runSwarmWaves({
+        model: "wave-meta",
+        tools: SAMPLE_TOOLS,
+        affinityToken: "tok_1",
+        tasks: [
+          { id: "w1", title: "W1", prompt: "one" },
+          { id: "w2", title: "W2", prompt: "two" },
+        ],
+        executeTool: async () => "file content",
+      });
+
+      assert.equal(res.executionPath, "runSwarmWaves");
+      assert.equal(res.requestedConcurrency, 2);
+      assert.equal(res.peakSimultaneousAgents, 2);
+      assert.equal(res.peakServerBatchSize, 2);
+      assert.equal(res.peakPhysicalBatchOccupancy, 1.0);
+      assert.equal(res.avgPhysicalBatchOccupancy, 0.75);
+      assert.equal(res.turnSummaries[0].peakSimultaneousAgents, 2);
+      assert.equal(res.turnSummaries[1].peakSimultaneousAgents, 2);
+      assert.deepEqual(seenTokensByTurn.get(1), ["tok_1", "tok_1"]);
+      assert.deepEqual(seenTokensByTurn.get(2), ["tok_2", "tok_2"]);
+      assert.equal(res.affinityToken, "tok_3");
+
+      const snap = telemetry.snapshot();
+      assert.equal(snap.stragglerBoostCount, 2);
+      assert.equal(snap.prefixAlignedTokens, 512);
+      assert.equal(snap.prefixUnalignedTokens, 8);
+      assert.equal(snap.peakQueueDepth, 3);
+      assert.equal(snap.lastQueueDepth, 1);
+      assert.equal(snap.physicalBatchOccupancy.samples, 4);
+      assert.equal(snap.physicalBatchOccupancy.lastBucket, 2);
+    } finally {
+      await server.close();
+    }
+  });
 });
