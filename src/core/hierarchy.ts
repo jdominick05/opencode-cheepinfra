@@ -1,3 +1,4 @@
+import type { ExperimentRunState } from "./experiment.js";
 import type {
   PrefixAmortizationMetrics,
   SwarmEscalation,
@@ -497,6 +498,8 @@ export interface RunIndependentVerificationOptions {
   verificationPrompt?: string;
   executeCommand?: VerificationCommandExecutor;
   toolTimeoutMs?: number;
+  hierarchyDepth?: number;
+  runState?: ExperimentRunState;
   signal?: AbortSignal;
 }
 
@@ -601,6 +604,8 @@ export async function runIndependentVerification(
       affinityToken: opts.affinityToken,
       role: "verifier",
       ephemeral: false,
+      ...(opts.hierarchyDepth !== undefined ? { hierarchyDepth: opts.hierarchyDepth } : {}),
+      ...(opts.runState ? { runState: opts.runState } : {}),
       signal: opts.signal,
     });
     const first = verifierRun.results[0];

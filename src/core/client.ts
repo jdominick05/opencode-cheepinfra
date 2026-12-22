@@ -537,6 +537,7 @@ type WaveWorkerOutcome =
       status: number;
       retryAfterMs?: number;
       recommendedBatch?: number;
+      isSeedStripRetry?: boolean;
     };
 
 export interface WarmPrefixOptions {
@@ -584,6 +585,9 @@ export class CheepInfraClient {
   private readonly affinityTokens = new Map<string, string>();
   private readonly autoBatch = new AutoBatchOptimizer();
   private readonly concurrencyBudget: GlobalConcurrencyBudget;
+  private readonly baseGlobalCap: number;
+  private readonly basePerModelCaps: Record<string, number>;
+  private readonly baseAutoBatchEnabled: boolean;
   private researchTelemetry?: ResearchTelemetryRecorder;
   private unsubscribeBudgetListener?: () => void;
   private experimentSnapshot?: ExperimentConfigSnapshot;
@@ -602,30 +606,28 @@ export class CheepInfraClient {
     this.config = config;
     this.telemetry = telemetry;
     this.fetchImpl = fetchImpl;
+    this.baseGlobalCap = config.globalMaxActiveSequences;
+    this.basePerModelCaps = { ...(config.perModelMaxActiveSequences ?? {}) };
+    this.baseAutoBatchEnabled = Boolean(config.experimentalAutoBatchTps);
     this.concurrencyBudget = new GlobalConcurrencyBudget(
       config.globalMaxActiveSequences,
       config.perModelMaxActiveSequences,
     );
-    this.experimentalAutoBatchTps = Boolean(config.experimentalAutoBatchTps);
+    this.experimentalAutoBatchTps = this.baseAutoBatchEnabled;
     if (config.experiment) {
-      this.experimentSnapshot = createExperimentSnapshot(config.experiment);
-      if (this.experimentSnapshot.config.fixedGlobalConcurrencyCap !== undefined) {
-        this.concurrencyBudget.setMaxActiveSequences(
-          this.experimentSnapshot.config.fixedGlobalConcurrencyCap,
-        );
-      }
-      if (this.experimentSnapshot.config.perModelConcurrencyCaps) {
-        for (const [modelId, cap] of Object.entries(
-          this.experimentSnapshot.config.perModelConcurrencyCaps,
-        )) {
-          this.concurrencyBudget.setModelMaxActiveSequences(modelId, cap);
-        }
-      }
-      if (this.experimentSnapshot.config.adaptiveBatching === false) {
-        this.experimentalAutoBatchTps = false;
-      }
+      this.setExperimentSnapshot(createExperimentSnapshot(config.experiment));
     }
     this.telemetry.attachConcurrencyBudget?.(this.concurrencyBudget);
+  }
+
+  private restoreBaseControls(): void {
+    this.experimentSnapshot = undefined;
+    this.experimentalAutoBatchTps = this.baseAutoBatchEnabled;
+    this.concurrencyBudget.clearModelMaxActiveSequences();
+    this.concurrencyBudget.setMaxActiveSequences(this.baseGlobalCap);
+    for (const [modelId, cap] of Object.entries(this.basePerModelCaps)) {
+      this.concurrencyBudget.setModelMaxActiveSequences(modelId, cap);
+    }
   }
 
   attachResearchTelemetry(recorder: ResearchTelemetryRecorder): () => void {
@@ -647,6 +649,7 @@ export class CheepInfraClient {
   }
 
   setExperimentSnapshot(snapshot: ExperimentConfigSnapshot | undefined): void {
+    this.restoreBaseControls();
     this.experimentSnapshot = snapshot;
     if (!snapshot) return;
     if (snapshot.config.fixedGlobalConcurrencyCap !== undefined) {
@@ -720,6 +723,7 @@ export class CheepInfraClient {
     this.unsupportedControls.length = 0;
     this.unsupportedControlKeys.clear();
     this.fallbackEvents.length = 0;
+    this.restoreBaseControls();
     this.concurrencyBudget.reset();
     this.telemetry.reset();
     this.researchTelemetry?.reset();
@@ -1196,8 +1200,21 @@ export class CheepInfraClient {
 
     const batchSize = tasks.length;
     this.researchTelemetry?.recordRequestedConcurrency(batchSize);
-    if (opts.role !== "verifier") {
-      this.researchTelemetry?.recordSwarmRunObserved(1);
+    const resolvedDepth =
+      opts.hierarchyDepth !== undefined
+        ? opts.hierarchyDepth
+        : opts.role === "solo"
+          ? 0
+          : 1;
+    if (opts.role === "solo") {
+      // Solo sequential calls keep observedTreatment === "single_agent" naturally.
+    } else if (opts.role === "verifier") {
+      // Verifier passes must never promote flat_swarm to hierarchical_delegation.
+      if (resolvedDepth >= 2) {
+        this.researchTelemetry?.recordHierarchicalDelegationObserved();
+      }
+    } else {
+      this.researchTelemetry?.recordSwarmRunObserved(resolvedDepth);
     }
     const effort = (
       opts.effort ??
@@ -1267,7 +1284,9 @@ export class CheepInfraClient {
     }
 
     const masterController = new AbortController();
+    const runState = opts.runState;
     const onParentAbort = () => masterController.abort(opts.signal?.reason);
+    const onRunStateAbort = () => masterController.abort(runState?.signal?.reason);
     if (opts.signal) {
       if (opts.signal.aborted) {
         masterController.abort(opts.signal.reason);
@@ -1275,42 +1294,93 @@ export class CheepInfraClient {
         opts.signal.addEventListener("abort", onParentAbort, { once: true });
       }
     }
+    if (runState?.signal) {
+      if (runState.signal.aborted) {
+        masterController.abort(runState.signal.reason);
+      } else {
+        runState.signal.addEventListener("abort", onRunStateAbort, { once: true });
+      }
+    }
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-    if (expCfg?.deadlineMs && expCfg.deadlineMs > 0) {
-      deadlineTimer = setTimeout(() => {
+    const remainingDeadlineMs =
+      runState?.deadlineAtMs !== undefined
+        ? runState.deadlineAtMs - Date.now()
+        : expCfg?.deadlineMs && expCfg.deadlineMs > 0
+          ? expCfg.deadlineMs
+          : undefined;
+    if (remainingDeadlineMs !== undefined) {
+      if (remainingDeadlineMs <= 0) {
         if (!masterController.signal.aborted) {
           this.recordFallback({
             kind: "experiment_deadline_exceeded",
-            detail: `Experiment deadline of ${expCfg.deadlineMs}ms elapsed.`,
+            detail: `Experiment deadline already elapsed before dispatch.`,
           });
           masterController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
         }
-      }, expCfg.deadlineMs);
-      deadlineTimer.unref?.();
+      } else if (runState?.deadlineAtMs === undefined) {
+        deadlineTimer = setTimeout(() => {
+          if (!masterController.signal.aborted) {
+            this.recordFallback({
+              kind: "experiment_deadline_exceeded",
+              detail: `Experiment deadline of ${remainingDeadlineMs}ms elapsed.`,
+            });
+            masterController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
+          }
+        }, remainingDeadlineMs);
+        deadlineTimer.unref?.();
+      }
     }
-    let seedRejectedByServer = false;
-    let cumulativePromptTokens = 0;
-    let cumulativeCompletionTokens = 0;
-    let tokenBudgetExceeded = false;
+    let localSeedRejected = false;
+    let localSeedUnconfirmed = false;
+    let localPromptTokens = 0;
+    let localCompletionTokens = 0;
+    let tokenBudgetExceeded = Boolean(runState?.budgetExceededReason);
+    if (tokenBudgetExceeded && !masterController.signal.aborted) {
+      masterController.abort(new DOMException(runState!.budgetExceededReason!, "AbortError"));
+    }
     const maxPromptBudget = expCfg?.maxPromptTokensBudget;
     const maxTotalBudget = expCfg?.maxTotalTokensBudget;
+    const isSeedRejected = () => (runState ? runState.seedRejectedByServer : localSeedRejected);
+    const markSeedRejected = () => {
+      const first = !isSeedRejected();
+      if (runState) runState.seedRejectedByServer = true;
+      localSeedRejected = true;
+      return first;
+    };
+    const isSeedUnconfirmed = () =>
+      runState ? runState.seedUnconfirmedNoticed : localSeedUnconfirmed;
+    const markSeedUnconfirmed = () => {
+      if (runState) runState.seedUnconfirmedNoticed = true;
+      localSeedUnconfirmed = true;
+    };
+    const addBudgetUsage = (p: number, c: number) => {
+      localPromptTokens += p;
+      localCompletionTokens += c;
+      if (runState) {
+        runState.promptTokensUsed += p;
+        runState.totalTokensUsed += p + c;
+      }
+    };
     const checkTokenBudget = () => {
       if (tokenBudgetExceeded) return;
-      if (maxPromptBudget !== undefined && cumulativePromptTokens > maxPromptBudget) {
+      const usedPrompt = runState ? runState.promptTokensUsed : localPromptTokens;
+      const usedTotal = runState
+        ? runState.totalTokensUsed
+        : localPromptTokens + localCompletionTokens;
+      if (maxPromptBudget !== undefined && usedPrompt > maxPromptBudget) {
         tokenBudgetExceeded = true;
+        if (runState) runState.budgetExceededReason = "token_budget_exceeded";
         this.recordFallback({
           kind: "token_budget_exceeded",
-          detail: `Prompt tokens (${cumulativePromptTokens}) exceeded maxPromptTokensBudget (${maxPromptBudget}).`,
+          detail: `Prompt tokens (${usedPrompt}) exceeded maxPromptTokensBudget (${maxPromptBudget}).`,
         });
         masterController.abort(new DOMException("token_budget_exceeded", "AbortError"));
-      } else if (
-        maxTotalBudget !== undefined &&
-        cumulativePromptTokens + cumulativeCompletionTokens > maxTotalBudget
-      ) {
+      } else if (maxTotalBudget !== undefined && usedTotal > maxTotalBudget) {
         tokenBudgetExceeded = true;
+        if (runState) runState.budgetExceededReason = "token_budget_exceeded";
         this.recordFallback({
           kind: "token_budget_exceeded",
-          detail: `Total tokens (${cumulativePromptTokens + cumulativeCompletionTokens}) exceeded maxTotalTokensBudget (${maxTotalBudget}).`,
+          detail: `Total tokens (${usedTotal}) exceeded maxTotalTokensBudget (${maxTotalBudget}).`,
         });
         masterController.abort(new DOMException("token_budget_exceeded", "AbortError"));
       }
@@ -1524,7 +1594,7 @@ export class CheepInfraClient {
           agentId: task.id,
           parentAgentId: sessionId,
           rootSessionId: opts.sessionId ?? sessionId,
-          depth: opts.role === "verifier" ? 2 : 1,
+          depth: resolvedDepth,
           role: opts.role ?? "worker",
         });
       }
@@ -1652,7 +1722,7 @@ export class CheepInfraClient {
                     turn: 1,
                     attempt: attempts,
                   });
-              const useSeed = configuredSeed !== undefined && !seedRejectedByServer;
+              const useSeed = configuredSeed !== undefined && !isSeedRejected();
               const messages: Array<{ role: "system" | "user"; content: string }> = [];
               if (sharedPrefix) {
                 messages.push({ role: "system", content: sharedPrefix });
@@ -1809,8 +1879,7 @@ export class CheepInfraClient {
                   if (resp.status === 400 && useSeed) {
                     const errBody = await resp.text().catch(() => "");
                     if (/seed/i.test(errBody)) {
-                      const firstRejection = !seedRejectedByServer;
-                      seedRejectedByServer = true;
+                      const firstRejection = markSeedRejected();
                       leaseReleaseReason = "retry";
                       if (firstRejection) {
                         this.recordUnsupportedControl({
@@ -1841,6 +1910,7 @@ export class CheepInfraClient {
                         kind: "retry",
                         entry,
                         status: resp.status,
+                        isSeedStripRetry: true,
                         ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
                       };
                     }
@@ -2032,7 +2102,8 @@ export class CheepInfraClient {
                 compiledBatchBucket = mergedMeta.compiledBatchBucket;
                 const finalBackendRequestId = backendRequestId ?? responseId;
 
-                if (useSeed && !responseSystemFingerprint && seedAppliedHeader !== true) {
+                if (useSeed && !responseSystemFingerprint && seedAppliedHeader !== true && !isSeedUnconfirmed()) {
+                  markSeedUnconfirmed();
                   this.recordUnsupportedControl({
                     control: "seed",
                     requested: configuredSeed,
@@ -2227,8 +2298,7 @@ export class CheepInfraClient {
           }
           if (outcome.kind === "done") {
             finalResults[outcome.originalIndex] = outcome.result;
-            cumulativePromptTokens += outcome.result.promptTokens;
-            cumulativeCompletionTokens += outcome.result.completionTokens;
+            addBudgetUsage(outcome.result.promptTokens, outcome.result.completionTokens);
             checkTokenBudget();
             if (waveCount === 1) {
               firstWavePromptTokens += outcome.result.promptTokens;
@@ -2347,7 +2417,7 @@ export class CheepInfraClient {
             resetLiveWorkerForRetry(trackers[item.entry.originalIndex]);
             return {
               ...item.entry,
-              attempts: item.entry.attempts + 1,
+              attempts: item.isSeedStripRetry ? item.entry.attempts : item.entry.attempts + 1,
             };
           });
           queue.unshift(...requeued);
@@ -2518,6 +2588,7 @@ export class CheepInfraClient {
         clearInterval(tickTimer);
       }
       opts.signal?.removeEventListener("abort", onParentAbort);
+      runState?.signal?.removeEventListener("abort", onRunStateAbort);
       if (this.config.sendExtensionHeaders && opts.ephemeral !== false) {
         void this.completeSwarm(swarmId, {
           reason: masterController.signal.aborted ? "cancelled" : "completed",

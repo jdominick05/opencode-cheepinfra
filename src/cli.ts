@@ -411,11 +411,33 @@ async function runExperimentValidate(args: ParsedArgs, io: CliIo): Promise<numbe
   if (args.eventsPath) {
     const eventsRaw = await readFile(path.resolve(args.eventsPath), "utf8");
     const lines = eventsRaw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const receiptRec =
+      receiptObj && typeof receiptObj === "object" && !Array.isArray(receiptObj)
+        ? (receiptObj as Record<string, unknown>)
+        : undefined;
     for (let i = 0; i < lines.length; i += 1) {
       eventLinesChecked += 1;
       const lineCheck = validateResearchEventLine(lines[i]);
       if (!lineCheck.valid) {
         errors.push(...lineCheck.errors.map((e) => `events[${i + 1}]: ${e}`));
+      } else if (receiptRec) {
+        const evt = JSON.parse(lines[i]) as {
+          type?: string;
+          experimentId?: string;
+          data?: Record<string, unknown>;
+        };
+        if (evt.experimentId && receiptRec.experimentId && evt.experimentId !== receiptRec.experimentId) {
+          errors.push(
+            `events[${i + 1}]: experimentId "${evt.experimentId}" does not match receipt "${String(receiptRec.experimentId)}"`,
+          );
+        }
+        if (evt.type === "experiment.end" && evt.data?.observedTreatment !== undefined) {
+          if (evt.data.observedTreatment !== receiptRec.observedTreatment) {
+            errors.push(
+              `events[${i + 1}]: experiment.end observedTreatment "${String(evt.data.observedTreatment)}" does not match receipt "${String(receiptRec.observedTreatment)}"`,
+            );
+          }
+        }
       }
     }
   }

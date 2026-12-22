@@ -4,6 +4,7 @@ import { computeIsolatedCacheKey, createRunId, deduplicateTasks } from "./cache-
 import { CheepInfraClient } from "./client.js";
 import {
   applyExperimentControlsToConfig,
+  createExperimentRunState,
   createExperimentSnapshot,
   type ExperimentConfigSnapshot,
   type ResearchExperimentConfig,
@@ -31,7 +32,9 @@ import {
 } from "./types.js";
 import {
   WorkspaceIsolationManager,
+  rewriteToolArgsForWorktree,
   type WorkerPatch,
+  type WorkerWorkspace,
   type WorkspaceIntegrationReport,
 } from "./workspace-isolation.js";
 
@@ -106,6 +109,7 @@ export class HeadlessExperimentRunner {
   private readonly executeTool?: SwarmToolExecutor;
   private readonly executeVerificationCommand?: VerificationCommandExecutor;
   private readonly pluginVersion: string;
+  private isRunning = false;
   readonly telemetry: TelemetryTracker;
   readonly topology: SwarmTopologyTracker;
   readonly researchTelemetry: ResearchTelemetryRecorder;
@@ -139,11 +143,16 @@ export class HeadlessExperimentRunner {
   }
 
   async run(spec: HeadlessExperimentSpec): Promise<HeadlessExperimentOutput> {
+    if (this.isRunning) {
+      throw new Error(
+        "HeadlessExperimentRunner.run() does not support concurrent overlapping runs on the same instance; await the active run or construct separate runner instances.",
+      );
+    }
+    this.isRunning = true;
+
     const snapshot = createExperimentSnapshot(spec.experiment);
     const effectiveConfig = applyExperimentControlsToConfig(this.baseConfig, snapshot);
 
-    // Create a clean run-scoped client backed by the frozen effective config so
-    // parallel or sequential experiments never leak mutable config across runs.
     this.reset({ keepModels: true });
     const runClient = new CheepInfraClient(effectiveConfig, this.telemetry, this.fetchImpl);
     const runRecorder = new ResearchTelemetryRecorder({
@@ -155,54 +164,126 @@ export class HeadlessExperimentRunner {
     runClient.setExperimentSnapshot(snapshot);
     runClient.attachResearchTelemetry(runRecorder);
 
-    // Seed discovered model metadata if caller already called discoverModels on this runner.
-    let targetModel = spec.model ?? snapshot.config.fixedModel;
-    const discovered = await runClient.discoverModels({ signal: spec.signal }).catch(() => []);
-    if (!targetModel) {
-      targetModel = discovered.find((m) => m.status === "ready")?.id ?? discovered[0]?.id;
+    const runController = new AbortController();
+    const onSpecAbort = () => runController.abort(spec.signal?.reason);
+    if (spec.signal) {
+      if (spec.signal.aborted) {
+        runController.abort(spec.signal.reason);
+      } else {
+        spec.signal.addEventListener("abort", onSpecAbort, { once: true });
+      }
     }
-    if (!targetModel) {
-      throw new Error(
-        `No model specified and no models discovered from ${effectiveConfig.baseUrl}.`,
-      );
-    }
-
-    const totalSubmitted =
-      spec.branches && spec.branches.length > 0
-        ? spec.branches.reduce((acc, b) => acc + b.tasks.length, 0)
-        : spec.tasks?.length ?? 0;
-
-    if (totalSubmitted === 0) {
-      throw new Error("Headless experiment requires at least one task or branch with tasks.");
-    }
-
-    runRecorder.startExperiment(snapshot, {
-      requestedConcurrency:
-        snapshot.config.fixedGlobalConcurrencyCap ??
-        (snapshot.config.assignedTreatment === "single_agent" ? 1 : totalSubmitted),
-    });
-
-    const rootSessionId = `root_${createRunId()}`;
-    this.topology.registerSession(rootSessionId);
-    if (spec.sharedContext?.trim()) {
-      this.topology.setSessionSharedContext(rootSessionId, spec.sharedContext.trim());
+    const runState = createExperimentRunState(snapshot, runController.signal);
+    let runDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    if (snapshot.config.deadlineMs && snapshot.config.deadlineMs > 0) {
+      runDeadlineTimer = setTimeout(() => {
+        if (!runController.signal.aborted) {
+          runRecorder.recordFallback({
+            kind: "experiment_deadline_exceeded",
+            detail: `Experiment deadline of ${snapshot.config.deadlineMs}ms elapsed.`,
+          });
+          runController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
+        }
+      }, snapshot.config.deadlineMs);
+      runDeadlineTimer.unref?.();
     }
 
-    const taskResults: Array<SwarmTaskResult | SwarmWaveWorkerResult> = [];
-    let verification: SwarmVerificationReport | undefined;
-    let workspaceIntegration: WorkspaceIntegrationReport | undefined;
     let worktreeManager: WorkspaceIsolationManager | undefined;
-    const patches: WorkerPatch[] = [];
+    const allocatedWorkspaces: WorkerWorkspace[] = [];
+    const workspaceMapByWorkerId = new Map<string, string>();
+    const repoDir = spec.worktreeIsolation?.repoDir;
+    const wantsWorktreeIsolation =
+      spec.worktreeIsolation?.enabled === true ||
+      snapshot.config.toolPermissions === "edit_isolated";
 
     try {
-      if (spec.worktreeIsolation?.enabled) {
+      let targetModel = spec.model ?? snapshot.config.fixedModel;
+      const discovered = await runClient.discoverModels({ signal: runController.signal }).catch(() => []);
+      if (!targetModel) {
+        targetModel = discovered.find((m) => m.status === "ready")?.id ?? discovered[0]?.id;
+      }
+      if (!targetModel) {
+        throw new Error(
+          `No model specified and no models discovered from ${effectiveConfig.baseUrl}.`,
+        );
+      }
+
+      const totalSubmitted =
+        spec.branches && spec.branches.length > 0
+          ? spec.branches.reduce((acc, b) => acc + b.tasks.length, 0)
+          : spec.tasks?.length ?? 0;
+
+      if (totalSubmitted === 0) {
+        throw new Error("Headless experiment requires at least one task or branch with tasks.");
+      }
+
+      if (wantsWorktreeIsolation) {
+        if (!repoDir || !repoDir.trim()) {
+          throw new Error(
+            "Worktree isolation requires `worktreeIsolation.repoDir` pointing to a valid git repository (fail-closed).",
+          );
+        }
         worktreeManager = new WorkspaceIsolationManager({
-          repoDir: spec.worktreeIsolation.repoDir,
-          worktreeRootDir: spec.worktreeIsolation.worktreeRootDir,
+          repoDir,
+          worktreeRootDir: spec.worktreeIsolation?.worktreeRootDir,
         });
+        // Fail closed before any modifying worker starts.
         await worktreeManager.verifyGitRepo();
       }
 
+      runRecorder.startExperiment(snapshot, {
+        requestedConcurrency:
+          snapshot.config.fixedGlobalConcurrencyCap ??
+          (snapshot.config.assignedTreatment === "single_agent" ? 1 : totalSubmitted),
+      });
+
+      const rootSessionId = `root_${createRunId()}`;
+      this.topology.registerSession(rootSessionId);
+      if (spec.sharedContext?.trim()) {
+        this.topology.setSessionSharedContext(rootSessionId, spec.sharedContext.trim());
+      }
+
+      const wrapToolExecutor = (baseExec: SwarmToolExecutor): SwarmToolExecutor => {
+        if (!worktreeManager || !repoDir) return baseExec;
+        return async (ctx) => {
+          const wtPath = ctx.worktreePath ?? workspaceMapByWorkerId.get(ctx.workerId);
+          if (!wtPath) {
+            return baseExec(ctx);
+          }
+          const rewrittenArgs = rewriteToolArgsForWorktree(ctx.args, repoDir, wtPath, {
+            injectCwd: true,
+          });
+          return baseExec({
+            ...ctx,
+            args: rewrittenArgs,
+            worktreePath: wtPath,
+          });
+        };
+      };
+
+      const allocateWorkspaces = async (
+        tasks: Array<{ id: string; title: string }>,
+        indexOffset = 0,
+      ): Promise<Map<string, string>> => {
+        const localMap = new Map<string, string>();
+        if (!worktreeManager) return localMap;
+        for (let i = 0; i < tasks.length; i += 1) {
+          const task = tasks[i];
+          const ws = await worktreeManager.createWorkerWorkspace({
+            workerId: task.id,
+            taskIndex: indexOffset + i,
+            taskTitle: task.title,
+          });
+          allocatedWorkspaces.push(ws);
+          workspaceMapByWorkerId.set(task.id, ws.worktreePath);
+          localMap.set(task.id, ws.worktreePath);
+        }
+        return localMap;
+      };
+
+      const taskResults: Array<SwarmTaskResult | SwarmWaveWorkerResult> = [];
+      let verification: SwarmVerificationReport | undefined;
+      let workspaceIntegration: WorkspaceIntegrationReport | undefined;
       const treatment = snapshot.config.assignedTreatment;
 
       if (treatment === "single_agent") {
@@ -223,6 +304,23 @@ export class HeadlessExperimentRunner {
         runClient.getConcurrencyBudget().setMaxActiveSequences(1);
         const expCacheSharing = snapshot.config.cacheControls.cacheSharing;
         for (const task of tasks) {
+          if (runController.signal.aborted || runState.budgetExceededReason) {
+            taskResults.push({
+              id: task.id,
+              title: task.title,
+              status: "cancelled",
+              content: "",
+              reasoning: "",
+              error: runState.budgetExceededReason ?? "experiment_deadline_exceeded",
+              ttftMs: null,
+              durationMs: 0,
+              promptTokens: 0,
+              cachedTokens: 0,
+              completionTokens: 0,
+              tokPerSec: null,
+            });
+            continue;
+          }
           const singleRes = await runClient.runParallelSwarm({
             model: targetModel,
             tasks: [task],
@@ -233,6 +331,8 @@ export class HeadlessExperimentRunner {
             seed: snapshot.config.seed,
             sessionId: rootSessionId,
             role: "solo",
+            hierarchyDepth: 0,
+            runState,
             ...(expCacheSharing
               ? {}
               : {
@@ -242,12 +342,10 @@ export class HeadlessExperimentRunner {
                     workerId: task.id,
                   }),
                 }),
-            signal: spec.signal,
+            signal: runController.signal,
           });
           taskResults.push(...singleRes.results);
         }
-        // Correct observed treatment back to single_agent since every task ran solo.
-        runRecorder.recordHierarchyDepth(0);
       } else if (
         treatment === "hierarchical_delegation" &&
         spec.branches &&
@@ -271,6 +369,13 @@ export class HeadlessExperimentRunner {
           throw new Error(rootCheck.reason ?? "Hierarchy task budget exceeded.");
         }
 
+        let offset = 0;
+        const branchOffsets = spec.branches.map((b) => {
+          const cur = offset;
+          offset += b.tasks.length;
+          return cur;
+        });
+
         const branchOutcomes = await Promise.all(
           spec.branches.map(async (branch, branchIdx) => {
             const branchSessionId = `${rootSessionId}_${branch.id || `b${branchIdx + 1}`}`;
@@ -285,9 +390,12 @@ export class HeadlessExperimentRunner {
               },
             );
             if (!branchLimit.allowed) {
-              throw new Error(branchLimit.reason ?? `Branch "${branch.id}" exceeded hierarchy limits.`);
+              throw new Error(
+                branchLimit.reason ?? `Branch "${branch.id}" exceeded hierarchy limits.`,
+              );
             }
-            runRecorder.recordHierarchyDepth(branchLimit.spawnDepth);
+            // Genuine coordinator -> child branch delegation is depth 2.
+            runRecorder.recordHierarchicalDelegationObserved();
             runRecorder.spawnAgent({
               agentId: branchSessionId,
               parentAgentId: rootSessionId,
@@ -304,11 +412,16 @@ export class HeadlessExperimentRunner {
             );
             const branchModel = branch.model ?? targetModel!;
             if (branch.tools && branch.tools.length > 0 && this.executeTool) {
+              const branchWorkspaces = await allocateWorkspaces(
+                resolvedTasks,
+                branchOffsets[branchIdx],
+              );
               const waveRes = await runClient.runSwarmWaves({
                 model: branchModel,
                 tasks: resolvedTasks,
                 tools: branch.tools,
-                executeTool: this.executeTool,
+                executeTool: wrapToolExecutor(this.executeTool),
+                workerWorkspaces: branchWorkspaces,
                 sharedContext: inherited.sharedContext,
                 maxTurns: branch.maxTurns ?? spec.maxTurns,
                 toolTimeoutMs: spec.toolTimeoutMs,
@@ -318,7 +431,9 @@ export class HeadlessExperimentRunner {
                 seed: snapshot.config.seed,
                 sessionId: branchSessionId,
                 swarmId: rootSessionId,
-                signal: spec.signal,
+                hierarchyDepth: 2,
+                runState,
+                signal: runController.signal,
               });
               runRecorder.setAgentState(branchSessionId, "done");
               return waveRes.results;
@@ -333,7 +448,9 @@ export class HeadlessExperimentRunner {
               seed: snapshot.config.seed,
               sessionId: branchSessionId,
               swarmId: rootSessionId,
-              signal: spec.signal,
+              hierarchyDepth: 2,
+              runState,
+              signal: runController.signal,
             });
             runRecorder.setAgentState(branchSessionId, "done");
             return runRes.results;
@@ -360,11 +477,13 @@ export class HeadlessExperimentRunner {
         }
 
         if (spec.tools && spec.tools.length > 0 && this.executeTool) {
+          const workerWorkspaces = await allocateWorkspaces(tasks, 0);
           const waveRes = await runClient.runSwarmWaves({
             model: targetModel,
             tasks,
             tools: spec.tools,
-            executeTool: this.executeTool,
+            executeTool: wrapToolExecutor(this.executeTool),
+            workerWorkspaces,
             sharedContext: spec.sharedContext,
             maxTurns: spec.maxTurns,
             toolTimeoutMs: spec.toolTimeoutMs,
@@ -373,7 +492,9 @@ export class HeadlessExperimentRunner {
             temperature: snapshot.config.temperature,
             seed: snapshot.config.seed,
             sessionId: rootSessionId,
-            signal: spec.signal,
+            hierarchyDepth: 1,
+            runState,
+            signal: runController.signal,
           });
           taskResults.push(...waveRes.results);
         } else {
@@ -386,15 +507,22 @@ export class HeadlessExperimentRunner {
             temperature: snapshot.config.temperature,
             seed: snapshot.config.seed,
             sessionId: rootSessionId,
-            signal: spec.signal,
+            hierarchyDepth: 1,
+            runState,
+            signal: runController.signal,
           });
           taskResults.push(...runRes.results);
         }
       }
 
-      if (worktreeManager) {
-        workspaceIntegration = await worktreeManager.integratePatches(patches, {
+      if (worktreeManager && allocatedWorkspaces.length > 0) {
+        const capturedPatches: WorkerPatch[] = [];
+        for (const ws of allocatedWorkspaces) {
+          capturedPatches.push(await worktreeManager.captureWorkerPatch(ws));
+        }
+        workspaceIntegration = await worktreeManager.integratePatches(capturedPatches, {
           applyToTarget: spec.worktreeIsolation?.applyToTarget,
+          expectedWorkerCount: allocatedWorkspaces.length,
         });
         runRecorder.recordWorkspaceIntegration(workspaceIntegration);
       }
@@ -417,54 +545,56 @@ export class HeadlessExperimentRunner {
           verificationCommands: spec.verification?.commands,
           verificationPrompt: spec.verification?.prompt,
           executeCommand: this.executeVerificationCommand,
-          signal: spec.signal,
+          hierarchyDepth: treatment === "hierarchical_delegation" ? 2 : 1,
+          runState,
+          signal: runController.signal,
         });
         runRecorder.recordVerification(verification);
         this.telemetry.recordVerification(verification);
       }
 
-      // Sync any client-level unsupported/fallback records into recorder
       for (const notice of runClient.getUnsupportedControls()) {
         runRecorder.recordUnsupportedControl(notice);
       }
       runRecorder.endExperiment();
+
+      const receipt = runRecorder.buildReceipt({
+        budgetSnapshot: runClient.getConcurrencyBudget().snapshot(),
+      });
+      const events = runRecorder.getEvents();
+      const eventsJsonl = runRecorder.toJsonl();
+
+      const completedCount = taskResults.filter((r) => r.status === "ok").length;
+      const failedCount = taskResults.filter(
+        (r) => r.status === "error" || r.status === "max_turns",
+      ).length;
+      const cancelledCount = taskResults.filter((r) => r.status === "cancelled").length;
+
+      return {
+        experimentId: snapshot.experimentId,
+        configSnapshot: snapshot,
+        configHash: snapshot.configHash,
+        receipt,
+        events,
+        eventsJsonl,
+        taskResults,
+        ...(verification ? { verification } : {}),
+        ...(workspaceIntegration ? { workspaceIntegration } : {}),
+        completedCount,
+        failedCount,
+        cancelledCount,
+      };
     } finally {
+      if (runDeadlineTimer !== undefined) {
+        clearTimeout(runDeadlineTimer);
+      }
+      spec.signal?.removeEventListener("abort", onSpecAbort);
       if (worktreeManager) {
         await worktreeManager.cleanupAll().catch(() => undefined);
       }
       runClient.detachResearchTelemetry();
+      this.isRunning = false;
     }
-
-    const receipt = runRecorder.buildReceipt({
-      budgetSnapshot: runClient.getConcurrencyBudget().snapshot(),
-    });
-    // Ensure single_agent runs report observedTreatment="single_agent" faithfully.
-    if (snapshot.config.assignedTreatment === "single_agent") {
-      receipt.observedTreatment = "single_agent";
-    }
-    const events = runRecorder.getEvents();
-    const eventsJsonl = runRecorder.toJsonl();
-
-    const completedCount = taskResults.filter((r) => r.status === "ok").length;
-    const failedCount = taskResults.filter(
-      (r) => r.status === "error" || r.status === "max_turns",
-    ).length;
-    const cancelledCount = taskResults.filter((r) => r.status === "cancelled").length;
-
-    return {
-      experimentId: snapshot.experimentId,
-      configSnapshot: snapshot,
-      configHash: snapshot.configHash,
-      receipt,
-      events,
-      eventsJsonl,
-      taskResults,
-      ...(verification ? { verification } : {}),
-      ...(workspaceIntegration ? { workspaceIntegration } : {}),
-      completedCount,
-      failedCount,
-      cancelledCount,
-    };
   }
 
   async exportResults(

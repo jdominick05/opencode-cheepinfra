@@ -15,6 +15,7 @@ import {
   createExperimentSnapshot,
   createHeadlessExperimentRunner,
   resolveConfig,
+  rewriteToolArgsForWorktree,
   validateResearchEventLine,
   validateResearchReceipt,
 } from "../core/index.js";
@@ -854,5 +855,447 @@ describe("v0.6.0 research readiness suite", () => {
     assert.equal(finalSnap.currentActive, 0);
     assert.equal(finalSnap.currentQueued, 0);
     assert.equal(finalSnap.perModelPeak["model-b"], 2);
+  });
+
+  it("P1#1: runs HeadlessExperimentRunner end-to-end worktree isolation (disjoint, conflict, non-git fail-closed)", async () => {
+    const startToolWaveMock = async (toolCallsByTask: Record<string, { path: string; content: string }>) => {
+      const seenCalls = new Set<string>();
+      const server = http.createServer(async (req, res) => {
+        const url = req.url ?? "/";
+        if (req.method === "GET" && url.endsWith("/models")) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "m1", status: "ready" }] }));
+          return;
+        }
+        if (req.method === "POST" && url.includes("/chat/completions")) {
+          const chunks: Buffer[] = [];
+          for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            messages?: Array<{ role: string; content: string | null }>;
+          };
+          const userMsg = body.messages?.find((m) => m.role === "user")?.content ?? "";
+          const hasToolResult = body.messages?.some((m) => m.role === "tool");
+          const spec = toolCallsByTask[userMsg];
+          res.writeHead(200, { "content-type": "application/json", "x-request-id": `wt-${seenCalls.size + 1}` });
+          if (!hasToolResult && spec) {
+            seenCalls.add(userMsg);
+            res.end(
+              JSON.stringify({
+                id: `cmpl-${seenCalls.size}`,
+                choices: [
+                  {
+                    message: {
+                      role: "assistant",
+                      content: null,
+                      tool_calls: [
+                        {
+                          id: `call_${seenCalls.size}`,
+                          type: "function",
+                          function: { name: "write_file", arguments: JSON.stringify(spec) },
+                        },
+                      ],
+                    },
+                  },
+                ],
+                usage: { prompt_tokens: 50, completion_tokens: 10 },
+              }),
+            );
+          } else {
+            res.end(
+              JSON.stringify({
+                id: `cmpl-done-${Math.random().toString(16).slice(2, 6)}`,
+                choices: [{ message: { role: "assistant", content: "edit done" } }],
+                usage: { prompt_tokens: 60, completion_tokens: 5 },
+              }),
+            );
+          }
+          return;
+        }
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        });
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+      const port = (server.address() as { port: number }).port;
+      return {
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        close: async () => {
+          server.closeAllConnections?.();
+          await new Promise<void>((r) => server.close(() => r()));
+        },
+      };
+    };
+
+    const writeToolDef = {
+      type: "function" as const,
+      function: {
+        name: "write_file",
+        parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } },
+      },
+    };
+
+    // Disjoint edits
+    const disjointRepo = await initTempGitRepo();
+    const disjointMock = await startToolWaveMock({
+      EDIT_A: { path: "a.txt", content: "from-worker-a\n" },
+      EDIT_B: { path: "b.txt", content: "from-worker-b\n" },
+    });
+    try {
+      const seenWorktrees: string[] = [];
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: disjointMock.baseUrl, autoLoad: false },
+        executeTool: async ({ args, worktreePath }) => {
+          const rec = args as { path: string; content: string };
+          assert.ok(worktreePath, "executeTool must receive isolated worktreePath");
+          seenWorktrees.push(worktreePath!);
+          await writeFile(rec.path, rec.content, "utf8");
+          return { ok: true };
+        },
+      });
+      const out = await runner.run({
+        experiment: {
+          experimentId: "exp_wt_disjoint",
+          assignedTreatment: "flat_swarm",
+          toolPermissions: "edit_isolated",
+        },
+        model: "m1",
+        tools: [writeToolDef],
+        worktreeIsolation: { enabled: true, repoDir: disjointRepo, applyToTarget: true },
+        tasks: [
+          { id: "wa", title: "Worker A", prompt: "EDIT_A" },
+          { id: "wb", title: "Worker B", prompt: "EDIT_B" },
+        ],
+      });
+      assert.equal(new Set(seenWorktrees).size, 2);
+      assert.equal(out.workspaceIntegration?.integrated, true);
+      assert.equal(out.workspaceIntegration?.workerPatches.length, 2);
+      assert.equal(out.workspaceIntegration?.conflicts.length, 0);
+      assert.equal(await readFile(path.join(disjointRepo, "a.txt"), "utf8"), "from-worker-a\n");
+      assert.equal(await readFile(path.join(disjointRepo, "b.txt"), "utf8"), "from-worker-b\n");
+    } finally {
+      await disjointMock.close();
+      await rm(disjointRepo, { recursive: true, force: true });
+    }
+
+    // Conflicting edits
+    const conflictRepo = await initTempGitRepo();
+    const conflictMock = await startToolWaveMock({
+      CONFLICT_A: { path: "shared.txt", content: "line1-A\nline2\nline3\n" },
+      CONFLICT_B: { path: "shared.txt", content: "line1-B\nline2\nline3\n" },
+    });
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: conflictMock.baseUrl, autoLoad: false },
+        executeTool: async ({ args }) => {
+          const rec = args as { path: string; content: string };
+          await writeFile(rec.path, rec.content, "utf8");
+          return { ok: true };
+        },
+      });
+      const out = await runner.run({
+        experiment: {
+          experimentId: "exp_wt_conflict",
+          assignedTreatment: "flat_swarm",
+          toolPermissions: "edit_isolated",
+        },
+        model: "m1",
+        tools: [writeToolDef],
+        worktreeIsolation: { enabled: true, repoDir: conflictRepo, applyToTarget: true },
+        tasks: [
+          { id: "ca", title: "Conflict A", prompt: "CONFLICT_A" },
+          { id: "cb", title: "Conflict B", prompt: "CONFLICT_B" },
+        ],
+      });
+      assert.equal(out.workspaceIntegration?.integrated, false);
+      assert.equal(out.workspaceIntegration?.conflicts.length, 1);
+      assert.equal(await readFile(path.join(conflictRepo, "shared.txt"), "utf8"), "line1\nline2\nline3\n");
+    } finally {
+      await conflictMock.close();
+      await rm(conflictRepo, { recursive: true, force: true });
+    }
+
+    // Non-git directory MUST fail closed
+    const nonGitDir = await mkdtemp(path.join(os.tmpdir(), "cheepinfra-nongit-"));
+    const nonGitMock = await startToolWaveMock({});
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: nonGitMock.baseUrl, autoLoad: false },
+        executeTool: async () => ({ ok: true }),
+      });
+      await assert.rejects(
+        runner.run({
+          experiment: {
+            experimentId: "exp_wt_nongit",
+            assignedTreatment: "flat_swarm",
+            toolPermissions: "edit_isolated",
+          },
+          model: "m1",
+          tools: [writeToolDef],
+          worktreeIsolation: { enabled: true, repoDir: nonGitDir },
+          tasks: [{ id: "t1", title: "T1", prompt: "noop" }],
+        }),
+      );
+    } finally {
+      await nonGitMock.close();
+      await rm(nonGitDir, { recursive: true, force: true });
+    }
+
+    // Path traversal blocked by rewriteToolArgsForWorktree
+    assert.throws(
+      () => rewriteToolArgsForWorktree({ path: "../escape.txt" }, "/tmp/repo", "/tmp/wt/w1"),
+      /escapes isolated worktree/i,
+    );
+  });
+
+  it("P1#2: reset() and setExperimentSnapshot() fully restore base caps and auto-batch state", () => {
+    const client = new CheepInfraClient(
+      resolveConfig({
+        baseUrl: "http://127.0.0.1:9999/v1",
+        globalMaxActiveSequences: 8,
+        perModelMaxActiveSequences: { "base-model": 6 },
+        experimentalAutoBatchTps: true,
+      }),
+    );
+
+    const expSnap = createExperimentSnapshot({
+      experimentId: "exp_override",
+      assignedTreatment: "flat_swarm",
+      fixedGlobalConcurrencyCap: 2,
+      perModelConcurrencyCaps: { "exp-only-model": 1 },
+      adaptiveBatching: false,
+    });
+    client.setExperimentSnapshot(expSnap);
+    assert.equal(client.getConcurrencyBudget().getMaxActiveSequences(), 2);
+    assert.equal(client.getConcurrencyBudget().getModelMaxActiveSequences("exp-only-model"), 1);
+    assert.equal(client.getConcurrencyBudget().getModelMaxActiveSequences("base-model"), 6);
+    assert.equal(client.isExperimentalAutoBatchTpsEnabled(), false);
+
+    // Clear via reset() -> everything restores cleanly to base config!
+    client.reset();
+    assert.equal(client.getExperimentSnapshot(), undefined);
+    assert.equal(client.getConcurrencyBudget().getMaxActiveSequences(), 8);
+    assert.equal(client.getConcurrencyBudget().getModelMaxActiveSequences("exp-only-model"), undefined);
+    assert.equal(client.getConcurrencyBudget().getModelMaxActiveSequences("base-model"), 6);
+    assert.equal(client.isExperimentalAutoBatchTpsEnabled(), true);
+
+    // Apply again, then clear via setExperimentSnapshot(undefined)
+    client.setExperimentSnapshot(expSnap);
+    assert.equal(client.getConcurrencyBudget().getMaxActiveSequences(), 2);
+    client.setExperimentSnapshot(undefined);
+    assert.equal(client.getConcurrencyBudget().getMaxActiveSequences(), 8);
+    assert.equal(client.getConcurrencyBudget().getModelMaxActiveSequences("exp-only-model"), undefined);
+    assert.equal(client.isExperimentalAutoBatchTpsEnabled(), true);
+  });
+
+  it("P1#3: hoists run-wide maxTotalTokensBudget across sequential single_agent tasks", async () => {
+    const backend = await startMockBackend({ delayMs: 2 });
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: backend.baseUrl, autoLoad: false },
+      });
+      // Each mock request returns 130-160 total tokens (seq 1: 130, seq 2: 140 -> cumulative 270 > 150),
+      // so the hoisted run-wide budget must stop task 3 before dispatch.
+      const out = await runner.run({
+        experiment: {
+          experimentId: "exp_budget_hoist",
+          assignedTreatment: "single_agent",
+          maxTotalTokensBudget: 150,
+        },
+        model: "model-alpha",
+        tasks: [
+          { id: "b1", title: "B1", prompt: "first" },
+          { id: "b2", title: "B2", prompt: "second" },
+          { id: "b3", title: "B3", prompt: "third" },
+        ],
+      });
+      assert.equal(out.completedCount, 2);
+      assert.equal(out.cancelledCount, 1);
+      assert.ok(out.receipt.fallbackEvents.some((f) => f.kind === "token_budget_exceeded"));
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("P1#4: observedTreatment matches identically between receipt and experiment.end JSONL event", async () => {
+    const backend = await startMockBackend({ delayMs: 2, verifierPass: true });
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: backend.baseUrl, autoLoad: false },
+        executeVerificationCommand: async () => ({ passed: true, exitCode: 0, summary: "ok" }),
+      });
+
+      const solo = await runner.run({
+        experiment: { experimentId: "exp_ot_solo", assignedTreatment: "single_agent" },
+        model: "model-alpha",
+        tasks: [{ id: "s1", title: "S1", prompt: "hi" }],
+      });
+      const soloEnd = solo.events.find((e) => e.type === "experiment.end");
+      assert.equal(solo.receipt.observedTreatment, "single_agent");
+      assert.equal(soloEnd?.data.observedTreatment, "single_agent");
+
+      const flatVerified = await runner.run({
+        experiment: {
+          experimentId: "exp_ot_flat_ver",
+          assignedTreatment: "flat_swarm",
+          requireVerification: true,
+        },
+        model: "model-alpha",
+        tasks: [
+          { id: "f1", title: "F1", prompt: "one" },
+          { id: "f2", title: "F2", prompt: "two" },
+        ],
+        verification: { commands: ["echo ok"] },
+      });
+      const flatEnd = flatVerified.events.find((e) => e.type === "experiment.end");
+      assert.equal(flatVerified.verification?.passed, true);
+      assert.equal(flatVerified.receipt.observedTreatment, "flat_swarm");
+      assert.equal(flatEnd?.data.observedTreatment, "flat_swarm");
+
+      const hier = await runner.run({
+        experiment: {
+          experimentId: "exp_ot_hier",
+          assignedTreatment: "hierarchical_delegation",
+          maxHierarchyDepth: 2,
+          maxHierarchyTasks: 10,
+        },
+        model: "model-alpha",
+        branches: [
+          { id: "br1", title: "Branch 1", tasks: [{ id: "h1", title: "H1", prompt: "p1" }] },
+          { id: "br2", title: "Branch 2", tasks: [{ id: "h2", title: "H2", prompt: "p2" }] },
+        ],
+      });
+      const hierEnd = hier.events.find((e) => e.type === "experiment.end");
+      assert.equal(hier.receipt.observedTreatment, "hierarchical_delegation");
+      assert.equal(hierEnd?.data.observedTreatment, "hierarchical_delegation");
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("NB#1: validateResearchReceipt fails closed on tampered configHash, invalid treatment, or inconsistent unavailable", async () => {
+    const backend = await startMockBackend({ delayMs: 1, reportOccupancy: false });
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: backend.baseUrl, autoLoad: false },
+      });
+      const out = await runner.run({
+        experiment: { experimentId: "exp_val_neg", assignedTreatment: "flat_swarm" },
+        model: "model-alpha",
+        tasks: [{ id: "v1", title: "V1", prompt: "check" }],
+      });
+      assert.equal(validateResearchReceipt(out.receipt).valid, true);
+
+      const badHash = structuredClone(out.receipt);
+      badHash.configHash = "0000000000000000000000000000000000000000000000000000000000000000";
+      assert.equal(validateResearchReceipt(badHash).valid, false);
+
+      const badTreatment = structuredClone(out.receipt) as unknown as Record<string, unknown>;
+      badTreatment.observedTreatment = "invalid_mode";
+      assert.equal(validateResearchReceipt(badTreatment).valid, false);
+
+      const badUnavailable = structuredClone(out.receipt);
+      badUnavailable.unavailable = badUnavailable.unavailable.filter(
+        (u) => u.metric !== "measured.physicalBatchOccupancy",
+      );
+      assert.equal(validateResearchReceipt(badUnavailable).valid, false);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("NB#2: HTTP 400 seed-strip retry does not consume maxRetries budget for transient 503", async () => {
+    let calls = 0;
+    const server = http.createServer(async (req, res) => {
+      const url = req.url ?? "/";
+      if (req.method === "GET" && url.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "m1", status: "ready" }] }));
+        return;
+      }
+      if (req.method === "POST" && url.includes("/chat/completions")) {
+        const chunks: Buffer[] = [];
+        for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { seed?: number };
+        calls += 1;
+        if (calls === 1 && body.seed !== undefined) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "seed is unsupported" } }));
+          return;
+        }
+        if (calls === 2) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "temporarily unavailable" } }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "ok-after-both",
+            choices: [{ message: { role: "assistant", content: "recovered" } }],
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
+        );
+        return;
+      }
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const port = (server.address() as { port: number }).port;
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: {
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          autoLoad: false,
+          maxRetries: 1,
+          retryBaseDelayMs: 5,
+        },
+      });
+      const out = await runner.run({
+        experiment: {
+          experimentId: "exp_seed_retry_budget",
+          assignedTreatment: "flat_swarm",
+          seed: 7,
+        },
+        model: "m1",
+        tasks: [{ id: "sr1", title: "SR1", prompt: "go" }],
+      });
+      assert.equal(out.completedCount, 1);
+      assert.equal(calls, 3);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("NB#3: HeadlessExperimentRunner.run() rejects concurrent overlapping runs on the same instance", async () => {
+    const backend = await startMockBackend({ delayMs: 60 });
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: backend.baseUrl, autoLoad: false },
+      });
+      const first = runner.run({
+        experiment: { experimentId: "exp_sf_1", assignedTreatment: "flat_swarm" },
+        model: "model-alpha",
+        tasks: [{ id: "s1", title: "S1", prompt: "slow" }],
+      });
+      await assert.rejects(
+        runner.run({
+          experiment: { experimentId: "exp_sf_2", assignedTreatment: "flat_swarm" },
+          model: "model-alpha",
+          tasks: [{ id: "s2", title: "S2", prompt: "overlap" }],
+        }),
+        /does not support concurrent overlapping runs/i,
+      );
+      const out = await first;
+      assert.equal(out.completedCount, 1);
+    } finally {
+      await backend.close();
+    }
   });
 });

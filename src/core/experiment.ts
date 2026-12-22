@@ -51,6 +51,41 @@ export interface ExperimentFallbackEvent {
   to?: unknown;
 }
 
+/**
+ * Shared mutable runtime state hoisted across all invocations within a single
+ * experiment run (sequential `single_agent` tasks, multi-branch hierarchical
+ * runs, and independent verification passes).
+ */
+export interface ExperimentRunState {
+  readonly startedAtMs: number;
+  readonly deadlineAtMs?: number;
+  readonly signal?: AbortSignal;
+  promptTokensUsed: number;
+  totalTokensUsed: number;
+  budgetExceededReason?: string;
+  seedRejectedByServer: boolean;
+  seedUnconfirmedNoticed: boolean;
+}
+
+export function createExperimentRunState(
+  snapshot: ExperimentConfigSnapshot,
+  signal?: AbortSignal,
+): ExperimentRunState {
+  const startedAtMs = Date.now();
+  const deadlineMs = snapshot.config.deadlineMs;
+  return {
+    startedAtMs,
+    ...(deadlineMs !== undefined && deadlineMs > 0
+      ? { deadlineAtMs: startedAtMs + deadlineMs }
+      : {}),
+    ...(signal ? { signal } : {}),
+    promptTokensUsed: 0,
+    totalTokensUsed: 0,
+    seedRejectedByServer: false,
+    seedUnconfirmedNoticed: false,
+  };
+}
+
 export interface NormalizedExperimentConfig {
   readonly experimentId: string;
   readonly tenantId?: string;

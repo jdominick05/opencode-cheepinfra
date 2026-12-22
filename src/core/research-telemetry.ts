@@ -1,8 +1,9 @@
 import type { BudgetTransitionEvent, ConcurrencyBudgetSnapshot } from "./concurrency-budget.js";
-import type {
-  ExperimentConfigSnapshot,
-  ExperimentFallbackEvent,
-  UnsupportedControlNotice,
+import {
+  computeConfigHash,
+  type ExperimentConfigSnapshot,
+  type ExperimentFallbackEvent,
+  type UnsupportedControlNotice,
 } from "./experiment.js";
 import type { GeneralizedPrefixCeiling } from "./hierarchy.js";
 import type { SwarmVerificationReport, TopologyTreatment } from "./types.js";
@@ -310,6 +311,7 @@ export class ResearchTelemetryRecorder {
   private serverReportedBatchLast: number | null = null;
   private maxHierarchyDepthObserved = 0;
   private sawSwarmRun = false;
+  private sawHierarchicalDelegation = false;
   private escalations = 0;
   private verificationRuns = 0;
   private verificationAccepted = 0;
@@ -480,11 +482,24 @@ export class ResearchTelemetryRecorder {
     if (Number.isFinite(depth) && depth > this.maxHierarchyDepthObserved) {
       this.maxHierarchyDepthObserved = Math.floor(depth);
     }
+    if (depth >= 2) {
+      this.sawHierarchicalDelegation = true;
+    }
+  }
+
+  recordHierarchicalDelegationObserved(): void {
+    this.sawHierarchicalDelegation = true;
+    if (this.maxHierarchyDepthObserved < 2) {
+      this.maxHierarchyDepthObserved = 2;
+    }
   }
 
   recordHierarchyDepth(depth: number): void {
     if (Number.isFinite(depth) && depth > this.maxHierarchyDepthObserved) {
       this.maxHierarchyDepthObserved = Math.floor(depth);
+    }
+    if (depth >= 2) {
+      this.sawHierarchicalDelegation = true;
     }
   }
 
@@ -945,7 +960,7 @@ export class ResearchTelemetryRecorder {
   }
 
   getObservedTreatment(): TopologyTreatment {
-    if (this.maxHierarchyDepthObserved >= 2) {
+    if (this.sawHierarchicalDelegation || this.maxHierarchyDepthObserved >= 2) {
       return "hierarchical_delegation";
     }
     if (this.sawSwarmRun || this.maxHierarchyDepthObserved >= 1) {
@@ -1222,6 +1237,7 @@ export class ResearchTelemetryRecorder {
     this.serverReportedBatchLast = null;
     this.maxHierarchyDepthObserved = 0;
     this.sawSwarmRun = false;
+    this.sawHierarchicalDelegation = false;
     this.escalations = 0;
     this.verificationRuns = 0;
     this.verificationAccepted = 0;
@@ -1311,6 +1327,8 @@ export function validateResearchEventLine(lineOrObj: string | unknown): {
   return { valid: errors.length === 0, errors };
 }
 
+const VALID_TREATMENTS = new Set<string>(["single_agent", "flat_swarm", "hierarchical_delegation"]);
+
 export function validateResearchReceipt(receipt: unknown): {
   valid: boolean;
   errors: string[];
@@ -1332,12 +1350,32 @@ export function validateResearchReceipt(receipt: unknown): {
   if (!rec.softwareVersions || typeof rec.softwareVersions !== "object") {
     errors.push("softwareVersions object is required");
   }
+  if (rec.assignedTreatment !== null && (typeof rec.assignedTreatment !== "string" || !VALID_TREATMENTS.has(rec.assignedTreatment))) {
+    errors.push("assignedTreatment must be null or one of single_agent|flat_swarm|hierarchical_delegation");
+  }
+  if (typeof rec.observedTreatment !== "string" || !VALID_TREATMENTS.has(rec.observedTreatment)) {
+    errors.push("observedTreatment must be one of single_agent|flat_swarm|hierarchical_delegation");
+  }
+  if (rec.configSnapshot && typeof rec.configSnapshot === "object" && !Array.isArray(rec.configSnapshot)) {
+    const snap = rec.configSnapshot as Record<string, unknown>;
+    if (snap.config && typeof snap.config === "object" && !Array.isArray(snap.config)) {
+      const expectedHash = computeConfigHash(snap.config as ExperimentConfigSnapshot["config"]);
+      if (snap.configHash !== expectedHash) {
+        errors.push(`configSnapshot.configHash mismatch (expected ${expectedHash})`);
+      }
+      if (rec.configHash !== expectedHash) {
+        errors.push(`configHash mismatch (expected ${expectedHash})`);
+      }
+    }
+  }
   if (!Array.isArray(rec.unsupportedControls)) {
     errors.push("unsupportedControls must be an array");
   }
   if (!Array.isArray(rec.fallbackEvents)) {
     errors.push("fallbackEvents must be an array");
   }
+  let occupancyIsNull: boolean | undefined;
+  let serverBatchIsNull: boolean | undefined;
   if (!rec.measured || typeof rec.measured !== "object" || Array.isArray(rec.measured)) {
     errors.push("measured section must be an object");
   } else {
@@ -1350,6 +1388,9 @@ export function validateResearchReceipt(receipt: unknown): {
     }
     if (!m.concurrency || typeof m.concurrency !== "object") {
       errors.push("measured.concurrency object is required");
+    } else {
+      const conc = m.concurrency as Record<string, unknown>;
+      serverBatchIsNull = conc.serverReportedBatchPeak === null || conc.serverReportedBatchPeak === undefined;
     }
     if (!m.durationsMs || typeof m.durationsMs !== "object") {
       errors.push("measured.durationsMs object is required");
@@ -1357,6 +1398,7 @@ export function validateResearchReceipt(receipt: unknown): {
     if (!m.tokens || typeof m.tokens !== "object") {
       errors.push("measured.tokens object is required");
     }
+    occupancyIsNull = m.physicalBatchOccupancy === null || m.physicalBatchOccupancy === undefined;
   }
   if (!rec.derived || typeof rec.derived !== "object" || Array.isArray(rec.derived)) {
     errors.push("derived section must be an object");
@@ -1371,6 +1413,32 @@ export function validateResearchReceipt(receipt: unknown): {
   }
   if (!Array.isArray(rec.unavailable)) {
     errors.push("unavailable must be an array");
+  } else {
+    const unavailMetrics = new Set(
+      rec.unavailable
+        .map((entry) =>
+          entry && typeof entry === "object" ? (entry as Record<string, unknown>).metric : undefined,
+        )
+        .filter((v): v is string => typeof v === "string"),
+    );
+    if (occupancyIsNull === true && !unavailMetrics.has("measured.physicalBatchOccupancy")) {
+      errors.push("unavailable must include measured.physicalBatchOccupancy when measured.physicalBatchOccupancy is null");
+    }
+    if (occupancyIsNull === false && unavailMetrics.has("measured.physicalBatchOccupancy")) {
+      errors.push("unavailable must not include measured.physicalBatchOccupancy when occupancy was measured");
+    }
+    if (
+      serverBatchIsNull === true &&
+      !unavailMetrics.has("measured.concurrency.serverReportedBatchPeak")
+    ) {
+      errors.push("unavailable must include measured.concurrency.serverReportedBatchPeak when serverReportedBatchPeak is null");
+    }
+    if (
+      serverBatchIsNull === false &&
+      unavailMetrics.has("measured.concurrency.serverReportedBatchPeak")
+    ) {
+      errors.push("unavailable must not include measured.concurrency.serverReportedBatchPeak when batch size was measured");
+    }
   }
 
   const leaked: string[] = [];

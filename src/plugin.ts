@@ -18,11 +18,13 @@ import {
   computeIsolatedCacheKey,
   computePrefixFingerprint,
   createExperimentSnapshot,
+  deduplicateTasks,
   formatTenantScopedProjectId,
   formatUsd,
   linkAbortSignals,
   partitionSystemParts,
   resolveConfig,
+  rewriteToolArgsForWorktree,
   runIndependentVerification,
   stabilizeChatCompletionsPayload,
   tapResponseStream,
@@ -39,6 +41,8 @@ import {
   type SwarmWaveRunResult,
   type ToolPermissionProfile,
   type VerificationCommandResult,
+  type WorkerPatch,
+  type WorkerWorkspace,
   type WorkspaceIntegrationReport,
 } from "./core/index.js";
 import { cheepinfraRpc } from "./rpc.js";
@@ -2313,27 +2317,40 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
 
                 let workspaceIntegration: WorkspaceIntegrationReport | undefined;
                 let worktreeManager: WorkspaceIsolationManager | undefined;
+                let isolationRepoDir: string | undefined;
+                const allocatedWorkspaces: WorkerWorkspace[] = [];
+                const workerWorkspaces = new Map<string, string>();
                 if (parsed.workspaceIsolation) {
-                  const repoDir =
+                  isolationRepoDir =
                     (ctx.location as { directory?: string; worktree?: string; project?: { directory?: string } })
                       .worktree ??
                     (ctx.location as { directory?: string }).directory ??
                     process.cwd();
-                  const candidateManager = new WorkspaceIsolationManager({ repoDir });
-                  const isGit = await candidateManager
-                    .verifyGitRepo()
-                    .then(() => true)
-                    .catch(() => false);
-                  if (isGit) {
-                    worktreeManager = candidateManager;
-                  }
+                  worktreeManager = new WorkspaceIsolationManager({ repoDir: isolationRepoDir });
+                  // Fail closed before dispatching modifying workers into a non-git directory.
+                  await worktreeManager.verifyGitRepo();
                 }
 
                 try {
+                const normalizedTasks = deduplicateTasks(parsed.tasks);
+                if (worktreeManager) {
+                  for (let i = 0; i < normalizedTasks.length; i += 1) {
+                    const t = normalizedTasks[i];
+                    const ws = await worktreeManager.createWorkerWorkspace({
+                      workerId: t.id,
+                      taskIndex: i,
+                      taskTitle: t.title,
+                    });
+                    allocatedWorkspaces.push(ws);
+                    workerWorkspaces.set(t.id, ws.worktreePath);
+                  }
+                }
+
                 const waveResult = await client.runSwarmWaves({
                   model: targetModel,
-                  tasks: parsed.tasks,
+                  tasks: normalizedTasks,
                   tools: bridgedDefs,
+                  workerWorkspaces,
                   sharedContext: resolvedSharedContext,
                   maxTurns: parsed.maxTurns,
                   toolTimeoutMs: parsed.toolTimeoutMs,
@@ -2344,7 +2361,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   cacheKey,
                   affinityToken: rootAffinityToken,
                   signal: toolCtx.signal,
-                  executeTool: async ({ toolCall, args, parseError, signal }) => {
+                  executeTool: async ({ toolCall, args, parseError, worktreePath, signal }) => {
                     const toolName = toolCall.function.name;
                     if (parseError) {
                       return JSON.stringify({ error: `Invalid tool arguments: ${parseError}` });
@@ -2360,9 +2377,21 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                         error: `Tool "${toolName}" is not permitted in cheepinfra_swarm waves.`,
                       });
                     }
+                    let effectiveArgs = args;
+                    if (worktreePath && isolationRepoDir) {
+                      try {
+                        effectiveArgs = rewriteToolArgsForWorktree(args, isolationRepoDir, worktreePath, {
+                          injectCwd: toolName.toLowerCase() === "bash" || toolName.toLowerCase() === "shell",
+                        });
+                      } catch (err) {
+                        return JSON.stringify({
+                          error: err instanceof Error ? err.message : String(err),
+                        });
+                      }
+                    }
                     let execOut: unknown;
                     if (typeof toolCtx.tool?.call === "function") {
-                      const invoked: unknown = toolCtx.tool.call(matchedTool.id, args);
+                      const invoked: unknown = toolCtx.tool.call(matchedTool.id, effectiveArgs);
                       execOut = Effect.isEffect(invoked)
                         ? await Effect.runPromise(
                             invoked as Effect.Effect<unknown, unknown>,
@@ -2371,8 +2400,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                         : await Promise.resolve(invoked);
                     } else {
                       execOut = await matchedTool.execute(
-                        args as Parameters<typeof matchedTool.execute>[0],
-                        { ...toolCtx, signal },
+                        effectiveArgs as Parameters<typeof matchedTool.execute>[0],
+                        {
+                          ...toolCtx,
+                          ...(worktreePath ? { cwd: worktreePath, directory: worktreePath } : {}),
+                          signal,
+                        },
                       );
                     }
                     return formatRegisteredToolResult(execOut);
@@ -2401,7 +2434,13 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 });
 
                 if (worktreeManager) {
-                  workspaceIntegration = await worktreeManager.integratePatches([]);
+                  const capturedPatches: WorkerPatch[] = [];
+                  for (const ws of allocatedWorkspaces) {
+                    capturedPatches.push(await worktreeManager.captureWorkerPatch(ws));
+                  }
+                  workspaceIntegration = await worktreeManager.integratePatches(capturedPatches, {
+                    expectedWorkerCount: allocatedWorkspaces.length,
+                  });
                 }
 
                 waveResult.inheritedSharedContext = inheritedCtx.inherited;
@@ -2420,8 +2459,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 waveResult.topologyTreatment = runTreatment;
                 emitTelemetryUpdate(true);
 
+                const worktreeSummaryLine = workspaceIntegration
+                  ? `\n- **workspace isolation:** \`${workspaceIntegration.integrated ? "integrated" : "conflict"}\` (${workspaceIntegration.mergedFiles.length} merged · ${workspaceIntegration.conflicts.length} conflict(s))`
+                  : "";
+
                 return {
-                  content: formatSwarmWaveMarkdown(waveResult, telemetry),
+                  content: `${formatSwarmWaveMarkdown(waveResult, telemetry)}${worktreeSummaryLine}`,
                   metadata: {
                     runId: waveResult.runId,
                     executionPath: waveResult.executionPath,

@@ -140,6 +140,7 @@ export async function executeToolBarrier(
   opts: {
     toolTimeoutMs: number;
     signal?: AbortSignal;
+    getWorktreePath?: (workerId: string) => string | undefined;
     onToolStart?: (entry: PendingToolCall) => void;
     onToolEnd?: (entry: PendingToolCall) => void;
   },
@@ -209,6 +210,7 @@ export async function executeToolBarrier(
             return;
           }
           signal.addEventListener("abort", onAbort, { once: true });
+          const worktreePath = opts.getWorktreePath?.(workerId);
           Promise.resolve()
             .then(() =>
               executeTool({
@@ -218,6 +220,7 @@ export async function executeToolBarrier(
                 toolCall,
                 args,
                 ...(parseError !== undefined ? { parseError } : {}),
+                ...(worktreePath ? { worktreePath } : {}),
                 signal,
               }),
             )
@@ -426,6 +429,7 @@ type TurnWorkerOutcome =
       status: number;
       retryAfterMs?: number;
       recommendedBatch?: number;
+      isSeedStripRetry?: boolean;
     };
 
 /**
@@ -490,7 +494,21 @@ export async function runMultiTurnSwarmWaves(
 
   const batchSize = tasks.length;
   deps.researchTelemetry?.recordRequestedConcurrency(batchSize);
-  deps.researchTelemetry?.recordSwarmRunObserved(1);
+  const resolvedDepth =
+    opts.hierarchyDepth !== undefined
+      ? opts.hierarchyDepth
+      : opts.role === "solo"
+        ? 0
+        : 1;
+  if (opts.role === "solo") {
+    // Keep observedTreatment === "single_agent" naturally for solo runs.
+  } else if (opts.role === "verifier") {
+    if (resolvedDepth >= 2) {
+      deps.researchTelemetry?.recordHierarchicalDelegationObserved();
+    }
+  } else {
+    deps.researchTelemetry?.recordSwarmRunObserved(resolvedDepth);
+  }
   const effort = (
     opts.effort ??
     expCfg?.reasoningEffort ??
@@ -591,7 +609,9 @@ export async function runMultiTurnSwarmWaves(
   }
 
   const masterController = new AbortController();
+  const runState = opts.runState;
   const onParentAbort = () => masterController.abort(opts.signal?.reason);
+  const onRunStateAbort = () => masterController.abort(runState?.signal?.reason);
   if (opts.signal) {
     if (opts.signal.aborted) {
       masterController.abort(opts.signal.reason);
@@ -599,42 +619,93 @@ export async function runMultiTurnSwarmWaves(
       opts.signal.addEventListener("abort", onParentAbort, { once: true });
     }
   }
+  if (runState?.signal) {
+    if (runState.signal.aborted) {
+      masterController.abort(runState.signal.reason);
+    } else {
+      runState.signal.addEventListener("abort", onRunStateAbort, { once: true });
+    }
+  }
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-  if (expCfg?.deadlineMs && expCfg.deadlineMs > 0) {
-    deadlineTimer = setTimeout(() => {
+  const remainingDeadlineMs =
+    runState?.deadlineAtMs !== undefined
+      ? runState.deadlineAtMs - Date.now()
+      : expCfg?.deadlineMs && expCfg.deadlineMs > 0
+        ? expCfg.deadlineMs
+        : undefined;
+  if (remainingDeadlineMs !== undefined) {
+    if (remainingDeadlineMs <= 0) {
       if (!masterController.signal.aborted) {
         emitFallback({
           kind: "experiment_deadline_exceeded",
-          detail: `Experiment deadline of ${expCfg.deadlineMs}ms elapsed.`,
+          detail: "Experiment deadline already elapsed before dispatch.",
         });
         masterController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
       }
-    }, expCfg.deadlineMs);
-    deadlineTimer.unref?.();
+    } else if (runState?.deadlineAtMs === undefined) {
+      deadlineTimer = setTimeout(() => {
+        if (!masterController.signal.aborted) {
+          emitFallback({
+            kind: "experiment_deadline_exceeded",
+            detail: `Experiment deadline of ${remainingDeadlineMs}ms elapsed.`,
+          });
+          masterController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
+        }
+      }, remainingDeadlineMs);
+      deadlineTimer.unref?.();
+    }
   }
-  let seedRejectedByServer = false;
-  let cumulativePromptTokens = 0;
-  let cumulativeCompletionTokens = 0;
-  let tokenBudgetExceeded = false;
+  let localSeedRejected = false;
+  let localSeedUnconfirmed = false;
+  let localPromptTokens = 0;
+  let localCompletionTokens = 0;
+  let tokenBudgetExceeded = Boolean(runState?.budgetExceededReason);
+  if (tokenBudgetExceeded && !masterController.signal.aborted) {
+    masterController.abort(new DOMException(runState!.budgetExceededReason!, "AbortError"));
+  }
   const maxPromptBudget = expCfg?.maxPromptTokensBudget;
   const maxTotalBudget = expCfg?.maxTotalTokensBudget;
+  const isSeedRejected = () => (runState ? runState.seedRejectedByServer : localSeedRejected);
+  const markSeedRejected = () => {
+    const first = !isSeedRejected();
+    if (runState) runState.seedRejectedByServer = true;
+    localSeedRejected = true;
+    return first;
+  };
+  const isSeedUnconfirmed = () =>
+    runState ? runState.seedUnconfirmedNoticed : localSeedUnconfirmed;
+  const markSeedUnconfirmed = () => {
+    if (runState) runState.seedUnconfirmedNoticed = true;
+    localSeedUnconfirmed = true;
+  };
+  const addBudgetUsage = (p: number, c: number) => {
+    localPromptTokens += p;
+    localCompletionTokens += c;
+    if (runState) {
+      runState.promptTokensUsed += p;
+      runState.totalTokensUsed += p + c;
+    }
+  };
   const checkTokenBudget = () => {
     if (tokenBudgetExceeded) return;
-    if (maxPromptBudget !== undefined && cumulativePromptTokens > maxPromptBudget) {
+    const usedPrompt = runState ? runState.promptTokensUsed : localPromptTokens;
+    const usedTotal = runState
+      ? runState.totalTokensUsed
+      : localPromptTokens + localCompletionTokens;
+    if (maxPromptBudget !== undefined && usedPrompt > maxPromptBudget) {
       tokenBudgetExceeded = true;
+      if (runState) runState.budgetExceededReason = "token_budget_exceeded";
       emitFallback({
         kind: "token_budget_exceeded",
-        detail: `Prompt tokens (${cumulativePromptTokens}) exceeded maxPromptTokensBudget (${maxPromptBudget}).`,
+        detail: `Prompt tokens (${usedPrompt}) exceeded maxPromptTokensBudget (${maxPromptBudget}).`,
       });
       masterController.abort(new DOMException("token_budget_exceeded", "AbortError"));
-    } else if (
-      maxTotalBudget !== undefined &&
-      cumulativePromptTokens + cumulativeCompletionTokens > maxTotalBudget
-    ) {
+    } else if (maxTotalBudget !== undefined && usedTotal > maxTotalBudget) {
       tokenBudgetExceeded = true;
+      if (runState) runState.budgetExceededReason = "token_budget_exceeded";
       emitFallback({
         kind: "token_budget_exceeded",
-        detail: `Total tokens (${cumulativePromptTokens + cumulativeCompletionTokens}) exceeded maxTotalTokensBudget (${maxTotalBudget}).`,
+        detail: `Total tokens (${usedTotal}) exceeded maxTotalTokensBudget (${maxTotalBudget}).`,
       });
       masterController.abort(new DOMException("token_budget_exceeded", "AbortError"));
     }
@@ -887,7 +958,7 @@ export async function runMultiTurnSwarmWaves(
         agentId: w.id,
         parentAgentId: sessionId,
         rootSessionId: opts.sessionId ?? sessionId,
-        depth: 1,
+        depth: resolvedDepth,
         role: opts.role ?? "worker",
       });
     }
@@ -1022,7 +1093,7 @@ export async function runMultiTurnSwarmWaves(
                     turn,
                     attempt: attempts,
                   });
-              const useSeed = configuredSeed !== undefined && !seedRejectedByServer;
+              const useSeed = configuredSeed !== undefined && !isSeedRejected();
               const payload: Record<string, unknown> = {
                 model: opts.model,
                 messages: worker.messages,
@@ -1193,8 +1264,7 @@ export async function runMultiTurnSwarmWaves(
                   if (resp.status === 400 && useSeed) {
                     const errBody = await resp.text().catch(() => "");
                     if (/seed/i.test(errBody)) {
-                      const firstRejection = !seedRejectedByServer;
-                      seedRejectedByServer = true;
+                      const firstRejection = markSeedRejected();
                       leaseReleaseReason = "retry";
                       if (firstRejection) {
                         emitUnsupported({
@@ -1225,6 +1295,7 @@ export async function runMultiTurnSwarmWaves(
                         kind: "retry",
                         entry,
                         status: resp.status,
+                        isSeedStripRetry: true,
                         ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
                       };
                     }
@@ -1443,7 +1514,8 @@ export async function runMultiTurnSwarmWaves(
                 compiledBatchBucket = mergedMeta.compiledBatchBucket;
                 const finalBackendRequestId = backendRequestId ?? responseId;
 
-                if (useSeed && !responseSystemFingerprint && seedAppliedHeader !== true) {
+                if (useSeed && !responseSystemFingerprint && seedAppliedHeader !== true && !isSeedUnconfirmed()) {
+                  markSeedUnconfirmed();
                   emitUnsupported({
                     control: "seed",
                     requested: configuredSeed,
@@ -1594,8 +1666,7 @@ export async function runMultiTurnSwarmWaves(
           }
 
           const w = outcome.worker;
-          cumulativePromptTokens += outcome.promptTokens;
-          cumulativeCompletionTokens += outcome.completionTokens;
+          addBudgetUsage(outcome.promptTokens, outcome.completionTokens);
           checkTokenBudget();
           if (globalWaveCount === 1) {
             firstWavePromptTokens += outcome.promptTokens;
@@ -1861,7 +1932,7 @@ export async function runMultiTurnSwarmWaves(
             resetLiveWorkerForRetry(trackers[item.entry.worker.originalIndex]);
             return {
               ...item.entry,
-              attempts: item.entry.attempts + 1,
+              attempts: item.isSeedStripRetry ? item.entry.attempts : item.entry.attempts + 1,
             };
           });
           queue.unshift(...requeued);
@@ -1904,6 +1975,8 @@ export async function runMultiTurnSwarmWaves(
         const barrierRes = await executeToolBarrier(turnToolCalls, opts.executeTool, {
           toolTimeoutMs,
           signal: masterController.signal,
+          getWorktreePath: (workerId) =>
+            opts.workerWorkspaces?.get(workerId) ?? opts.getWorkerWorktreePath?.(workerId),
           onToolStart: (entry) => {
             deps.researchTelemetry?.recordToolStart({
               agentId: entry.workerId,
@@ -2189,6 +2262,7 @@ export async function runMultiTurnSwarmWaves(
       clearInterval(tickTimer);
     }
     opts.signal?.removeEventListener("abort", onParentAbort);
+    runState?.signal?.removeEventListener("abort", onRunStateAbort);
     if (deps.config.sendExtensionHeaders && opts.ephemeral !== false) {
       void deps.completeSwarm(swarmId, {
         reason: masterController.signal.aborted ? "cancelled" : "completed",

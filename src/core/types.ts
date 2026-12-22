@@ -1,7 +1,7 @@
 import type { ChatToolCall } from "./sse.js";
 import type { AutoBatchObjective, AutoBatchReason } from "./auto-batch.js";
 import type { ConcurrencyBudgetSnapshot } from "./concurrency-budget.js";
-import type { ResearchExperimentConfig } from "./experiment.js";
+import type { ExperimentRunState, ResearchExperimentConfig } from "./experiment.js";
 import type { GeneralizedPrefixCeiling } from "./hierarchy.js";
 
 export type TopologyTreatment = "single_agent" | "flat_swarm" | "hierarchical_delegation";
@@ -276,6 +276,8 @@ export interface SwarmRunOptions {
   affinityToken?: string;
   pinTtlS?: number;
   ephemeral?: boolean;
+  hierarchyDepth?: number;
+  runState?: ExperimentRunState;
   signal?: AbortSignal;
   onProgress?: (progress: SwarmProgressUpdate) => void;
 }
@@ -347,6 +349,7 @@ export interface SwarmToolExecutionContext {
   toolCall: ChatToolCall;
   args: unknown;
   parseError?: string;
+  worktreePath?: string;
   signal: AbortSignal;
 }
 
@@ -388,6 +391,10 @@ export interface SwarmWaveRunOptions {
   pinTtlS?: number;
   ephemeral?: boolean;
   cacheKey?: string;
+  hierarchyDepth?: number;
+  runState?: ExperimentRunState;
+  workerWorkspaces?: Map<string, string>;
+  getWorkerWorktreePath?: (workerId: string) => string | undefined;
   signal?: AbortSignal;
   onProgress?: (progress: SwarmWaveProgressUpdate) => void;
 }

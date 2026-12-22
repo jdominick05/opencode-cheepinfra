@@ -82,6 +82,68 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
+const PATH_ARG_KEYS = new Set(["path", "filePath", "file_path", "file", "target", "cwd", "workdir", "directory"]);
+
+function rewriteSinglePath(rawValue: string, repoResolved: string, worktreeResolved: string, key: string): string {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return rawValue;
+
+  // Resolve relative paths against the worktree root; reject traversal outside worktree.
+  const isAbs = path.isAbsolute(trimmed);
+  if (!isAbs) {
+    const candidate = path.resolve(worktreeResolved, trimmed);
+    const rel = path.relative(worktreeResolved, candidate);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(`Tool argument "${key}" escapes isolated worktree: ${rawValue}`);
+    }
+    return candidate;
+  }
+
+  const absNormalized = path.resolve(trimmed);
+  // Already inside the worktree: keep as-is.
+  const relToWt = path.relative(worktreeResolved, absNormalized);
+  if (!relToWt.startsWith("..") && !path.isAbsolute(relToWt)) {
+    return absNormalized;
+  }
+
+  // Rooted inside repoDir: remap cleanly into the isolated worktree.
+  const relToRepo = path.relative(repoResolved, absNormalized);
+  if (!relToRepo.startsWith("..") && !path.isAbsolute(relToRepo)) {
+    return path.resolve(worktreeResolved, relToRepo);
+  }
+
+  throw new Error(`Tool argument "${key}" targets path outside isolated worktree: ${rawValue}`);
+}
+
+/**
+ * Rewrites file/directory path fields inside a worker's tool call arguments so
+ * host tools operate strictly inside the worker's detached git worktree.
+ * Throws if a path attempts to escape the worktree or target `repoDir` directly.
+ */
+export function rewriteToolArgsForWorktree(
+  args: unknown,
+  repoDir: string,
+  worktreePath: string,
+  opts?: { injectCwd?: boolean },
+): unknown {
+  const repoResolved = path.resolve(repoDir);
+  const worktreeResolved = path.resolve(worktreePath);
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return args;
+  }
+  const src = args as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...src };
+  for (const [k, v] of Object.entries(src)) {
+    if (PATH_ARG_KEYS.has(k) && typeof v === "string") {
+      out[k] = rewriteSinglePath(v, repoResolved, worktreeResolved, k);
+    }
+  }
+  if (opts?.injectCwd && typeof out.cwd !== "string" && typeof out.workdir !== "string") {
+    out.cwd = worktreeResolved;
+  }
+  return out;
+}
+
 /**
  * Manages ephemeral detached Git worktrees for concurrent worker edits,
  * capturing binary-safe diffs (including newly created files), staging
@@ -236,11 +298,35 @@ export class WorkspaceIsolationManager {
 
   async integratePatches(
     patches: WorkerPatch[],
-    opts?: { applyToTarget?: boolean },
+    opts?: { applyToTarget?: boolean; expectedWorkerCount?: number },
   ): Promise<WorkspaceIntegrationReport> {
     const startMs = Date.now();
     const applyToTarget = opts?.applyToTarget !== false;
+    const expectedWorkerCount =
+      typeof opts?.expectedWorkerCount === "number" && Number.isFinite(opts.expectedWorkerCount)
+        ? Math.max(0, Math.floor(opts.expectedWorkerCount))
+        : 0;
     const baseCommit = this.baseCommit ?? (await this.verifyGitRepo());
+
+    if (patches.length === 0 && expectedWorkerCount > 0) {
+      return {
+        mode: "worktree_isolated",
+        baseCommit,
+        workerPatches: [],
+        mergedFiles: [],
+        conflicts: [
+          {
+            workerId: "isolation",
+            taskTitle: "Worktree isolation setup",
+            files: [],
+            reason: `Expected patches from ${expectedWorkerCount} worker(s) but none were captured.`,
+          },
+        ],
+        integrated: false,
+        durationMs: Math.max(1, Date.now() - startMs),
+      };
+    }
+
     const ordered = [...patches].sort((a, b) => {
       if (a.taskIndex !== b.taskIndex) return a.taskIndex - b.taskIndex;
       return a.workerId.localeCompare(b.workerId);
