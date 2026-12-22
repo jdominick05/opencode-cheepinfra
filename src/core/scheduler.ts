@@ -1,5 +1,11 @@
 import type { AutoBatchObservation, AutoBatchRecommendation } from "./auto-batch.js";
 import { computeBranchKey, computeHierarchicalCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
+import type {
+  ConcurrencyLease,
+  ConcurrencyReleaseReason,
+  GlobalConcurrencyBudget,
+} from "./concurrency-budget.js";
+import { computePrefixAmortization, extractSwarmEscalations } from "./hierarchy.js";
 import {
   LIVE_PROGRESS_TICK_MS,
   buildLiveSwarmSnapshot,
@@ -279,6 +285,7 @@ export interface SwarmWaveSchedulerRequestMeta {
 export interface SwarmWaveSchedulerDeps {
   config: CheepInfraPluginConfig;
   telemetry: TelemetryTracker;
+  concurrencyBudget?: GlobalConcurrencyBudget;
   fetchImpl: typeof fetch;
   getCachedModel: (modelId: string) => NormalizedModel | undefined;
   getRecommendedBatch: (modelId: string) => number | undefined;
@@ -595,6 +602,9 @@ export async function runMultiTurnSwarmWaves(
   let lastWaveSize = 0;
   let activeInflight = 0;
   let peakSimultaneousAgents = 0;
+  let firstWavePromptTokens = 0;
+  let firstWaveCachedTokens = 0;
+  let firstWaveWorkerCount = 0;
   const turnSummaries: SwarmWaveTurnSummary[] = [];
   const requestMeta: SwarmWaveSchedulerRequestMeta[] = [];
 
@@ -782,6 +792,9 @@ export async function runMultiTurnSwarmWaves(
             ? deps.packWaveSize(queue.length, currentWaveSize, autoBatchRec.optimalBuckets)
             : Math.max(1, Math.min(queue.length, currentWaveSize));
         const wave = queue.splice(0, waveLimit);
+        if (globalWaveCount === 1) {
+          firstWaveWorkerCount = wave.length;
+        }
         lastWaveSize = wave.length;
         if (wave.length > peakWaveSize) peakWaveSize = wave.length;
 
@@ -905,6 +918,8 @@ export async function runMultiTurnSwarmWaves(
               let compiledBatchBucket: number | undefined;
               let streamMeta: CheepInfraStreamMeta | undefined;
               let countedInflight = false;
+              let lease: ConcurrencyLease | undefined;
+              let leaseReleaseReason: ConcurrencyReleaseReason = "completed";
 
               try {
                 const extHeaders = buildSwarmRequestHeaders({
@@ -933,6 +948,18 @@ export async function runMultiTurnSwarmWaves(
                   ...(activeAffinityToken ? { affinityToken: activeAffinityToken } : {}),
                   pinTtlS: currentPinTtlS,
                 });
+
+                if (deps.concurrencyBudget) {
+                  lease = await deps.concurrencyBudget.acquire({
+                    role: opts.role ?? "worker",
+                    swarmSize: batchSize,
+                    swarmRemaining: activeCount,
+                    sessionId,
+                    swarmId,
+                    signal: masterController.signal,
+                    leaseTimeoutMs: Math.max(deps.config.requestTimeoutMs, 60_000),
+                  });
+                }
 
                 activeInflight += 1;
                 countedInflight = true;
@@ -995,6 +1022,7 @@ export async function runMultiTurnSwarmWaves(
                     attempts < deps.config.maxRetries &&
                     !masterController.signal.aborted
                   ) {
+                    leaseReleaseReason = "retry";
                     await resp.body?.cancel().catch(() => undefined);
                     const retryAfterMs = parseRetryAfterMs(
                       resp.headers.get("retry-after"),
@@ -1195,6 +1223,7 @@ export async function runMultiTurnSwarmWaves(
               } catch (err) {
                 const durationMs = Math.max(1, Date.now() - workerStart);
                 const cancelled = isAbortError(err, opts.signal);
+                leaseReleaseReason = cancelled ? "abort" : "error";
                 return {
                   kind: "done",
                   worker,
@@ -1228,6 +1257,10 @@ export async function runMultiTurnSwarmWaves(
                   activeInflight = Math.max(0, activeInflight - 1);
                   countedInflight = false;
                 }
+                if (lease) {
+                  lease.release(leaseReleaseReason);
+                  lease = undefined;
+                }
                 if (isLeader) {
                   signalLeaderReady?.();
                 }
@@ -1256,6 +1289,10 @@ export async function runMultiTurnSwarmWaves(
           }
 
           const w = outcome.worker;
+          if (globalWaveCount === 1) {
+            firstWavePromptTokens += outcome.promptTokens;
+            firstWaveCachedTokens += outcome.cachedTokens;
+          }
           w.turns += 1;
           w.retries += outcome.attempts;
           w.durationMs += outcome.durationMs;
@@ -1687,6 +1724,15 @@ export async function runMultiTurnSwarmWaves(
           ) / 10000
         : undefined;
 
+    const escalations = extractSwarmEscalations(results);
+    const amortization = computePrefixAmortization({
+      totalPromptTokens,
+      durationMs: totalDurationMs,
+      firstWavePromptTokens,
+      firstWaveCachedTokens,
+      firstWaveWorkerCount,
+    });
+
     const runResult: SwarmWaveRunResult = {
       runId,
       executionPath: "runSwarmWaves",
@@ -1720,6 +1766,12 @@ export async function runMultiTurnSwarmWaves(
             autoBatchObjective: liveTracker.objective,
           }
         : {}),
+      escalations,
+      escalationNeeded: escalations.length > 0,
+      effectivePromptTokPerSec: amortization.effectivePromptTokPerSec,
+      firstWaveCacheHitPct: amortization.firstWaveCacheHitPct,
+      firstWaveTheoreticalMaxCachePct: amortization.firstWaveTheoreticalMaxCachePct,
+      firstWaveCacheEfficiencyPct: amortization.firstWaveCacheEfficiencyPct,
       turnSummaries,
       results,
     };

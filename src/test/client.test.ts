@@ -669,6 +669,7 @@ describe("CheepInfraClient", () => {
           maxRetries: 3,
           retryBaseDelayMs: 15,
           retryMaxDelayMs: 200,
+          globalMaxActiveSequences: 16,
         }),
       );
       await client.discoverModels();
@@ -2378,6 +2379,131 @@ describe("swarm/1 v0.3.0 wire lockstep & 4-tier batch telemetry", () => {
       assert.equal(finalUpdate.isEstimatedTokPerSec, false);
       assert.equal(finalUpdate.cacheHitPct, 75);
       assert.ok((finalUpdate.liveAggTokPerSec ?? 0) > 0);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("caps concurrent runParallelSwarm calls at globalMaxActiveSequences=8, reclaims slots before retry backoff, and records prefix amortization & escalations", async () => {
+    let inflight = 0;
+    let peakInflight = 0;
+    let injected429 = false;
+    let activeDuringBackoff = -1;
+    let otherStartedDuringBackoff = false;
+    let backoffStartMs = 0;
+
+    const mock = await listenMockServer((req, res) => {
+      if (req.method === "GET" && req.url === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "cap-model",
+                cheepinfra: {
+                  status: "ready",
+                  swarm: { max_parallel_agents: 16, optimal_batch_sizes: [1, 4, 8, 16] },
+                  prefix_cache: { supports_single_flight: true },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        let raw = "";
+        req.on("data", (c) => (raw += c));
+        req.on("end", () => {
+          const body = JSON.parse(raw) as { messages: Array<{ content: string }> };
+          const prompt = body.messages[body.messages.length - 1]?.content ?? "";
+          inflight += 1;
+          if (inflight > peakInflight) peakInflight = inflight;
+
+          if (prompt === "retry-me" && !injected429) {
+            injected429 = true;
+            backoffStartMs = Date.now();
+            inflight -= 1;
+            res.writeHead(429, {
+              "Content-Type": "application/json",
+              "Retry-After": "0.08",
+            });
+            res.end(JSON.stringify({ error: "rate limited" }));
+            return;
+          }
+
+          if (backoffStartMs > 0 && Date.now() - backoffStartMs < 70 && prompt !== "retry-me") {
+            otherStartedDuringBackoff = true;
+            activeDuringBackoff = inflight;
+          }
+
+          const reply =
+            prompt === "escalate-me"
+              ? 'Blocked.\n```cheepinfra-escalation\n{"needed":true,"reason":"Auth ambiguous","blockingDecision":"Pick auth scheme","options":["JWT","Session"]}\n```'
+              : `ok:${prompt}`;
+
+          setTimeout(() => {
+            inflight -= 1;
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
+            res.write(
+              `data: ${JSON.stringify({
+                usage: {
+                  prompt_tokens: 1000,
+                  completion_tokens: 20,
+                  prompt_tokens_details: { cached_tokens: 875 },
+                },
+              })}\n\n`,
+            );
+            res.write("data: [DONE]\n\n");
+            res.end();
+          }, 25);
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      const client = new CheepInfraClient(
+        resolveConfig({
+          baseUrl: mock.url,
+          autoLoad: false,
+          globalMaxActiveSequences: 8,
+          retryBaseDelayMs: 20,
+        }),
+      );
+      await client.discoverModels();
+
+      const tasksA = Array.from({ length: 8 }, (_, i) => ({
+        id: `a${i}`,
+        title: `A${i}`,
+        prompt: i === 0 ? "escalate-me" : `a-${i}`,
+      }));
+      const tasksB = Array.from({ length: 8 }, (_, i) => ({
+        id: `b${i}`,
+        title: `B${i}`,
+        prompt: i === 0 ? "retry-me" : `b-${i}`,
+      }));
+
+      const [resA, resB] = await Promise.all([
+        client.runParallelSwarm({ model: "cap-model", tasks: tasksA, sharedContext: "CTX" }),
+        client.runParallelSwarm({ model: "cap-model", tasks: tasksB, sharedContext: "CTX" }),
+      ]);
+
+      assert.ok(peakInflight <= 8, `Expected peakInflight <= 8, got ${peakInflight}`);
+      assert.equal(otherStartedDuringBackoff, true, "Expected queued worker to claim slot during retry backoff");
+      assert.ok(activeDuringBackoff >= 1);
+      assert.ok(client.getConcurrencyBudget().snapshot().slotReclamations > 0);
+
+      assert.equal(resA.escalationNeeded, true);
+      assert.equal(resA.escalations?.length, 1);
+      assert.equal(resA.firstWaveCacheHitPct, 87.5);
+      assert.equal(resA.firstWaveTheoreticalMaxCachePct, 87.5);
+      assert.equal(resA.firstWaveCacheEfficiencyPct, 100);
+      assert.ok((resA.effectivePromptTokPerSec ?? 0) > 0);
+      assert.ok(resB.results.every((r) => r.status === "ok"));
     } finally {
       await mock.close();
     }

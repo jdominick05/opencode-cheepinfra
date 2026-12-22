@@ -1,0 +1,463 @@
+import type {
+  PrefixAmortizationMetrics,
+  SwarmEscalation,
+  SwarmRunOptions,
+  SwarmRunResult,
+  SwarmVerificationReport,
+  VerificationCheckResult,
+} from "./types.js";
+
+const ESCALATION_FENCE_RE = /```cheepinfra-escalation\s*\r?\n([\s\S]*?)```/i;
+const VERIFICATION_FENCE_RE = /```cheepinfra-verification\s*\r?\n([\s\S]*?)```/i;
+const JSON_FENCE_RE = /```json\s*\r?\n([\s\S]*?)```/gi;
+
+function asRecord(val: unknown): Record<string, unknown> | undefined {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : undefined;
+}
+
+function normalizeStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+function parseEscalationObject(
+  raw: unknown,
+  meta?: { workerId?: string; taskTitle?: string },
+): SwarmEscalation | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+
+  const nested = asRecord(obj.escalation);
+  const candidate = nested ?? obj;
+
+  // Require an explicit escalation envelope when parsed from generic ```json fences.
+  if (candidate.needed !== true) return undefined;
+
+  const reason = typeof candidate.reason === "string" ? candidate.reason.trim() : "";
+  const rawBlocking =
+    typeof candidate.blockingDecision === "string"
+      ? candidate.blockingDecision
+      : typeof candidate.blocking_decision === "string"
+        ? candidate.blocking_decision
+        : "";
+  const blockingDecision = rawBlocking.trim();
+  if (!reason || !blockingDecision) return undefined;
+
+  let options: string[] = [];
+  if (candidate.options !== undefined) {
+    const normalized = normalizeStringArray(candidate.options);
+    if (!normalized) return undefined;
+    options = normalized;
+  }
+
+  const rawAffected = candidate.affectedFiles ?? candidate.affected_files;
+  const affectedFiles = rawAffected !== undefined ? normalizeStringArray(rawAffected) : undefined;
+
+  return {
+    needed: true,
+    reason,
+    blockingDecision,
+    options,
+    ...(affectedFiles && affectedFiles.length > 0 ? { affectedFiles } : {}),
+    ...(meta?.workerId ? { workerId: meta.workerId } : {}),
+    ...(meta?.taskTitle ? { taskTitle: meta.taskTitle } : {}),
+  };
+}
+
+/**
+ * Deterministically parses a structured frontier escalation block emitted by a
+ * worker or coordinator. Recognizes fenced ```` ```cheepinfra-escalation ```` blocks
+ * or ```` ```json ```` blocks carrying an explicit escalation envelope (`needed: true`
+ * plus `reason` and `blockingDecision`/`blocking_decision`).
+ */
+export function parseEscalationFromOutput(
+  text: string,
+  meta?: { workerId?: string; taskTitle?: string },
+): SwarmEscalation | undefined {
+  if (!text || typeof text !== "string") return undefined;
+
+  const dedicatedMatch = text.match(ESCALATION_FENCE_RE);
+  if (dedicatedMatch?.[1]) {
+    try {
+      const parsed = JSON.parse(dedicatedMatch[1].trim());
+      const escalation = parseEscalationObject(parsed, meta);
+      if (escalation) return escalation;
+    } catch {
+      // Malformed block does not produce a false positive escalation.
+    }
+  }
+
+  JSON_FENCE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = JSON_FENCE_RE.exec(text)) !== null) {
+    const raw = match[1]?.trim();
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      const obj = asRecord(parsed);
+      if (!obj) continue;
+      const hasEnvelope = obj.escalation !== undefined || obj.cheepinfra_escalation === true;
+      if (!hasEnvelope) continue;
+      const escalation = parseEscalationObject(obj, meta);
+      if (escalation) return escalation;
+    } catch {
+      // Ignore unrelated JSON blocks.
+    }
+  }
+
+  return undefined;
+}
+
+export function extractSwarmEscalations(
+  results: Array<{ id: string; title: string; content: string }>,
+): SwarmEscalation[] {
+  const out: SwarmEscalation[] = [];
+  for (const r of results) {
+    const parsed = parseEscalationFromOutput(r.content, {
+      workerId: r.id,
+      taskTitle: r.title,
+    });
+    if (parsed) {
+      out.push(parsed);
+    }
+  }
+  return out;
+}
+
+function normalizeCheckArray(raw: unknown): VerificationCheckResult[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: VerificationCheckResult[] = [];
+  for (const item of raw) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : "check";
+    const passed = rec.passed === true;
+    const summary = typeof rec.summary === "string" ? rec.summary.trim() : passed ? "passed" : "failed";
+    const durationMs =
+      typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs) && rec.durationMs >= 0
+        ? Math.floor(rec.durationMs)
+        : 0;
+    const command = typeof rec.command === "string" && rec.command.trim() ? rec.command.trim() : undefined;
+    const exitCode =
+      typeof rec.exitCode === "number" && Number.isFinite(rec.exitCode)
+        ? Math.floor(rec.exitCode)
+        : undefined;
+    out.push({
+      name,
+      ...(command ? { command } : {}),
+      passed,
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      durationMs,
+      summary,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseVerdictObject(
+  raw: unknown,
+): { passed: boolean; summary: string; checks?: VerificationCheckResult[] } | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+
+  let passed: boolean | undefined;
+  if (typeof obj.passed === "boolean") {
+    passed = obj.passed;
+  } else if (typeof obj.verdict === "string") {
+    const lower = obj.verdict.trim().toLowerCase();
+    if (lower === "pass" || lower === "passed" || lower === "accept" || lower === "accepted") {
+      passed = true;
+    } else if (
+      lower === "fail" ||
+      lower === "failed" ||
+      lower === "reject" ||
+      lower === "rejected"
+    ) {
+      passed = false;
+    }
+  }
+
+  if (passed === undefined) return undefined;
+
+  const summary =
+    typeof obj.summary === "string" && obj.summary.trim()
+      ? obj.summary.trim()
+      : passed
+        ? "Verification passed."
+        : "Verification rejected.";
+  const checks = normalizeCheckArray(obj.checks);
+  return {
+    passed,
+    summary,
+    ...(checks ? { checks } : {}),
+  };
+}
+
+/**
+ * Parses an independent verifier verdict block. Fail-closed: if the output is
+ * malformed or lacks an explicit passing verdict, returns `{ passed: false }`.
+ */
+export function parseVerifierVerdict(text: string): {
+  passed: boolean;
+  summary: string;
+  checks?: VerificationCheckResult[];
+} {
+  if (!text || typeof text !== "string") {
+    return {
+      passed: false,
+      summary: "Verifier produced empty output (fail-closed).",
+    };
+  }
+
+  const dedicatedMatch = text.match(VERIFICATION_FENCE_RE);
+  if (dedicatedMatch?.[1]) {
+    try {
+      const parsed = JSON.parse(dedicatedMatch[1].trim());
+      const verdict = parseVerdictObject(parsed);
+      if (verdict) return verdict;
+    } catch {
+      return {
+        passed: false,
+        summary: "Malformed cheepinfra-verification JSON block (fail-closed).",
+      };
+    }
+  }
+
+  JSON_FENCE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = JSON_FENCE_RE.exec(text)) !== null) {
+    const raw = match[1]?.trim();
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      const verdict = parseVerdictObject(parsed);
+      if (verdict) return verdict;
+    } catch {
+      // Continue searching other JSON blocks.
+    }
+  }
+
+  return {
+    passed: false,
+    summary: "Verifier output did not contain a valid passing verdict block (fail-closed).",
+  };
+}
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Computes prefix amortization telemetry for a swarm run:
+ * - effective prompt tok/s = totalPromptTokens / (durationMs / 1000)
+ * - first-wave cache hit % = firstWaveCachedTokens / firstWavePromptTokens * 100
+ * - first-wave theoretical max cache % = (N - 1) / N * 100 for N >= 2
+ * - first-wave cache efficiency % = actual / theoretical * 100
+ */
+export function computePrefixAmortization(input: {
+  totalPromptTokens: number;
+  durationMs: number;
+  firstWavePromptTokens: number;
+  firstWaveCachedTokens: number;
+  firstWaveWorkerCount: number;
+}): PrefixAmortizationMetrics {
+  const effectivePromptTokPerSec =
+    input.totalPromptTokens > 0 && input.durationMs > 0
+      ? round1(input.totalPromptTokens / (input.durationMs / 1000))
+      : null;
+  const firstWaveCacheHitPct =
+    input.firstWavePromptTokens > 0
+      ? round2((Math.min(input.firstWavePromptTokens, input.firstWaveCachedTokens) / input.firstWavePromptTokens) * 100)
+      : null;
+  const firstWaveTheoreticalMaxCachePct =
+    input.firstWaveWorkerCount >= 2
+      ? round2(((input.firstWaveWorkerCount - 1) / input.firstWaveWorkerCount) * 100)
+      : null;
+  const firstWaveCacheEfficiencyPct =
+    firstWaveCacheHitPct !== null &&
+    firstWaveTheoreticalMaxCachePct !== null &&
+    firstWaveTheoreticalMaxCachePct > 0
+      ? round2((firstWaveCacheHitPct / firstWaveTheoreticalMaxCachePct) * 100)
+      : null;
+
+  return {
+    effectivePromptTokPerSec,
+    firstWaveCacheHitPct,
+    firstWaveTheoreticalMaxCachePct,
+    firstWaveCacheEfficiencyPct,
+  };
+}
+
+export interface VerificationCommandResult {
+  passed: boolean;
+  exitCode?: number;
+  summary: string;
+}
+
+export type VerificationCommandExecutor = (
+  command: string,
+  opts: { signal?: AbortSignal; timeoutMs: number },
+) => Promise<VerificationCommandResult>;
+
+export interface RunIndependentVerificationOptions {
+  client: {
+    runParallelSwarm: (opts: SwarmRunOptions) => Promise<SwarmRunResult>;
+  };
+  model: string;
+  sharedContext?: string;
+  swarmId?: string;
+  sessionId?: string;
+  affinityToken?: string;
+  cacheKey?: string;
+  workerSummary: string;
+  verificationCommands?: string[];
+  verificationPrompt?: string;
+  executeCommand?: VerificationCommandExecutor;
+  toolTimeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+function summarizeWorkerAndChecks(
+  workerSummary: string,
+  checks: VerificationCheckResult[],
+  verificationPrompt?: string,
+): string {
+  const lines: string[] = [
+    "You are an independent verifier reviewing delegated worker output before acceptance.",
+    "Evaluate correctness, completeness, and every command check result strictly.",
+    "If any check failed or evidence is incomplete, reject (`\"passed\": false`).",
+    "",
+  ];
+  if (verificationPrompt && verificationPrompt.trim()) {
+    lines.push("Verification criteria:", verificationPrompt.trim(), "");
+  }
+  lines.push("Worker output summary:", workerSummary.trim() || "(none)", "");
+  if (checks.length > 0) {
+    lines.push("Executed verification command results:");
+    for (const c of checks) {
+      const status = c.passed ? "PASS" : "FAIL";
+      const exitPart = c.exitCode !== undefined ? ` (exit ${c.exitCode})` : "";
+      lines.push(`- [${status}] ${c.command ?? c.name}${exitPart}: ${c.summary}`);
+    }
+    lines.push("");
+  }
+  lines.push(
+    "Respond ONLY with a concise assessment followed by a fenced verification verdict block:",
+    "```cheepinfra-verification",
+    '{ "passed": true, "summary": "concise rationale" }',
+    "```",
+  );
+  return lines.join("\n");
+}
+
+/**
+ * Executes an independent fail-closed verification gate: runs optional
+ * verification commands through the supplied executor and dispatches a verifier
+ * inference call stamped with `role: "verifier"` inheriting the cohort prefix.
+ */
+export async function runIndependentVerification(
+  opts: RunIndependentVerificationOptions,
+): Promise<SwarmVerificationReport> {
+  const startMs = Date.now();
+  const timeoutMs = Math.max(100, Math.floor(opts.toolTimeoutMs ?? 30_000));
+  const commands = (opts.verificationCommands ?? [])
+    .map((c) => c.trim())
+    .filter((c) => c.length > 0);
+  const checks: VerificationCheckResult[] = [];
+
+  if (commands.length > 0) {
+    if (!opts.executeCommand) {
+      checks.push({
+        name: "command_executor",
+        passed: false,
+        durationMs: 0,
+        summary: "Verification commands were requested but no command executor is available (fail-closed).",
+      });
+    } else {
+      for (let i = 0; i < commands.length; i += 1) {
+        const command = commands[i];
+        const cmdStart = Date.now();
+        try {
+          const res = await opts.executeCommand(command, {
+            signal: opts.signal,
+            timeoutMs,
+          });
+          checks.push({
+            name: `command_${i + 1}`,
+            command,
+            passed: res.passed === true,
+            ...(res.exitCode !== undefined ? { exitCode: res.exitCode } : {}),
+            durationMs: Math.max(1, Date.now() - cmdStart),
+            summary: res.summary.trim() || (res.passed ? "passed" : "failed"),
+          });
+        } catch (err) {
+          checks.push({
+            name: `command_${i + 1}`,
+            command,
+            passed: false,
+            durationMs: Math.max(1, Date.now() - cmdStart),
+            summary: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+  }
+
+  let verifierPassed = false;
+  let verifierSummary = "";
+  const verifierStart = Date.now();
+  try {
+    const prompt = summarizeWorkerAndChecks(opts.workerSummary, checks, opts.verificationPrompt);
+    const verifierRun = await opts.client.runParallelSwarm({
+      model: opts.model,
+      tasks: [{ id: "verifier", title: "Independent Verifier", prompt }],
+      sharedContext: opts.sharedContext,
+      swarmId: opts.swarmId,
+      sessionId: opts.sessionId,
+      cacheKey: opts.cacheKey,
+      affinityToken: opts.affinityToken,
+      role: "verifier",
+      ephemeral: false,
+      signal: opts.signal,
+    });
+    const first = verifierRun.results[0];
+    if (!first || first.status !== "ok") {
+      verifierPassed = false;
+      verifierSummary = first?.error
+        ? `Verifier request failed: ${first.error} (fail-closed).`
+        : "Verifier did not complete successfully (fail-closed).";
+    } else {
+      const verdict = parseVerifierVerdict(first.content);
+      verifierPassed = verdict.passed;
+      verifierSummary = verdict.summary;
+    }
+  } catch (err) {
+    verifierPassed = false;
+    verifierSummary = `Verifier execution threw: ${err instanceof Error ? err.message : String(err)} (fail-closed).`;
+  }
+
+  checks.push({
+    name: "independent_verifier",
+    passed: verifierPassed,
+    durationMs: Math.max(1, Date.now() - verifierStart),
+    summary: verifierSummary,
+  });
+
+  const passed = checks.length > 0 && checks.every((c) => c.passed) && verifierPassed;
+  return {
+    status: passed ? "accepted" : "rejected",
+    passed,
+    checks,
+    verifierSummary,
+    durationMs: Math.max(1, Date.now() - startMs),
+  };
+}

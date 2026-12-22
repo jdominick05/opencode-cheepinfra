@@ -115,7 +115,10 @@ export function extractUsage(rawUsage: unknown): ParsedUsage | undefined {
   const c = asOptionalFinite(usage.completion_tokens ?? usage.output_tokens);
   const details = asRecord(usage.prompt_tokens_details ?? usage.input_tokens_details);
   const cached = asOptionalFinite(
-    details.cached_tokens ?? usage.cached_tokens ?? usage.prompt_cache_hit_tokens,
+    details.cached_tokens ??
+      usage.cached_tokens ??
+      usage.prompt_cache_hit_tokens ??
+      usage.cache_read_input_tokens,
   );
 
   if (p === undefined && c === undefined && cached === undefined) {
@@ -299,7 +302,8 @@ export function parseSseDataLine(rawLine: string): ParsedSseEvent | null {
     toolCallDeltas = parseToolCallDeltas(delta.tool_calls);
   }
 
-  const usage = extractUsage(parsed.usage);
+  const messageRec = asRecord(parsed.message);
+  const usage = extractUsage(parsed.usage) ?? extractUsage(messageRec.usage);
   const cheepinfra = parseCheepInfraStreamMeta(parsed.cheepinfra);
   return {
     firstToken,

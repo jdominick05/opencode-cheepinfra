@@ -6,6 +6,12 @@ import {
 } from "./auto-batch.js";
 import { computePrefixCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
 import {
+  GlobalConcurrencyBudget,
+  type ConcurrencyLease,
+  type ConcurrencyReleaseReason,
+} from "./concurrency-budget.js";
+import { computePrefixAmortization, extractSwarmEscalations } from "./hierarchy.js";
+import {
   LIVE_PROGRESS_TICK_MS,
   buildLiveSwarmSnapshot,
   createLiveAutoBatchTracker,
@@ -564,6 +570,7 @@ export class CheepInfraClient {
   private readonly recommendedBatchByModel = new Map<string, number>();
   private readonly affinityTokens = new Map<string, string>();
   private readonly autoBatch = new AutoBatchOptimizer();
+  private readonly concurrencyBudget: GlobalConcurrencyBudget;
   private experimentalAutoBatchTps: boolean;
   private prefixWarmUnsupported = false;
   private swarmReleaseUnsupported = false;
@@ -576,7 +583,13 @@ export class CheepInfraClient {
     this.config = config;
     this.telemetry = telemetry;
     this.fetchImpl = fetchImpl;
+    this.concurrencyBudget = new GlobalConcurrencyBudget(config.globalMaxActiveSequences);
     this.experimentalAutoBatchTps = Boolean(config.experimentalAutoBatchTps);
+    this.telemetry.attachConcurrencyBudget?.(this.concurrencyBudget);
+  }
+
+  getConcurrencyBudget(): GlobalConcurrencyBudget {
+    return this.concurrencyBudget;
   }
 
   isExperimentalAutoBatchTpsEnabled(): boolean {
@@ -1108,6 +1121,9 @@ export class CheepInfraClient {
     let peakSucceededWaveSize = 0;
     let activeInflight = 0;
     let peakSimultaneousAgents = 0;
+    let firstWavePromptTokens = 0;
+    let firstWaveCachedTokens = 0;
+    let firstWaveWorkerCount = 0;
     let currentPhase: "loading" | "warming" | "swarm" | "done" = "swarm";
     let currentWaveId = "w_1";
     let currentWaveBatchSize = currentWaveSize;
@@ -1266,6 +1282,9 @@ export class CheepInfraClient {
           : Math.max(1, Math.min(queue.length, currentWaveSize));
         const wave = queue.splice(0, waveLimit);
         const waveRemaining = wave.length + queue.length;
+        if (waveCount === 1) {
+          firstWaveWorkerCount = wave.length;
+        }
         const waveId = opts.waveId && waveCount === 1 ? opts.waveId : `w_${waveCount}`;
         currentWaveId = waveId;
         if (wave.length > peakWaveSize) peakWaveSize = wave.length;
@@ -1403,6 +1422,8 @@ export class CheepInfraClient {
               let compiledBatchBucket: number | undefined;
               let streamMeta: CheepInfraStreamMeta | undefined;
               let countedInflight = false;
+              let lease: ConcurrencyLease | undefined;
+              let leaseReleaseReason: ConcurrencyReleaseReason = "completed";
 
               try {
                 const extHeaders = buildSwarmRequestHeaders({
@@ -1429,6 +1450,16 @@ export class CheepInfraClient {
                   prefixBarrier: barrierMode,
                   ...(activeAffinityToken ? { affinityToken: activeAffinityToken } : {}),
                   pinTtlS,
+                });
+
+                lease = await this.concurrencyBudget.acquire({
+                  role: opts.role ?? "worker",
+                  swarmSize: batchSize,
+                  swarmRemaining: waveRemaining,
+                  sessionId,
+                  swarmId,
+                  signal: masterController.signal,
+                  leaseTimeoutMs: Math.max(this.config.requestTimeoutMs, 60_000),
                 });
 
                 activeInflight += 1;
@@ -1480,6 +1511,7 @@ export class CheepInfraClient {
                     attempts < this.config.maxRetries &&
                     !masterController.signal.aborted
                   ) {
+                    leaseReleaseReason = "retry";
                     await resp.body?.cancel().catch(() => undefined);
                     const retryAfterMs = parseRetryAfterMs(
                       resp.headers.get("retry-after"),
@@ -1676,6 +1708,7 @@ export class CheepInfraClient {
               } catch (err) {
                 const durationMs = Math.max(1, Date.now() - workerStart);
                 const cancelled = isAbortError(err, opts.signal);
+                leaseReleaseReason = cancelled ? "abort" : "error";
                 completedCount += 1;
                 tracker.state = cancelled ? "cancelled" : "error";
                 tracker.error = err instanceof Error ? err.message : String(err);
@@ -1731,6 +1764,10 @@ export class CheepInfraClient {
                   activeInflight = Math.max(0, activeInflight - 1);
                   countedInflight = false;
                 }
+                if (lease) {
+                  lease.release(leaseReleaseReason);
+                  lease = undefined;
+                }
                 if (isLeader) {
                   signalLeaderReady?.();
                 }
@@ -1755,6 +1792,10 @@ export class CheepInfraClient {
           }
           if (outcome.kind === "done") {
             finalResults[outcome.originalIndex] = outcome.result;
+            if (waveCount === 1) {
+              firstWavePromptTokens += outcome.result.promptTokens;
+              firstWaveCachedTokens += outcome.result.cachedTokens;
+            }
             if (outcome.result.status === "ok") {
               succeededInWave += 1;
             }
@@ -1928,6 +1969,15 @@ export class CheepInfraClient {
             ) / 10000
           : undefined;
 
+      const escalations = extractSwarmEscalations(results);
+      const amortization = computePrefixAmortization({
+        totalPromptTokens,
+        durationMs: totalDurationMs,
+        firstWavePromptTokens,
+        firstWaveCachedTokens,
+        firstWaveWorkerCount,
+      });
+
       const runResult: SwarmRunResult = {
         runId,
         executionPath: "runParallelSwarm",
@@ -1960,6 +2010,12 @@ export class CheepInfraClient {
               autoBatchObjective: liveTracker.objective,
             }
           : {}),
+        escalations,
+        escalationNeeded: escalations.length > 0,
+        effectivePromptTokPerSec: amortization.effectivePromptTokPerSec,
+        firstWaveCacheHitPct: amortization.firstWaveCacheHitPct,
+        firstWaveTheoreticalMaxCachePct: amortization.firstWaveTheoreticalMaxCachePct,
+        firstWaveCacheEfficiencyPct: amortization.firstWaveCacheEfficiencyPct,
         results,
       };
       this.telemetry.recordSwarmRun(runResult, modelMeta?.pricing);
@@ -1990,6 +2046,7 @@ export class CheepInfraClient {
       {
         config: this.config,
         telemetry: this.telemetry,
+        concurrencyBudget: this.concurrencyBudget,
         fetchImpl: this.fetchImpl,
         getCachedModel: (modelId) => this.cachedModels.find((m) => m.id === modelId),
         getRecommendedBatch: (modelId) => this.getRecommendedBatch(modelId),

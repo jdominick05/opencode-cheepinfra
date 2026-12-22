@@ -1,12 +1,16 @@
+import type { ConcurrencyBudgetSnapshot, GlobalConcurrencyBudget } from "./concurrency-budget.js";
 import { parseSwarmResponseHeaders } from "./protocol.js";
 import type {
   CacheStatus,
   CheepInfraStreamMeta,
   ModelPricing,
   NormalizedModel,
+  PrefixAmortizationMetrics,
   SessionTelemetrySnapshot,
   SwarmRunResult,
+  SwarmVerificationReport,
   SwarmWaveRunResult,
+  TopologyTreatment,
 } from "./types.js";
 
 export interface HttpResponseHeaderFlags {
@@ -127,6 +131,147 @@ export class TelemetryTracker {
   private lastPinGrantedS: number | null = null;
   private lastUpdatedAt: string | null = null;
   private readonly usageByModel = new Map<string, ModelUsageBucket>();
+  private attachedBudget?: GlobalConcurrencyBudget;
+  private lastBudgetSnapshot?: ConcurrencyBudgetSnapshot;
+  private maxHierarchyDepthObserved = 0;
+  private escalations = 0;
+  private verificationRuns = 0;
+  private verificationAccepted = 0;
+  private verificationRejected = 0;
+  private frontierRequests = 0;
+  private frontierPromptTokens = 0;
+  private frontierCachedPromptTokens = 0;
+  private frontierCompletionTokens = 0;
+  private lastEffectivePromptTokPerSec: number | null = null;
+  private peakEffectivePromptTokPerSec: number | null = null;
+  private lastFirstWaveCacheHitPct: number | null = null;
+  private lastFirstWaveTheoreticalMaxCachePct: number | null = null;
+  private lastFirstWaveCacheEfficiencyPct: number | null = null;
+  private peakFirstWaveCacheEfficiencyPct: number | null = null;
+
+  attachConcurrencyBudget(budget: GlobalConcurrencyBudget): void {
+    this.attachedBudget = budget;
+  }
+
+  recordBudgetSnapshot(snapshot: ConcurrencyBudgetSnapshot): void {
+    this.lastBudgetSnapshot = { ...snapshot };
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
+  recordHierarchyDepth(depth: number): void {
+    if (typeof depth !== "number" || !Number.isFinite(depth) || depth < 0) return;
+    const d = Math.floor(depth);
+    if (d > this.maxHierarchyDepthObserved) {
+      this.maxHierarchyDepthObserved = d;
+    }
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
+  recordEscalations(count: number): void {
+    if (typeof count !== "number" || !Number.isFinite(count) || count <= 0) return;
+    this.escalations += Math.floor(count);
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
+  recordVerification(report: SwarmVerificationReport): void {
+    if (!report || report.status === "skipped") return;
+    this.verificationRuns += 1;
+    if (report.passed && report.status === "accepted") {
+      this.verificationAccepted += 1;
+    } else {
+      this.verificationRejected += 1;
+    }
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
+  recordFrontierUsage(usage: {
+    promptTokens?: number;
+    cachedTokens?: number;
+    completionTokens?: number;
+  }): void {
+    this.frontierRequests += 1;
+    const p =
+      typeof usage.promptTokens === "number" &&
+      Number.isFinite(usage.promptTokens) &&
+      usage.promptTokens > 0
+        ? Math.floor(usage.promptTokens)
+        : 0;
+    const rawCached =
+      typeof usage.cachedTokens === "number" &&
+      Number.isFinite(usage.cachedTokens) &&
+      usage.cachedTokens > 0
+        ? Math.floor(usage.cachedTokens)
+        : 0;
+    const cached = p > 0 ? Math.min(p, rawCached) : rawCached;
+    const c =
+      typeof usage.completionTokens === "number" &&
+      Number.isFinite(usage.completionTokens) &&
+      usage.completionTokens > 0
+        ? Math.floor(usage.completionTokens)
+        : 0;
+    this.frontierPromptTokens += p;
+    this.frontierCachedPromptTokens += cached;
+    this.frontierCompletionTokens += c;
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
+  recordPrefixAmortization(metrics: Partial<PrefixAmortizationMetrics>): void {
+    if (
+      typeof metrics.effectivePromptTokPerSec === "number" &&
+      Number.isFinite(metrics.effectivePromptTokPerSec) &&
+      metrics.effectivePromptTokPerSec >= 0
+    ) {
+      this.lastEffectivePromptTokPerSec = metrics.effectivePromptTokPerSec;
+      if (
+        this.peakEffectivePromptTokPerSec === null ||
+        metrics.effectivePromptTokPerSec > this.peakEffectivePromptTokPerSec
+      ) {
+        this.peakEffectivePromptTokPerSec = metrics.effectivePromptTokPerSec;
+      }
+    }
+    if (
+      typeof metrics.firstWaveCacheHitPct === "number" &&
+      Number.isFinite(metrics.firstWaveCacheHitPct)
+    ) {
+      this.lastFirstWaveCacheHitPct = metrics.firstWaveCacheHitPct;
+    }
+    if (
+      typeof metrics.firstWaveTheoreticalMaxCachePct === "number" &&
+      Number.isFinite(metrics.firstWaveTheoreticalMaxCachePct)
+    ) {
+      this.lastFirstWaveTheoreticalMaxCachePct = metrics.firstWaveTheoreticalMaxCachePct;
+    }
+    if (
+      typeof metrics.firstWaveCacheEfficiencyPct === "number" &&
+      Number.isFinite(metrics.firstWaveCacheEfficiencyPct)
+    ) {
+      this.lastFirstWaveCacheEfficiencyPct = metrics.firstWaveCacheEfficiencyPct;
+      if (
+        this.peakFirstWaveCacheEfficiencyPct === null ||
+        metrics.firstWaveCacheEfficiencyPct > this.peakFirstWaveCacheEfficiencyPct
+      ) {
+        this.peakFirstWaveCacheEfficiencyPct = metrics.firstWaveCacheEfficiencyPct;
+      }
+    }
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
+  getTopologyTreatment(): TopologyTreatment {
+    if (
+      this.maxHierarchyDepthObserved >= 2 ||
+      (this.frontierRequests > 0 && (this.totalRequests > 0 || this.swarmRuns > 0))
+    ) {
+      return "hierarchical_delegation";
+    }
+    if (
+      this.swarmRuns > 0 ||
+      this.actualSimultaneousPeak >= 2 ||
+      this.requestedConcurrencyPeak >= 2
+    ) {
+      return "flat_swarm";
+    }
+    return "single_agent";
+  }
 
   private recordServerBatchSize(batchSize: number | undefined): void {
     if (typeof batchSize !== "number" || !Number.isFinite(batchSize) || batchSize < 1) return;
@@ -529,6 +674,21 @@ export class TelemetryTracker {
     if (typeof run.barrierMs === "number" && Number.isFinite(run.barrierMs) && run.barrierMs >= 0) {
       this.recordWaveBarrier(run.barrierMs, run.stragglerRatio);
     }
+    if (typeof run.hierarchyDepth === "number") {
+      this.recordHierarchyDepth(run.hierarchyDepth);
+    }
+    if (Array.isArray(run.escalations) && run.escalations.length > 0) {
+      this.recordEscalations(run.escalations.length);
+    }
+    if (run.verification) {
+      this.recordVerification(run.verification);
+    }
+    this.recordPrefixAmortization({
+      effectivePromptTokPerSec: run.effectivePromptTokPerSec ?? undefined,
+      firstWaveCacheHitPct: run.firstWaveCacheHitPct ?? undefined,
+      firstWaveTheoreticalMaxCachePct: run.firstWaveTheoreticalMaxCachePct ?? undefined,
+      firstWaveCacheEfficiencyPct: run.firstWaveCacheEfficiencyPct ?? undefined,
+    });
 
     this.lastUpdatedAt = new Date().toISOString();
   }
@@ -626,6 +786,21 @@ export class TelemetryTracker {
     ) {
       this.recordWaveBarrier(run.barrierMs, run.stragglerRatio);
     }
+    if (typeof run.hierarchyDepth === "number") {
+      this.recordHierarchyDepth(run.hierarchyDepth);
+    }
+    if (Array.isArray(run.escalations) && run.escalations.length > 0) {
+      this.recordEscalations(run.escalations.length);
+    }
+    if (run.verification) {
+      this.recordVerification(run.verification);
+    }
+    this.recordPrefixAmortization({
+      effectivePromptTokPerSec: run.effectivePromptTokPerSec ?? undefined,
+      firstWaveCacheHitPct: run.firstWaveCacheHitPct ?? undefined,
+      firstWaveTheoreticalMaxCachePct: run.firstWaveTheoreticalMaxCachePct ?? undefined,
+      firstWaveCacheEfficiencyPct: run.firstWaveCacheEfficiencyPct ?? undefined,
+    });
 
     this.lastUpdatedAt = new Date().toISOString();
   }
@@ -681,6 +856,29 @@ export class TelemetryTracker {
     const avgOccupancy =
       this.occupancySamples > 0
         ? Math.round((this.occupancySum / this.occupancySamples) * 10000) / 10000
+        : null;
+    const globalBudget: ConcurrencyBudgetSnapshot = this.attachedBudget
+      ? this.attachedBudget.snapshot()
+      : this.lastBudgetSnapshot
+        ? { ...this.lastBudgetSnapshot }
+        : {
+            maxActiveSequences: 8,
+            currentActive: 0,
+            currentQueued: 0,
+            peakActive: 0,
+            totalAcquires: 0,
+            slotReclamations: 0,
+            avgQueueWaitMs: 0,
+            maxQueueWaitMs: 0,
+          };
+    const frontierTotal = this.frontierPromptTokens + this.frontierCompletionTokens;
+    const delegatedTotal = this.promptTokens + this.completionTokens;
+    const combinedTotal = frontierTotal + delegatedTotal;
+    const delegatedTokenSharePct =
+      combinedTotal > 0 ? Math.round((delegatedTotal / combinedTotal) * 1000) / 10 : null;
+    const verificationPassRate =
+      this.verificationRuns > 0
+        ? Math.round((this.verificationAccepted / this.verificationRuns) * 1000) / 10
         : null;
 
     return {
@@ -740,6 +938,37 @@ export class TelemetryTracker {
       estimatedActualInputCostUsd: roundedActual,
       estimatedOutputCostUsd: roundedOutput,
       inputSavingsPct,
+      topologyTreatment: this.getTopologyTreatment(),
+      maxHierarchyDepthObserved: this.maxHierarchyDepthObserved,
+      globalBudget,
+      escalations: this.escalations,
+      verification: {
+        runs: this.verificationRuns,
+        accepted: this.verificationAccepted,
+        rejected: this.verificationRejected,
+        passRate: verificationPassRate,
+      },
+      frontierTokens: {
+        requests: this.frontierRequests,
+        promptTokens: this.frontierPromptTokens,
+        cachedPromptTokens: this.frontierCachedPromptTokens,
+        completionTokens: this.frontierCompletionTokens,
+      },
+      delegatedTokens: {
+        requests: this.totalRequests,
+        promptTokens: this.promptTokens,
+        cachedPromptTokens: this.cachedPromptTokens,
+        completionTokens: this.completionTokens,
+      },
+      delegatedTokenSharePct,
+      prefixAmortization: {
+        lastEffectivePromptTokPerSec: this.lastEffectivePromptTokPerSec,
+        peakEffectivePromptTokPerSec: this.peakEffectivePromptTokPerSec,
+        lastFirstWaveCacheHitPct: this.lastFirstWaveCacheHitPct,
+        lastFirstWaveTheoreticalMaxCachePct: this.lastFirstWaveTheoreticalMaxCachePct,
+        lastFirstWaveCacheEfficiencyPct: this.lastFirstWaveCacheEfficiencyPct,
+        peakFirstWaveCacheEfficiencyPct: this.peakFirstWaveCacheEfficiencyPct,
+      },
       lastUpdatedAt: this.lastUpdatedAt,
     };
   }
@@ -772,6 +1001,8 @@ export class TelemetryTracker {
       `- **requests:** ${snap.totalRequests} · **swarm runs:** ${snap.swarmRuns} (${snap.totalSubagents} subagents)`,
       `- **requested concurrency:** peak \`${snap.requestedConcurrency.peak}\` · last \`${snap.requestedConcurrency.last}\``,
       `- **actual simultaneous execution:** peak \`${snap.actualSimultaneousExecution.peak}\` · last \`${snap.actualSimultaneousExecution.last}\``,
+      `- **topology treatment:** \`${snap.topologyTreatment}\` · **max hierarchy depth:** \`${snap.maxHierarchyDepthObserved}\``,
+      `- **global budget:** \`${snap.globalBudget.currentActive}/${snap.globalBudget.maxActiveSequences}\` active · peak \`${snap.globalBudget.peakActive}\` · queued \`${snap.globalBudget.currentQueued}\` · slot reclamations \`${snap.globalBudget.slotReclamations}\` · avg wait \`${snap.globalBudget.avgQueueWaitMs} ms\``,
       `- **server inference batch size:** ${serverBatchLine}`,
       `- **physical batch occupancy:** ${occupancyLine}`,
       `- **tokens:** prompt ${snap.promptTokens.toLocaleString("en-US")} (cached ${snap.cachedPromptTokens.toLocaleString("en-US")}, **${snap.cacheHitPct}%** hit) · completion ${snap.completionTokens.toLocaleString("en-US")}`,
@@ -837,6 +1068,49 @@ export class TelemetryTracker {
           : "";
       lines.push(
         `- **cache savings (est.):** saved **${formatUsd(snap.estimatedInputSavingsUsd)}**${pctPart} · est. input ${formatUsd(snap.estimatedActualInputCostUsd)} vs ${formatUsd(snap.estimatedUncachedInputCostUsd)} uncached${outPart}`,
+      );
+    }
+    if (
+      snap.prefixAmortization.lastEffectivePromptTokPerSec !== null ||
+      snap.prefixAmortization.lastFirstWaveCacheEfficiencyPct !== null
+    ) {
+      const amortParts: string[] = [];
+      if (snap.prefixAmortization.lastEffectivePromptTokPerSec !== null) {
+        amortParts.push(
+          `effective prompt \`${snap.prefixAmortization.lastEffectivePromptTokPerSec.toFixed(1)} tok/s\`` +
+            (snap.prefixAmortization.peakEffectivePromptTokPerSec !== null
+              ? ` (peak \`${snap.prefixAmortization.peakEffectivePromptTokPerSec.toFixed(1)}\`)`
+              : ""),
+        );
+      }
+      if (snap.prefixAmortization.lastFirstWaveCacheEfficiencyPct !== null) {
+        amortParts.push(
+          `wave-1 cache efficiency \`${snap.prefixAmortization.lastFirstWaveCacheEfficiencyPct.toFixed(2)}%\`` +
+            (snap.prefixAmortization.lastFirstWaveCacheHitPct !== null &&
+            snap.prefixAmortization.lastFirstWaveTheoreticalMaxCachePct !== null
+              ? ` (${snap.prefixAmortization.lastFirstWaveCacheHitPct.toFixed(2)}% / ${snap.prefixAmortization.lastFirstWaveTheoreticalMaxCachePct.toFixed(2)}%)`
+              : ""),
+        );
+      }
+      lines.push(`- **prefix amortization:** ${amortParts.join(" · ")}`);
+    }
+    if (snap.frontierTokens.requests > 0 || snap.delegatedTokenSharePct !== null) {
+      const fTotal = snap.frontierTokens.promptTokens + snap.frontierTokens.completionTokens;
+      const dTotal = snap.delegatedTokens.promptTokens + snap.delegatedTokens.completionTokens;
+      const shareStr =
+        snap.delegatedTokenSharePct !== null ? `**${snap.delegatedTokenSharePct}%** delegated` : "—";
+      lines.push(
+        `- **frontier vs delegated:** ${shareStr} · frontier ${fTotal.toLocaleString("en-US")} tok (${snap.frontierTokens.requests} req) · delegated ${dTotal.toLocaleString("en-US")} tok (${snap.delegatedTokens.requests} req)`,
+      );
+    }
+    if (snap.escalations > 0) {
+      lines.push(`- **escalations:** ${snap.escalations}`);
+    }
+    if (snap.verification.runs > 0) {
+      const rateStr =
+        snap.verification.passRate !== null ? ` (${snap.verification.passRate}%)` : "";
+      lines.push(
+        `- **verification:** ${snap.verification.accepted}/${snap.verification.runs} accepted${rateStr} · ${snap.verification.rejected} rejected`,
       );
     }
     if (opts?.models && opts.models.length > 0) {

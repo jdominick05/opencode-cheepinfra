@@ -54,7 +54,7 @@ describe("Desktop GUI plugin (./gui-experimental, Contract 1.22)", () => {
     }
     assert.equal(manifest.id, "cheepinfra");
     assert.equal(manifest.contract, "1.22");
-    assert.equal(manifest.version, "0.4.0");
+    assert.equal(manifest.version, "0.5.0");
     assert.equal(manifest.entry, "init.js");
     assert.deepEqual(manifest.capabilities, ["server-rpc"]);
 
@@ -204,6 +204,29 @@ describe("Desktop GUI plugin (./gui-experimental, Contract 1.22)", () => {
                       actualSimultaneousExecution: { peak: 8, last: 8 },
                       serverReportedBatchSize: { peak: 8, last: 8 },
                       physicalBatchOccupancy: { peak: 1.0, avg: 0.875, last: 1.0, samples: 4 },
+                      topologyTreatment: "hierarchical_delegation",
+                      maxHierarchyDepthObserved: 2,
+                      globalBudget: {
+                        maxActiveSequences: 8,
+                        currentActive: 3,
+                        currentQueued: 1,
+                        peakActive: 8,
+                        totalAcquires: 12,
+                        slotReclamations: 4,
+                        avgQueueWaitMs: 12.5,
+                        maxQueueWaitMs: 25,
+                      },
+                      escalations: 1,
+                      verification: { runs: 2, accepted: 2, rejected: 0, passRate: 100 },
+                      delegatedTokenSharePct: 76.5,
+                      prefixAmortization: {
+                        lastEffectivePromptTokPerSec: 12400,
+                        peakEffectivePromptTokPerSec: 14000,
+                        lastFirstWaveCacheHitPct: 87.38,
+                        lastFirstWaveTheoreticalMaxCachePct: 87.5,
+                        lastFirstWaveCacheEfficiencyPct: 99.86,
+                        peakFirstWaveCacheEfficiencyPct: 99.86,
+                      },
                     },
                     activeSwarms: [],
                     recentSwarms: [],
@@ -377,13 +400,20 @@ describe("Desktop GUI plugin (./gui-experimental, Contract 1.22)", () => {
       ),
     );
 
-    // Panel renders all 4 separated concurrency/batch metrics
+    // Panel renders all 4 separated concurrency/batch metrics + v0.5.0 hierarchical telemetry
     const panelTree = panels.get("swarm-inspector").render(viewMock, { sessionId: "ses_1" });
     const panelJson = JSON.stringify(panelTree);
     assert.match(panelJson, /Requested/);
     assert.match(panelJson, /Actual Simultaneous/);
     assert.match(panelJson, /Server Batch/);
     assert.match(panelJson, /Physical Occupancy/);
+    assert.match(panelJson, /Global Budget/);
+    assert.match(panelJson, /reclaimed 4/);
+    assert.match(panelJson, /hierarchical_delegation/);
+    assert.match(panelJson, /12,400 tok\/s/);
+    assert.match(panelJson, /99\.9%/);
+    assert.match(panelJson, /76\.5% delegated/);
+    assert.match(panelJson, /2\/2 accepted \(100\.0%\)/);
     assert.match(panelJson, /tasks_per_hour/);
 
     // Message footer cache chip renders for cheepinfra turns with cache reads

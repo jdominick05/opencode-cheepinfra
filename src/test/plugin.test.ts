@@ -567,10 +567,10 @@ describe("opencode-cheepinfra plugin & cli", () => {
     assert.ok(releaseCall);
     assert.equal(JSON.parse(releaseCall.body).reason, "idle");
 
-    // 9. Cleanup disposes all registrations (including cross-provider delegation hook)
+    // 9. Cleanup disposes all registrations (including cross-provider delegation & read-only frontier usage hooks)
     assert.equal(typeof cleanup, "function");
     await (cleanup as () => Promise<void>)();
-    assert.equal(disposedCount, 9);
+    assert.equal(disposedCount, 10);
   });
 
   it("strips pre-existing x-cheepinfra-* headers and skips extension endpoints when sendExtensionHeaders is false", async () => {
@@ -2128,6 +2128,289 @@ describe("opencode-cheepinfra plugin & cli", () => {
         };
         await crossHook.cb(childInput);
         assert.equal(childInput.system.length, 0);
+      } finally {
+        await (cleanup as () => Promise<void>)();
+      }
+    } finally {
+      customServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => customServer.close(() => resolve()));
+    }
+  });
+
+  it("enforces hierarchy limits, inherits byte-identical shared_context & root cache keys, observes frontier usage read-only, runs verifier gate, and reclaims native HTTP slots", async () => {
+    const reqLog: Array<{ headers: http.IncomingHttpHeaders; body: Record<string, unknown> }> = [];
+    const customServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (req.method === "GET" && url.pathname === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "hier-model",
+                cheepinfra: {
+                  status: "ready",
+                  swarm: { max_parallel_agents: 8, optimal_batch_sizes: [1, 4, 8] },
+                  prefix_cache: { supports_single_flight: true },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
+        const parsed = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+        reqLog.push({ headers: req.headers, body: parsed });
+        const role = req.headers["x-cheepinfra-role"];
+        const reply =
+          role === "verifier"
+            ? 'Verified.\n```cheepinfra-verification\n{"passed":true,"summary":"Shell check and output verified."}\n```'
+            : "worker-complete";
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            usage: { prompt_tokens: 500, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 400 } },
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+
+      res.writeHead(204).end();
+    });
+
+    await new Promise<void>((resolve) => customServer.listen(0, "127.0.0.1", resolve));
+    const customUrl = `http://127.0.0.1:${(customServer.address() as AddressInfo).port}/v1`;
+
+    try {
+      const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void; opts?: { providerID?: string } }>>();
+      const tools = new Map<string, any>();
+      const commands = new Map<string, any>();
+      const synthetics: any[] = [];
+      const shellCalls: Array<{ id: string; args: unknown }> = [];
+      const sessions = new Map<string, { id: string; parentID?: string; agent?: string }>([
+        ["ses_root", { id: "ses_root" }],
+        ["ses_child", { id: "ses_child", parentID: "ses_root", agent: "cheepinfra" }],
+        ["ses_grand", { id: "ses_grand", parentID: "ses_child", agent: "worker" }],
+      ]);
+
+      const mockCtx = {
+        location: { project: { id: "proj_hier" } },
+        options: { baseUrl: customUrl, maxHierarchyDepth: 2, maxHierarchyTasks: 6 },
+        provider: {
+          transform: async () => ({ dispose: async () => {} }),
+          reload: async () => {},
+        },
+        agent: {
+          transform: async () => ({ dispose: async () => {} }),
+          reload: async () => {},
+        },
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => sessions.get(sessionID),
+          hook: async (name: string, cb: any, opts?: { providerID?: string }) => {
+            const list = hooks.get(name) ?? [];
+            list.push({ cb, opts });
+            hooks.set(name, list);
+            return { dispose: async () => {} };
+          },
+          synthetic: async (payload: any) => {
+            synthetics.push(payload);
+          },
+        },
+        tool: {
+          list: async () => [
+            {
+              id: "bash",
+              name: "bash",
+              description: "Execute shell command",
+              input: Schema.Struct({ command: Schema.String }),
+              execute: async () => ({ exitCode: 0, output: "unused" }),
+            },
+          ],
+          transform: async (cb: any) => {
+            cb({ add: (spec: any) => tools.set(spec.name, spec) });
+            return { dispose: async () => {} };
+          },
+          hook: async () => ({ dispose: async () => {} }),
+        },
+        command: {
+          transform: async (cb: any) => {
+            cb({ add: (spec: any) => commands.set(spec.name, spec) });
+            return { dispose: async () => {} };
+          },
+        },
+        event: {
+          subscribe: () => ({
+            [Symbol.asyncIterator]: () => ({
+              next: async () => ({ value: undefined, done: true }),
+              return: async () => ({ value: undefined, done: true }),
+            }),
+          }),
+        },
+      } as unknown as Plugin.Context;
+
+      const plugin = createCheepInfraPlugin({
+        baseUrl: customUrl,
+        maxHierarchyDepth: 2,
+        maxHierarchyTasks: 6,
+      });
+      const cleanup = await plugin.setup(mockCtx);
+      try {
+        const swarmTool = tools.get("cheepinfra_swarm");
+        assert.ok(swarmTool);
+
+        const makeToolCtx = (sessionID: string) => ({
+          sessionID,
+          signal: new AbortController().signal,
+          progress: async () => {},
+          tool: {
+            call: (id: string, args: unknown) => {
+              shellCalls.push({ id, args });
+              return Effect.succeed({ exitCode: 0, output: "ok 10 tests" });
+            },
+          },
+        });
+
+        // 1. Root swarm (depth 0 -> 1) establishes canonical shared context
+        const rootRes = await swarmTool.execute(
+          {
+            shared_context: "ROOT_CANONICAL_PREFIX",
+            tasks: [{ id: "r1", title: "Root Task", prompt: "analyze root" }],
+          },
+          makeToolCtx("ses_root"),
+        );
+        assert.equal(rootRes.metadata.hierarchyDepth, 1);
+        assert.equal(rootRes.metadata.inheritedSharedContext, false);
+        const rootCacheKey = reqLog[0].body.prompt_cache_key;
+
+        // 2. Child swarm (depth 1 -> 2) inherits ROOT_CANONICAL_PREFIX verbatim + verification gate
+        const childRes = await swarmTool.execute(
+          {
+            shared_context: "CHILD_ADDENDUM",
+            tasks: [{ id: "c1", title: "Child Task", prompt: "implement child" }],
+            require_verification: true,
+            verification_commands: ["npm test"],
+          },
+          makeToolCtx("ses_child"),
+        );
+        assert.equal(childRes.metadata.hierarchyDepth, 2);
+        assert.equal(childRes.metadata.inheritedSharedContext, true);
+        assert.equal(childRes.metadata.verification?.status, "accepted");
+        assert.equal(childRes.metadata.verification?.passed, true);
+        assert.equal(shellCalls.length, 1);
+        assert.equal(shellCalls[0].id, "bash");
+        assert.deepEqual(shellCalls[0].args, { command: "npm test" });
+
+        // Child worker and verifier both saw inherited prefix verbatim and verifier had role=verifier
+        const childWorkerReq = reqLog[1];
+        const childMessages = childWorkerReq.body.messages as Array<{ role: string; content: string }>;
+        assert.equal(childMessages[0].content, "ROOT_CANONICAL_PREFIX\n\nCHILD_ADDENDUM");
+        assert.equal(childWorkerReq.headers["x-cheepinfra-swarm-id"], reqLog[0].headers["x-cheepinfra-swarm-id"]);
+        assert.equal(reqLog[2].headers["x-cheepinfra-role"], "verifier");
+        assert.ok(typeof rootCacheKey === "string" && rootCacheKey.startsWith("ci_v1_"));
+
+        // 3. Grandchild (depth 2 -> 3) rejected by maxHierarchyDepth=2
+        await assert.rejects(
+          () =>
+            swarmTool.execute(
+              { tasks: [{ title: "Too Deep", prompt: "nope" }] },
+              makeToolCtx("ses_grand"),
+            ),
+          /depth limit exceeded/i,
+        );
+
+        // 4. Task budget cap (maxHierarchyTasks=6; already used 2 -> requesting 5 must reject)
+        await assert.rejects(
+          () =>
+            swarmTool.execute(
+              {
+                tasks: Array.from({ length: 5 }, (_, i) => ({
+                  title: `T${i}`,
+                  prompt: `work ${i}`,
+                })),
+              },
+              makeToolCtx("ses_root"),
+            ),
+          /task budget exceeded/i,
+        );
+
+        // 5. Cross-provider read-only http.response hook records frontier usage without altering body
+        const frontierResHook = hooks.get("http.response")?.find((h) => !h.opts?.providerID);
+        assert.ok(frontierResHook);
+        const frontierBody = JSON.stringify({
+          id: "msg_1",
+          usage: { input_tokens: 1000, cache_read_input_tokens: 200, output_tokens: 150 },
+        });
+        const frontierInput = {
+          sessionID: "ses_root",
+          model: { providerID: "anthropic", id: "claude-sonnet" },
+          response: new Response(frontierBody, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        };
+        await frontierResHook.cb(frontierInput);
+        assert.equal(await frontierInput.response.text(), frontierBody);
+
+        // 6. Native cheepinfra http.request/http.response acquires and releases slot cleanly
+        const modelReqHook = hooks.get("model.request")?.find((h) => h.opts?.providerID === "cheepinfra");
+        const httpReqHook = hooks.get("http.request")?.find((h) => h.opts?.providerID === "cheepinfra");
+        const httpResHook = hooks.get("http.response")?.find((h) => h.opts?.providerID === "cheepinfra");
+        assert.ok(modelReqHook && httpReqHook && httpResHook);
+        await modelReqHook.cb({
+          sessionID: "ses_root",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "hier-model" },
+          headers: {},
+        });
+        const nativeReq = new Request(`${customUrl}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "hier-model", messages: [{ role: "user", content: "hi" }] }),
+        });
+        const nativeReqInput = {
+          sessionID: "ses_root",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "hier-model" },
+          request: nativeReq,
+        };
+        await httpReqHook.cb(nativeReqInput);
+        const nativeResInput = {
+          sessionID: "ses_root",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "hier-model" },
+          request: nativeReqInput.request,
+          response: new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "hello" } }],
+              usage: { prompt_tokens: 100, completion_tokens: 10 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        };
+        await httpResHook.cb(nativeResInput);
+        await nativeResInput.response.text();
+
+        // 7. /cheepinfra-status reflects hierarchical_delegation, frontier split, verification, and budget
+        await commands.get("cheepinfra-status").execute({
+          sessionID: "ses_root",
+          prompt: {},
+          delivery: "queue",
+        });
+        assert.equal(synthetics.length, 1);
+        assert.match(synthetics[0].text, /hierarchical_delegation/);
+        assert.match(synthetics[0].text, /global budget:/);
+        assert.match(synthetics[0].text, /frontier vs delegated:/);
+        assert.match(synthetics[0].text, /verification:\*\* 1\/1 accepted \(100%\)/);
       } finally {
         await (cleanup as () => Promise<void>)();
       }

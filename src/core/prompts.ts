@@ -20,6 +20,8 @@ export function buildSwarmSystemGuidance(
     `Active model: ${modelLabel}. Capacity: up to ${maxAgents} parallel agents (optimal batch sizes: [${buckets.join(", ")}]).`,
     `Use \`cheepinfra_swarm\` when work splits into independent tracks (multi-file exploration, parallel code reviews, independent module analysis, or test generation). Always pass a concise \`shared_context\` so all parallel subagents reuse the same prefix KV-cache.`,
     `Stay direct (B=1) for simple questions or trivial single-file edits — avoid unnecessary fan-out.`,
+    `For implementation or edit tracks, enable \`require_verification: true\` with \`verification_commands\` so an independent verifier gate checks results before acceptance.`,
+    `If an ambiguous architectural, public API, security, or cross-cutting trade-off blocks progress, halt early and emit a fenced \`\`\`cheepinfra-escalation\`\`\` JSON block with \`{ "needed": true, "reason", "blockingDecision", "options", "affectedFiles" }\` instead of guessing.`,
     `Note: reasoning \`effort\` (${efforts}) controls thinking depth only, not parallel agent count.`,
   ];
 
@@ -62,6 +64,8 @@ export function buildSubagentSystemPrompt(
     `Focus on read-only codebase exploration, multi-file audits, architecture reviews, and bulk research unless the caller explicitly asks for edits or tests.`,
     `When a request splits into multiple independent files, modules, or questions, fan them out in parallel using \`cheepinfra_swarm\` with a concise \`shared_context\` so all workers share prefix KV-caching (capacity: up to ${maxAgents} parallel workers, optimal batch sizes: [${buckets.join(", ")}]).`,
     `Use \`mode: "waves"\` when workers need read-only workspace tools (\`read\`, \`glob\`, \`grep\`, \`list\`); use \`mode: "single_shot"\` when all required context is already in \`shared_context\`.`,
+    `For implementation or edit tracks, pass \`require_verification: true\` with \`verification_commands\` so an independent verifier validates outputs before acceptance.`,
+    `When an ambiguous architectural, public API, security, or cross-cutting trade-off blocks work, stop early and emit a fenced \`\`\`cheepinfra-escalation\`\`\` JSON block with \`{ "needed": true, "reason", "blockingDecision", "options", "affectedFiles" }\` rather than guessing.`,
     `Return a structured, concise synthesis highlighting concrete file paths, line references, findings, and recommended next steps.`,
   ];
 
