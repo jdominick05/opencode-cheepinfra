@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { AddressInfo } from "node:net";
+import { Effect, Schema } from "effect";
 import { Model, Provider, type Plugin } from "@opencode/plugin";
 import { runCli } from "../cli.js";
 import { buildProviderModels, createCheepInfraPlugin, mapRequestKindToPhase } from "../plugin.js";
@@ -1378,13 +1379,17 @@ describe("opencode-cheepinfra plugin & cli", () => {
         reqCount += 1;
         const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
         const hasToolMsg = body.messages.some((m) => m.role === "tool");
-        res.writeHead(200, {
-          "content-type": "application/json",
-          "x-cheepinfra-batch-size": "2",
-          "x-cheepinfra-batch-occupancy": "0.5",
-          "x-cheepinfra-batch-bucket": "4",
-        });
         if (hasTools && !hasToolMsg) {
+          const toolNames = (body.tools ?? []).map((t) => t.function.name);
+          const calledName = toolNames.includes("glob") && reqCount % 2 === 0 ? "glob" : "read";
+          const calledArgs =
+            calledName === "glob" ? '{"pattern":"**/*.ts"}' : '{"path":"README.md"}';
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "x-cheepinfra-batch-size": "2",
+            "x-cheepinfra-batch-occupancy": "0.5",
+            "x-cheepinfra-batch-bucket": "4",
+          });
           res.end(
             JSON.stringify({
               choices: [
@@ -1396,7 +1401,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
                       {
                         id: `tc_${reqCount}`,
                         type: "function",
-                        function: { name: "read", arguments: '{"path":"README.md"}' },
+                        function: { name: calledName, arguments: calledArgs },
                       },
                     ],
                   },
@@ -1406,6 +1411,12 @@ describe("opencode-cheepinfra plugin & cli", () => {
             }),
           );
         } else {
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "x-cheepinfra-batch-size": "2",
+            "x-cheepinfra-batch-occupancy": "0.5",
+            "x-cheepinfra-batch-bucket": "4",
+          });
           res.end(
             JSON.stringify({
               choices: [{ message: { role: "assistant", content: hasTools ? "wave done" : "single done" } }],
@@ -1422,20 +1433,53 @@ describe("opencode-cheepinfra plugin & cli", () => {
 
     try {
       const tools = new Map<string, any>();
+      class OpaqueUnconvertibleSchema {}
+      const readEffectSchema = Schema.Struct({
+        path: Schema.String,
+        limit: Schema.optional(Schema.Number),
+      });
+      const globStandardSchema = {
+        "~standard": {
+          version: 1,
+          vendor: "test",
+          validate: (value: unknown) => ({ value }),
+          jsonSchema: {
+            input: ({ target }: { target: string }) => {
+              if (target === "draft-2020-12") {
+                throw new Error("draft-2020-12 unsupported");
+              }
+              return {
+                type: "object",
+                properties: { pattern: { type: "string" } },
+                required: ["pattern"],
+              };
+            },
+          },
+        },
+      };
       const registeredList: any[] = [
         {
           id: "read",
-          description: "Read file",
-          input: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+          description: "Read file (Effect Schema.Struct)",
+          input: readEffectSchema,
           execute: async (args: any) => {
             executedTools.push(`read:${args.path}`);
             return { content: "README contents" };
           },
         },
         {
-          id: "non_schema_tool",
-          description: "Should be skipped",
-          input: { _tag: "EffectSchema" },
+          id: "glob",
+          description: "Glob files (StandardSchemaV1 with draft-07 fallback)",
+          input: globStandardSchema,
+          execute: async (args: any) => {
+            executedTools.push(`glob:${args.pattern}`);
+            return { content: "a.ts\nb.ts" };
+          },
+        },
+        {
+          id: "opaque_tool",
+          description: "Should be skipped (unconvertible opaque class instance)",
+          input: new OpaqueUnconvertibleSchema(),
           execute: async () => ({ content: "bad" }),
         },
         {
@@ -1485,7 +1529,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
         assert.equal(singleOut.metadata.executionPath, "runParallelSwarm");
         assert.match(singleOut.content, /runParallelSwarm/);
 
-        // 2. mode="waves" uses default read-only allowlist (read only; skips bash, non_schema_tool, cheepinfra_*)
+        // 2. mode="waves" bridges Effect Schema.Struct (`read`) AND StandardSchemaV1 (`glob`) via fallback execute
         const waveOut = await swarmTool.execute(
           {
             mode: "waves",
@@ -1501,7 +1545,55 @@ describe("opencode-cheepinfra plugin & cli", () => {
         assert.equal(waveOut.metadata.peakServerBatchSize, 2);
         assert.equal(waveOut.metadata.peakPhysicalBatchOccupancy, 0.5);
         assert.match(waveOut.content, /runSwarmWaves/);
-        assert.deepEqual(executedTools, ["read:README.md", "read:README.md"]);
+        assert.deepEqual([...executedTools].sort(), ["glob:**/*.ts", "read:README.md"]);
+
+        // 2b. When host toolCtx.tool.call is present (Effect-returning), route through it instead of matchedTool.execute
+        executedTools.length = 0;
+        const hostEffectCalls: Array<{ name: string; input: unknown }> = [];
+        await swarmTool.execute(
+          {
+            mode: "waves",
+            tools: ["read"],
+            tasks: [{ title: "E1", prompt: "effect call" }],
+          },
+          {
+            sessionID: "s_w_eff",
+            signal: new AbortController().signal,
+            progress: async () => {},
+            tool: {
+              call: (name: string, input: unknown) =>
+                Effect.sync(() => {
+                  hostEffectCalls.push({ name, input });
+                  return { content: "from host effect call" };
+                }),
+            },
+          },
+        );
+        assert.deepEqual(executedTools, []);
+        assert.deepEqual(hostEffectCalls, [{ name: "read", input: { path: "README.md" } }]);
+
+        // 2c. When host toolCtx.tool.call returns a Promise, await it cleanly
+        const hostPromiseCalls: Array<{ name: string; input: unknown }> = [];
+        await swarmTool.execute(
+          {
+            mode: "waves",
+            tools: ["read"],
+            tasks: [{ title: "P1", prompt: "promise call" }],
+          },
+          {
+            sessionID: "s_w_prom",
+            signal: new AbortController().signal,
+            progress: async () => {},
+            tool: {
+              call: async (name: string, input: unknown) => {
+                hostPromiseCalls.push({ name, input });
+                return { content: "from host promise call" };
+              },
+            },
+          },
+        );
+        assert.deepEqual(executedTools, []);
+        assert.deepEqual(hostPromiseCalls, [{ name: "read", input: { path: "README.md" } }]);
 
         // 3. Explicit recursion request for cheepinfra_swarm MUST fail with zero compatible tools
         await assert.rejects(
@@ -1517,17 +1609,56 @@ describe("opencode-cheepinfra plugin & cli", () => {
           /zero compatible JSON-schema tools/i,
         );
 
-        // 4. Explicit non-JSON-schema tool MUST fail with clear error
+        // 4. Explicit unconvertible opaque schema tool MUST fail with clear error
         await assert.rejects(
           () =>
             swarmTool.execute(
               {
-                tools: ["non_schema_tool"],
+                tools: ["opaque_tool"],
                 tasks: [{ title: "NS", prompt: "nope" }],
               },
               { sessionID: "s_w", signal: new AbortController().signal, progress: async () => {} },
             ),
           /zero compatible JSON-schema tools/i,
+        );
+
+        // 5. Explicit empty tools: [] and whitespace-only tools: ["  "] with mode="waves" MUST throw instead of expanding to defaults
+        await assert.rejects(
+          () =>
+            swarmTool.execute(
+              {
+                mode: "waves",
+                tools: [],
+                tasks: [{ title: "Empty", prompt: "no tools" }],
+              },
+              { sessionID: "s_w", signal: new AbortController().signal, progress: async () => {} },
+            ),
+          /zero compatible JSON-schema tools/i,
+        );
+        await assert.rejects(
+          () =>
+            swarmTool.execute(
+              {
+                mode: "waves",
+                tools: ["   "],
+                tasks: [{ title: "Blank", prompt: "no tools" }],
+              },
+              { sessionID: "s_w", signal: new AbortController().signal, progress: async () => {} },
+            ),
+          /zero compatible JSON-schema tools/i,
+        );
+        // Non-array tools must throw a clear validation error
+        await assert.rejects(
+          () =>
+            swarmTool.execute(
+              {
+                mode: "waves",
+                tools: "read",
+                tasks: [{ title: "Bad", prompt: "bad tools type" }],
+              },
+              { sessionID: "s_w", signal: new AbortController().signal, progress: async () => {} },
+            ),
+          /must be an array/i,
         );
       } finally {
         await (cleanup as () => Promise<void>)();
@@ -1620,6 +1751,95 @@ describe("opencode-cheepinfra plugin & cli", () => {
       assert.match(receipt, /prefix alignment:\*\* aligned 256 \/ 320 tok \(80%\) · unaligned 64 tok/);
       assert.match(receipt, /straggler boosts:\*\* 1/);
       assert.match(receipt, /physical batch occupancy:\*\* peak `50\.0%` · avg `50\.0%` · last `50\.0%` \(bucket `8`\)/);
+    } finally {
+      await (cleanup as () => Promise<void>)();
+    }
+  });
+
+  it("cleans up leaked activePrimaryTokens on session.deleted so actualSimultaneousExecution does not inflate", async () => {
+    const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void }>>();
+    const commands = new Map<string, any>();
+    const synthetics: any[] = [];
+    let eventEmit: ((evt: any) => void) | undefined;
+
+    const mockCtx = {
+      location: { project: { id: "proj_leak" } },
+      options: { baseUrl },
+      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      session: {
+        hook: async (name: string, cb: (input: any) => Promise<void> | void) => {
+          const list = hooks.get(name) ?? [];
+          list.push({ cb });
+          hooks.set(name, list);
+          return { dispose: async () => {} };
+        },
+        synthetic: async (payload: any) => {
+          synthetics.push(payload);
+          return {};
+        },
+      },
+      tool: { transform: async () => ({ dispose: async () => {} }) },
+      command: {
+        transform: async (cb: (editor: any) => void) => {
+          cb({ add: (cmd: any) => commands.set(cmd.name, cmd) });
+          return { dispose: async () => {} };
+        },
+      },
+      event: {
+        subscribe: () => ({
+          [Symbol.asyncIterator]: () => {
+            const queue: any[] = [];
+            let resolver: ((v: IteratorResult<any>) => void) | undefined;
+            eventEmit = (evt: any) => {
+              if (resolver) {
+                const r = resolver;
+                resolver = undefined;
+                r({ value: evt, done: false });
+              } else {
+                queue.push(evt);
+              }
+            };
+            return {
+              next: () =>
+                queue.length > 0
+                  ? Promise.resolve({ value: queue.shift(), done: false })
+                  : new Promise((resolve) => {
+                      resolver = resolve;
+                    }),
+              return: async () => ({ value: undefined, done: true }),
+            };
+          },
+        }),
+      },
+    } as unknown as Plugin.Context;
+
+    const plugin = createCheepInfraPlugin({ baseUrl });
+    const cleanup = await plugin.setup(mockCtx);
+    try {
+      await new Promise((r) => setTimeout(r, 15));
+      const reqHook = hooks.get("model.request")![0].cb;
+
+      // Primary request on ses_orphan NEVER receives http.response
+      await reqHook({
+        sessionID: "ses_orphan",
+        kind: "primary",
+        model: { id: "gemma-4-26b-a4b" },
+        headers: {},
+      });
+
+      // Delete ses_orphan -> its leaked token MUST be evicted
+      eventEmit?.({ type: "session.deleted", data: { sessionID: "ses_orphan" } });
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Next solo primary request on ses_fresh MUST see actualSimultaneousExecution.last === 1 (and peak === 1!)
+      await reqHook({
+        sessionID: "ses_fresh",
+        kind: "primary",
+        model: { id: "gemma-4-26b-a4b" },
+        headers: {},
+      });
+      await commands.get("cheepinfra-status").execute({ sessionID: "ses_fresh", prompt: {}, delivery: "queue" });
+      assert.match(synthetics[0].text, /actual simultaneous execution:\*\* peak `1` · last `1`/);
     } finally {
       await (cleanup as () => Promise<void>)();
     }

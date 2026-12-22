@@ -1,7 +1,7 @@
 import { Model, Plugin, Provider } from "@opencode/plugin";
 import type { SessionRequestKind } from "@opencode/plugin/promise/session";
 import type { Registration } from "@opencode/plugin/promise/registration";
-import type { Types } from "effect";
+import { Effect, Schema, type Types } from "effect";
 import {
   CheepInfraClient,
   SWARM_PROTOCOL_VERSION,
@@ -372,16 +372,20 @@ function parseSwarmInput(raw: unknown): {
     return { id, title, prompt };
   });
 
-  const tools = Array.isArray(obj.tools)
-    ? obj.tools
-        .filter((item): item is string => typeof item === "string")
-        .map((item) => item.trim())
-        .filter((item) => item.length > 0)
-    : undefined;
+  let tools: string[] | undefined;
+  if (obj.tools !== undefined) {
+    if (!Array.isArray(obj.tools)) {
+      throw new Error("cheepinfra_swarm `tools` must be an array of tool name strings.");
+    }
+    tools = obj.tools
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+  }
 
   let mode: "single_shot" | "waves";
   if (obj.mode === undefined) {
-    mode = tools && tools.length > 0 ? "waves" : "single_shot";
+    mode = tools !== undefined && tools.length > 0 ? "waves" : "single_shot";
   } else if (obj.mode === "single_shot" || obj.mode === "waves") {
     mode = obj.mode;
   } else {
@@ -404,7 +408,7 @@ function parseSwarmInput(raw: unknown): {
   return {
     tasks,
     mode,
-    ...(tools && tools.length > 0 ? { tools } : {}),
+    ...(tools !== undefined ? { tools } : {}),
     maxTurns,
     toolTimeoutMs,
     sharedContext: typeof obj.shared_context === "string" ? obj.shared_context : undefined,
@@ -417,18 +421,81 @@ function parseSwarmInput(raw: unknown): {
   };
 }
 
-function extractJsonSchemaParameters(input: unknown): Record<string, unknown> | undefined {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
-  const proto = Object.getPrototypeOf(input);
-  if (proto !== Object.prototype && proto !== null) return undefined;
-  const rec = input as Record<string, unknown>;
-  if (rec.type === "object") {
-    return rec;
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function normalizeJsonSchemaObject(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObjectRecord(value)) return undefined;
+  if (value.type === "object") {
+    return value;
   }
-  if (rec.properties && typeof rec.properties === "object" && !Array.isArray(rec.properties)) {
-    return { type: "object", ...rec };
+  if (isPlainObjectRecord(value.properties)) {
+    return value.type === undefined ? { type: "object", ...value } : value;
+  }
+  if (
+    Array.isArray(value.anyOf) ||
+    Array.isArray(value.oneOf) ||
+    Array.isArray(value.allOf)
+  ) {
+    return value;
   }
   return undefined;
+}
+
+/**
+ * Extracts a plain JSON Schema object from any OpenCode `Tool.ValueSchema`
+ * form: Effect `Schema.Codec`, `StandardSchemaV1` with `~standard.jsonSchema.input`,
+ * or a plain JSON Schema object. Returns `undefined` for unconvertible inputs.
+ */
+function extractJsonSchemaParameters(input: unknown): Record<string, unknown> | undefined {
+  if (!input || (typeof input !== "object" && typeof input !== "function") || Array.isArray(input)) {
+    return undefined;
+  }
+
+  // 1. Effect Schema.Codec (built-in OpenCode v2 tools)
+  if (Schema.isSchema(input)) {
+    try {
+      const doc = Schema.toJsonSchemaDocument(input);
+      if (!isPlainObjectRecord(doc?.schema)) return undefined;
+      const schema: Record<string, unknown> = { ...doc.schema };
+      if (
+        isPlainObjectRecord(doc.definitions) &&
+        Object.keys(doc.definitions).length > 0 &&
+        schema.$defs === undefined
+      ) {
+        schema.$defs = doc.definitions;
+      }
+      return normalizeJsonSchemaObject(schema);
+    } catch {
+      return undefined;
+    }
+  }
+
+  // 2. StandardSchemaV1 with JSON Schema input converter
+  const standard = (
+    input as { "~standard"?: { jsonSchema?: { input?: unknown } } }
+  )["~standard"];
+  const jsonSchemaInput = standard?.jsonSchema?.input;
+  if (typeof jsonSchemaInput === "function") {
+    for (const target of ["draft-2020-12", "draft-07"] as const) {
+      try {
+        const converted = (jsonSchemaInput as (opts: { target: string }) => unknown)({
+          target,
+        });
+        const normalized = normalizeJsonSchemaObject(converted);
+        if (normalized) return normalized;
+      } catch {
+        // Try fallback JSON Schema draft target.
+      }
+    }
+    return undefined;
+  }
+
+  // 3. Plain JSON Schema object
+  return normalizeJsonSchemaObject(input);
 }
 
 function formatRegisteredToolResult(result: unknown): string {
@@ -494,7 +561,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       >();
       const completedSessionLookups = new Set<string>();
       const pendingSessionLookups = new Map<string, Promise<void>>();
-      const activePrimaryTokens = new Set<string>();
+      const activePrimaryTokens = new Map<string, { sessionId: string; expiresAtMs: number }>();
+      const primaryTokenTtlMs = Math.max(config.requestTimeoutMs, 60_000);
+      const pruneActivePrimaryTokens = (now = Date.now()): void => {
+        for (const [tok, entry] of activePrimaryTokens.entries()) {
+          if (entry.expiresAtMs <= now) {
+            activePrimaryTokens.delete(tok);
+          }
+        }
+      };
       const warmedNativePrefixes = new Set<string>();
       const inflightNativeWarms = new Map<string, Promise<boolean>>();
       const activeSessions = new Map<
@@ -617,6 +692,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             completedSessionLookups.delete(sessionId);
             pendingSessionLookups.delete(sessionId);
             pendingReqTokensBySession.delete(sessionId);
+            for (const [tok, entry] of activePrimaryTokens.entries()) {
+              if (entry.sessionId === sessionId) {
+                activePrimaryTokens.delete(tok);
+              }
+            }
+            pruneActivePrimaryTokens();
             activeSessions.delete(sessionId);
             const needle = `\0${sessionId}\0`;
             for (const key of warmedNativePrefixes) {
@@ -815,7 +896,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               maxPinTtlS: modelMeta?.prefixCache?.maxPinTtlS,
             });
             if (isPrimary) {
-              activePrimaryTokens.add(matchedTokenRef);
+              const now = Date.now();
+              pruneActivePrimaryTokens(now);
+              activePrimaryTokens.set(matchedTokenRef, {
+                sessionId,
+                expiresAtMs: now + primaryTokenTtlMs,
+              });
               telemetry.recordClientConcurrency({
                 requested: topo.isSwarmCohort ? topo.swarmSize : 1,
                 actualSimultaneous: activePrimaryTokens.size,
@@ -1143,6 +1229,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               if (endedInflight || !endSessionId || !endToken) return;
               endedInflight = true;
               activePrimaryTokens.delete(endToken);
+              pruneActivePrimaryTokens();
               topology.endRequest(endSessionId, endToken);
             };
 
@@ -1328,9 +1415,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               if (parsed.mode === "waves") {
                 const listedTools =
                   typeof ctx.tool?.list === "function" ? await ctx.tool.list() : [];
-                const allowSet = parsed.tools
-                  ? new Set(parsed.tools.map((name) => name.toLowerCase()))
-                  : DEFAULT_WAVE_TOOL_ALLOWLIST;
+                const allowSet =
+                  parsed.tools !== undefined
+                    ? new Set(parsed.tools.map((name) => name.toLowerCase()))
+                    : DEFAULT_WAVE_TOOL_ALLOWLIST;
                 const availableNonRecursive: string[] = [];
                 const bridgedDefs: ChatToolDefinition[] = [];
                 const bridgedMap = new Map<
@@ -1376,9 +1464,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 }
 
                 if (bridgedDefs.length === 0) {
-                  const requestedDesc = parsed.tools
-                    ? `requested [${parsed.tools.join(", ")}]`
-                    : `default read-only allowlist [${[...DEFAULT_WAVE_TOOL_ALLOWLIST].join(", ")}]`;
+                  const requestedDesc =
+                    parsed.tools !== undefined
+                      ? `requested [${parsed.tools.join(", ")}]`
+                      : `default read-only allowlist [${[...DEFAULT_WAVE_TOOL_ALLOWLIST].join(", ")}]`;
                   const availableDesc =
                     availableNonRecursive.length > 0
                       ? `[${availableNonRecursive.join(", ")}]`
@@ -1416,10 +1505,21 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                         error: `Tool "${toolName}" is not permitted in cheepinfra_swarm waves.`,
                       });
                     }
-                    const execOut = await matchedTool.execute(
-                      args as Parameters<typeof matchedTool.execute>[0],
-                      { ...toolCtx, signal },
-                    );
+                    let execOut: unknown;
+                    if (typeof toolCtx.tool?.call === "function") {
+                      const invoked: unknown = toolCtx.tool.call(matchedTool.id, args);
+                      execOut = Effect.isEffect(invoked)
+                        ? await Effect.runPromise(
+                            invoked as Effect.Effect<unknown, unknown>,
+                            { signal },
+                          )
+                        : await Promise.resolve(invoked);
+                    } else {
+                      execOut = await matchedTool.execute(
+                        args as Parameters<typeof matchedTool.execute>[0],
+                        { ...toolCtx, signal },
+                      );
+                    }
                     return formatRegisteredToolResult(execOut);
                   },
                   onProgress: (p) => {
