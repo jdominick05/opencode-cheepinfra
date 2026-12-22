@@ -394,6 +394,23 @@ export class SwarmTopologyTracker {
     return reqId;
   }
 
+  touchRequest(
+    sessionId: string,
+    requestId: string,
+    timeoutMs: number = DEFAULT_INFLIGHT_TTL_MS,
+    nowMs: number = Date.now(),
+  ): void {
+    const id = sessionId.trim();
+    const reqId = requestId.trim();
+    if (!id || !reqId) return;
+    const rootSessionId = this.resolveRootSessionId(id);
+    const rootMap = this.inflightByRoot.get(rootSessionId);
+    const entry = rootMap?.get(reqId);
+    if (!entry) return;
+    const ttl = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_INFLIGHT_TTL_MS;
+    entry.expiresAtMs = nowMs + ttl;
+  }
+
   endRequest(sessionId: string, requestId?: string, nowMs: number = Date.now()): void {
     const id = sessionId.trim();
     if (!id) return;

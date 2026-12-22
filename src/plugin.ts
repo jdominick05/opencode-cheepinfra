@@ -750,7 +750,24 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       const completedSessionLookups = new Set<string>();
       const pendingSessionLookups = new Map<string, Promise<void>>();
       const activePrimaryTokens = new Map<string, { sessionId: string; expiresAtMs: number }>();
-      const primaryTokenTtlMs = Math.max(config.requestTimeoutMs, 60_000);
+      const nativeLeaseTimeoutMs = config.requestTimeoutMs;
+      const primaryTokenTtlMs = config.requestTimeoutMs;
+      const touchPrimaryActivity = (
+        sessionId: string | undefined,
+        token: string | undefined,
+        lease?: ConcurrencyLease,
+      ): void => {
+        lease?.touch(nativeLeaseTimeoutMs);
+        if (token) {
+          const entry = activePrimaryTokens.get(token);
+          if (entry) {
+            entry.expiresAtMs = Date.now() + primaryTokenTtlMs;
+          }
+        }
+        if (sessionId && token) {
+          topology.touchRequest(sessionId, token, primaryTokenTtlMs);
+        }
+      };
       const pruneActivePrimaryTokens = (now = Date.now()): void => {
         for (const [tok, entry] of activePrimaryTokens.entries()) {
           if (entry.expiresAtMs <= now) {
@@ -1379,12 +1396,13 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   sessionId,
                   swarmId: topoForLease.swarmId,
                   signal: input.request.signal,
-                  leaseTimeoutMs: Math.max(config.requestTimeoutMs, 60_000),
+                  leaseTimeoutMs: nativeLeaseTimeoutMs,
                 });
                 requestLeasesByReq.set(input.request, acquiredLease);
                 if (matchedToken) {
                   activeLeasesByToken.set(matchedToken, acquiredLease);
                 }
+                touchPrimaryActivity(sessionId, matchedToken, acquiredLease);
               } catch {
                 // Leave request unleased if aborted while waiting for slot.
               }
@@ -1680,12 +1698,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               (input.request ? requestStartTimes.get(input.request) : undefined) ?? Date.now();
             const activeLease =
               trackedLease ?? (endToken ? activeLeasesByToken.get(endToken) : undefined);
-            activeLease?.touch();
+            touchPrimaryActivity(endSessionId, endToken, activeLease);
             const originalResponse = input.response;
             const tappedResponse = tapResponseStream(originalResponse, {
               startMs,
               onChunk: () => {
-                activeLease?.touch();
+                touchPrimaryActivity(endSessionId, endToken, activeLease);
               },
               onComplete: ({ ttftMs, usage, hasUsage, cheepinfra }) => {
                 endInflightOnce();

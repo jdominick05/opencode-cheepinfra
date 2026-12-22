@@ -2695,4 +2695,204 @@ describe("opencode-cheepinfra plugin & cli", () => {
       await new Promise<void>((resolve) => customServer.close(() => resolve()));
     }
   });
+
+  it("extends activePrimaryTokens TTL during active native streaming so prune does not steal an active slot, while still reclaiming abandoned streams", async () => {
+    const customServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "stream-model",
+                cheepinfra: {
+                  status: "ready",
+                  swarm: { max_parallel_agents: 4, optimal_batch_sizes: [1, 2, 4] },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(204).end();
+    });
+    await new Promise<void>((resolve) => customServer.listen(0, "127.0.0.1", resolve));
+    const customUrl = `http://127.0.0.1:${(customServer.address() as AddressInfo).port}/v1`;
+
+    try {
+      const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void; opts?: { providerID?: string } }>>();
+      const mockCtx = {
+        location: { project: { id: "proj_ttl" } },
+        options: { baseUrl: customUrl, globalMaxActiveSequences: 1, requestTimeoutMs: 120 },
+        provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID }),
+          hook: async (name: string, cb: any, opts?: { providerID?: string }) => {
+            const list = hooks.get(name) ?? [];
+            list.push({ cb, opts });
+            hooks.set(name, list);
+            return { dispose: async () => {} };
+          },
+          synthetic: async () => {},
+        },
+        tool: {
+          list: async () => [],
+          transform: async () => ({ dispose: async () => {} }),
+          hook: async () => ({ dispose: async () => {} }),
+        },
+        command: { transform: async () => ({ dispose: async () => {} }) },
+        event: {
+          subscribe: () => ({
+            [Symbol.asyncIterator]: () => ({
+              next: async () => ({ value: undefined, done: true }),
+              return: async () => ({ value: undefined, done: true }),
+            }),
+          }),
+        },
+      } as unknown as Plugin.Context;
+
+      const plugin = createCheepInfraPlugin({
+        baseUrl: customUrl,
+        globalMaxActiveSequences: 1,
+        requestTimeoutMs: 120,
+      });
+      const cleanup = await plugin.setup(mockCtx);
+      try {
+        const modelReqHook = hooks.get("model.request")?.find((h) => h.opts?.providerID === "cheepinfra");
+        const httpReqHook = hooks.get("http.request")?.find((h) => h.opts?.providerID === "cheepinfra");
+        const httpResHook = hooks.get("http.response")?.find((h) => h.opts?.providerID === "cheepinfra");
+        assert.ok(modelReqHook && httpReqHook && httpResHook);
+
+        // 1. Start active native primary stream emitting chunks every 40ms for ~240ms (> 120ms TTL)
+        await modelReqHook.cb({
+          sessionID: "ses_s1",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          headers: {},
+        });
+        const req1Input = {
+          sessionID: "ses_s1",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          request: new Request(`${customUrl}/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "stream-model", stream: true, messages: [{ role: "user", content: "1" }] }),
+          }),
+        };
+        await httpReqHook.cb(req1Input);
+
+        const enc = new TextEncoder();
+        let finishStream1!: () => void;
+        let stream1Done = false;
+        const stream1 = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            for (let i = 0; i < 6; i += 1) {
+              await new Promise((r) => setTimeout(r, 40));
+              controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "a" } }] })}\n\n`));
+            }
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        const res1Input = {
+          sessionID: "ses_s1",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          request: req1Input.request,
+          response: new Response(stream1, { status: 200, headers: { "content-type": "text/event-stream" } }),
+        };
+        await httpResHook.cb(res1Input);
+        const drain1 = res1Input.response.text().then(() => {
+          stream1Done = true;
+          finishStream1?.();
+        });
+
+        // 2. At ~150ms (past original 120ms TTL!), trigger prune via a second model.request + queued http.request
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(stream1Done, false, "Stream 1 should still be actively streaming past 120ms");
+
+        await modelReqHook.cb({
+          sessionID: "ses_s2",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          headers: {},
+        });
+        let req2Admitted = false;
+        let req2AdmittedWhileStream1Active = false;
+        const req2Input = {
+          sessionID: "ses_s2",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          request: new Request(`${customUrl}/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "stream-model", messages: [{ role: "user", content: "2" }] }),
+          }),
+        };
+        const req2Promise = Promise.resolve(httpReqHook.cb(req2Input)).then(() => {
+          req2Admitted = true;
+          if (!stream1Done) {
+            req2AdmittedWhileStream1Active = true;
+          }
+        });
+
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(req2Admitted, false, "Req 2 must stay queued while stream 1 is actively emitting chunks");
+
+        await drain1;
+        await req2Promise;
+        assert.equal(req2AdmittedWhileStream1Active, false, "Req 2 must never be admitted before stream 1 finishes");
+        assert.equal(req2Admitted, true);
+
+        // 3. Now leave req 2 abandoned with NO http.response / chunks past 120ms TTL -> prune MUST reclaim it!
+        await new Promise((r) => setTimeout(r, 160));
+        await modelReqHook.cb({
+          sessionID: "ses_s3",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          headers: {},
+        });
+        const req3Input = {
+          sessionID: "ses_s3",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          request: new Request(`${customUrl}/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "stream-model", messages: [{ role: "user", content: "3" }] }),
+          }),
+        };
+        const req3Promise = Promise.resolve(httpReqHook.cb(req3Input));
+        const reclaimed = await Promise.race([
+          req3Promise.then(() => true),
+          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 150)),
+        ]);
+        assert.equal(reclaimed, true, "Abandoned silent lease must be reclaimed after TTL");
+
+        // Complete req 3 cleanly
+        const res3Input = {
+          sessionID: "ses_s3",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          request: req3Input.request,
+          response: new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        };
+        await httpResHook.cb(res3Input);
+        await res3Input.response.text();
+      } finally {
+        await (cleanup as () => Promise<void>)();
+      }
+    } finally {
+      customServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => customServer.close(() => resolve()));
+    }
+  });
 });
