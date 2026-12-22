@@ -1,13 +1,23 @@
 import { computePrefixCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
+import {
+  buildSwarmRequestHeaders,
+  clampPinTtlS,
+  computePrefixFingerprint,
+  createSwarmId,
+  parseSwarmResponseHeaders,
+} from "./protocol.js";
 import { SseStreamInspector, extractUsage, hasFirstTokenPayload } from "./sse.js";
 import { TelemetryTracker, computeUsageCostBreakdown } from "./telemetry.js";
 import type {
+  CacheStatus,
   CheepInfraPluginConfig,
   ModelLoadState,
   ModelLoadStatus,
   ModelModalityDetail,
+  ModelPrefixCacheInfo,
   ModelPricing,
   NormalizedModel,
+  PrefixBarrierMode,
   SwarmRunOptions,
   SwarmRunResult,
   SwarmTaskResult,
@@ -310,10 +320,72 @@ export function normalizeModel(rawEntry: unknown): NormalizedModel | null {
       ? swarmExt.supports_reasoning_content
       : true;
 
+  const supportsStragglerBoost =
+    typeof swarmExt.supports_straggler_boost === "boolean"
+      ? swarmExt.supports_straggler_boost
+      : typeof swarmExt.supportsStragglerBoost === "boolean"
+        ? swarmExt.supportsStragglerBoost
+        : undefined;
+
+  const supportsSwarmRelease =
+    typeof swarmExt.supports_swarm_release === "boolean"
+      ? swarmExt.supports_swarm_release
+      : typeof swarmExt.supportsSwarmRelease === "boolean"
+        ? swarmExt.supportsSwarmRelease
+        : undefined;
+
+  const rawProtocolVersion = ext.protocol_version ?? entry.protocol_version;
+  const protocolVersion =
+    typeof rawProtocolVersion === "string" && rawProtocolVersion.trim()
+      ? rawProtocolVersion.trim()
+      : undefined;
+
+  const prefixCacheExt = asRecord(ext.prefix_cache ?? entry.prefix_cache);
+  let prefixCache: ModelPrefixCacheInfo | undefined;
+  if (Object.keys(prefixCacheExt).length > 0) {
+    const pageSizeTokens = asOptionalPosInt(
+      prefixCacheExt.page_size_tokens ?? prefixCacheExt.pageSizeTokens,
+    );
+    const minPrefixTokens = asOptionalPosInt(
+      prefixCacheExt.min_prefix_tokens ?? prefixCacheExt.minPrefixTokens,
+    );
+    const maxPinTtlS = asOptionalFinite(
+      prefixCacheExt.max_pin_ttl_s ?? prefixCacheExt.maxPinTtlS,
+    );
+    const coalesceWindowMs = asOptionalFinite(
+      prefixCacheExt.coalesce_window_ms ?? prefixCacheExt.coalesceWindowMs,
+    );
+    prefixCache = {
+      ...(pageSizeTokens !== undefined ? { pageSizeTokens } : {}),
+      ...(minPrefixTokens !== undefined ? { minPrefixTokens } : {}),
+      ...(maxPinTtlS !== undefined ? { maxPinTtlS: Math.floor(maxPinTtlS) } : {}),
+      supportsSingleFlight:
+        typeof prefixCacheExt.supports_single_flight === "boolean"
+          ? prefixCacheExt.supports_single_flight
+          : typeof prefixCacheExt.supportsSingleFlight === "boolean"
+            ? prefixCacheExt.supportsSingleFlight
+            : false,
+      ...(coalesceWindowMs !== undefined ? { coalesceWindowMs } : {}),
+      supportsPrefixWarm:
+        typeof prefixCacheExt.supports_prefix_warm === "boolean"
+          ? prefixCacheExt.supports_prefix_warm
+          : typeof prefixCacheExt.supportsPrefixWarm === "boolean"
+            ? prefixCacheExt.supportsPrefixWarm
+            : false,
+      supportsBoundaryMarker:
+        typeof prefixCacheExt.supports_boundary_marker === "boolean"
+          ? prefixCacheExt.supports_boundary_marker
+          : typeof prefixCacheExt.supportsBoundaryMarker === "boolean"
+            ? prefixCacheExt.supportsBoundaryMarker
+            : false,
+    };
+  }
+
   return {
     id,
     displayName,
     status,
+    ...(protocolVersion ? { protocolVersion } : {}),
     effortLevels,
     defaultEffort,
     contextWindow,
@@ -325,6 +397,7 @@ export function normalizeModel(rawEntry: unknown): NormalizedModel | null {
     supportsToolCalls,
     supportsParallelToolCalls,
     supportsPrefixCache,
+    ...(prefixCache ? { prefixCache } : {}),
     swarm: {
       enabled:
         typeof swarmExt.enabled === "boolean"
@@ -334,6 +407,8 @@ export function normalizeModel(rawEntry: unknown): NormalizedModel | null {
       optimalBatchSizes: optimalBatchSizes.length > 0 ? optimalBatchSizes : [1],
       ...(recommendedBatchSize !== undefined ? { recommendedBatchSize } : {}),
       supportsReasoningContent,
+      ...(supportsStragglerBoost !== undefined ? { supportsStragglerBoost } : {}),
+      ...(supportsSwarmRelease !== undefined ? { supportsSwarmRelease } : {}),
     },
   };
 }
@@ -492,6 +567,7 @@ function cloneModel(m: NormalizedModel): NormalizedModel {
     outputModalities: [...m.outputModalities],
     ...(clonedDetails ? { inputModalitiesDetails: clonedDetails } : {}),
     ...(m.pricing ? { pricing: { ...m.pricing } } : {}),
+    ...(m.prefixCache ? { prefixCache: { ...m.prefixCache } } : {}),
     swarm: {
       ...m.swarm,
       optimalBatchSizes: [...m.swarm.optimalBatchSizes],
@@ -520,6 +596,36 @@ type WaveWorkerOutcome =
       recommendedBatch?: number;
     };
 
+export interface WarmPrefixOptions {
+  model: string;
+  cacheKey: string;
+  prefixHash: string;
+  prefixBytes: number;
+  prefix: string;
+  swarmId?: string;
+  sessionId?: string;
+  pinTtlS?: number;
+  signal?: AbortSignal;
+}
+
+export interface WarmPrefixResult {
+  ok: boolean;
+  status?: number;
+  affinityToken?: string;
+  promptTokens?: number;
+  pageAlignedTokens?: number;
+  pinTtlS?: number;
+}
+
+export interface CompleteSwarmOptions {
+  reason?: "completed" | "cancelled" | "idle" | "cleanup" | "error";
+  cacheKeys?: string[];
+  prefixHashes?: string[];
+  model?: string;
+  sessionId?: string;
+  supportsSwarmRelease?: boolean;
+}
+
 export class CheepInfraClient {
   readonly config: CheepInfraPluginConfig;
   private readonly telemetry: TelemetryTracker;
@@ -528,6 +634,9 @@ export class CheepInfraClient {
   private cachedAtMs = 0;
   private readonly inflightLoads = new Map<string, Promise<ModelLoadStatus>>();
   private readonly recommendedBatchByModel = new Map<string, number>();
+  private readonly affinityTokens = new Map<string, string>();
+  private prefixWarmUnsupported = false;
+  private swarmReleaseUnsupported = false;
 
   constructor(
     config: CheepInfraPluginConfig,
@@ -537,6 +646,19 @@ export class CheepInfraClient {
     this.config = config;
     this.telemetry = telemetry;
     this.fetchImpl = fetchImpl;
+  }
+
+  observeAffinityToken(scopeKey: string, token: string): void {
+    const key = scopeKey.trim();
+    const val = token.trim();
+    if (!key || !val) return;
+    this.affinityTokens.set(key, val);
+  }
+
+  getAffinityToken(scopeKey: string): string | undefined {
+    const key = scopeKey.trim();
+    if (!key) return undefined;
+    return this.affinityTokens.get(key);
   }
 
   observeRecommendedBatch(modelId: string, batchSize: number): void {
@@ -559,14 +681,152 @@ export class CheepInfraClient {
   }
 
   private authHeaders(extra?: Record<string, string>): Record<string, string> {
-    const headers: Record<string, string> = {
-      "x-cheepinfra-client": "opencode-plugin",
-      ...(extra ?? {}),
-    };
+    const headers: Record<string, string> = {};
+    if (this.config.sendExtensionHeaders) {
+      headers["x-cheepinfra-client"] = "opencode-plugin";
+    }
+    if (extra) {
+      Object.assign(headers, extra);
+    }
     if (this.config.apiKey) {
       headers.Authorization = `Bearer ${this.config.apiKey}`;
     }
     return headers;
+  }
+
+  async warmPrefix(opts: WarmPrefixOptions): Promise<WarmPrefixResult> {
+    if (this.prefixWarmUnsupported) {
+      return { ok: false };
+    }
+    const { signal, cleanup } = linkAbortSignals(opts.signal, this.config.requestTimeoutMs);
+    try {
+      const extHeaders = buildSwarmRequestHeaders({
+        sendExtensionHeaders: this.config.sendExtensionHeaders,
+        swarmId: opts.swarmId,
+        sessionId: opts.sessionId,
+        cacheKey: opts.cacheKey,
+        prefixHash: opts.prefixHash,
+        prefixBytes: opts.prefixBytes,
+        pinTtlS: opts.pinTtlS,
+      });
+      const resp = await this.fetchImpl(`${this.config.baseUrl}/prefix/warm`, {
+        method: "POST",
+        headers: this.authHeaders({
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          ...extHeaders,
+        }),
+        body: JSON.stringify({
+          model: opts.model,
+          prompt_cache_key: opts.cacheKey,
+          prefix_hash: opts.prefixHash,
+          prefix_bytes: opts.prefixBytes,
+          messages: [{ role: "system", content: opts.prefix }],
+          ...(opts.pinTtlS !== undefined ? { pin_ttl_s: opts.pinTtlS } : {}),
+          ...(opts.swarmId ? { swarm_id: opts.swarmId } : {}),
+        }),
+        signal,
+      });
+      if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+        this.prefixWarmUnsupported = true;
+        await resp.body?.cancel().catch(() => undefined);
+        return { ok: false, status: resp.status };
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => undefined);
+        return { ok: false, status: resp.status };
+      }
+      const parsedHeaders = parseSwarmResponseHeaders(resp.headers);
+      const body = asRecord(await resp.json().catch(() => ({})));
+      const rawToken =
+        typeof body.affinity_token === "string" && body.affinity_token.trim()
+          ? body.affinity_token.trim()
+          : parsedHeaders.affinityToken;
+      const promptTokens = asOptionalPosInt(body.prompt_tokens ?? body.promptTokens);
+      const pageAlignedTokens = asOptionalPosInt(
+        body.page_aligned_tokens ?? body.pageAlignedTokens,
+      );
+      const pinTtlS = asOptionalFinite(body.pin_ttl_s ?? body.pinTtlS) ?? parsedHeaders.pinGrantedS;
+      return {
+        ok: true,
+        status: resp.status,
+        ...(rawToken ? { affinityToken: rawToken } : {}),
+        ...(promptTokens !== undefined ? { promptTokens } : {}),
+        ...(pageAlignedTokens !== undefined ? { pageAlignedTokens } : {}),
+        ...(pinTtlS !== undefined ? { pinTtlS } : {}),
+      };
+    } catch {
+      return { ok: false };
+    } finally {
+      cleanup();
+    }
+  }
+
+  async completeSwarm(swarmId: string, opts?: CompleteSwarmOptions): Promise<boolean> {
+    const id = swarmId.trim();
+    if (!id) return false;
+
+    const swarmScopeKey = opts?.model ? `${opts.model}\0${id}` : undefined;
+    const sessionScopeKey =
+      opts?.model && opts?.sessionId ? `${opts.model}\0${opts.sessionId}` : undefined;
+    const knownAffinity =
+      (swarmScopeKey ? this.affinityTokens.get(swarmScopeKey) : undefined) ??
+      (sessionScopeKey ? this.affinityTokens.get(sessionScopeKey) : undefined);
+
+    if (swarmScopeKey) {
+      this.affinityTokens.delete(swarmScopeKey);
+    }
+    if (sessionScopeKey && (opts?.reason === "idle" || opts?.reason === "cleanup")) {
+      this.affinityTokens.delete(sessionScopeKey);
+    }
+
+    if (this.swarmReleaseUnsupported) return false;
+    if (opts?.supportsSwarmRelease === false) return false;
+    if (opts?.model) {
+      const modelMeta = this.cachedModels.find((m) => m.id === opts.model);
+      if (modelMeta?.swarm.supportsSwarmRelease === false) return false;
+    }
+
+    const { signal, cleanup } = linkAbortSignals(undefined, this.config.releaseTimeoutMs);
+    try {
+      const extHeaders = buildSwarmRequestHeaders({
+        sendExtensionHeaders: this.config.sendExtensionHeaders,
+        swarmId: id,
+        sessionId: opts?.sessionId,
+        affinityToken: knownAffinity,
+      });
+      const resp = await this.fetchImpl(
+        `${this.config.baseUrl}/swarms/${encodeURIComponent(id)}/complete`,
+        {
+          method: "POST",
+          headers: this.authHeaders({
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            ...extHeaders,
+          }),
+          body: JSON.stringify({
+            swarm_id: id,
+            reason: opts?.reason ?? "completed",
+            ...(opts?.cacheKeys && opts.cacheKeys.length > 0 ? { cache_keys: opts.cacheKeys } : {}),
+            ...(opts?.prefixHashes && opts.prefixHashes.length > 0
+              ? { prefix_hashes: opts.prefixHashes }
+              : {}),
+          }),
+          signal,
+        },
+      );
+      if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+        this.swarmReleaseUnsupported = true;
+        await resp.body?.cancel().catch(() => undefined);
+        return false;
+      }
+      await resp.body?.cancel().catch(() => undefined);
+      return resp.ok;
+    } catch {
+      return false;
+    } finally {
+      cleanup();
+    }
   }
 
   private updateCachedModelStatus(modelId: string, status: ModelLoadState): void {
@@ -772,8 +1032,28 @@ export class CheepInfraClient {
     const batchSize = tasks.length;
     const effort = (opts.effort ?? this.config.defaultEffort ?? modelMeta?.defaultEffort)?.toLowerCase();
     const sessionId = opts.sessionId ?? runId;
+    const swarmId = opts.swarmId ?? createSwarmId();
     const cacheKey =
       opts.cacheKey ?? computePrefixCacheKey(this.config.providerId, sessionId, opts.sharedContext);
+    const swarmScopeKey = `${opts.model}\0${swarmId}`;
+    const sessionScopeKey = `${opts.model}\0${sessionId}`;
+    let activeAffinityToken =
+      opts.affinityToken ??
+      this.getAffinityToken(swarmScopeKey) ??
+      this.getAffinityToken(sessionScopeKey);
+    const recordAffinity = (token: string | undefined) => {
+      if (!token) return;
+      activeAffinityToken = token;
+      this.observeAffinityToken(swarmScopeKey, token);
+      if (opts.sessionId) {
+        this.observeAffinityToken(sessionScopeKey, token);
+      }
+    };
+    if (opts.affinityToken) {
+      recordAffinity(opts.affinityToken);
+    }
+    const requestedPinTtlS = opts.pinTtlS ?? this.config.defaultSwarmPinTtlS;
+    const pinTtlS = clampPinTtlS(requestedPinTtlS, modelMeta?.prefixCache?.maxPinTtlS);
 
     if (this.config.autoLoad) {
       opts.onProgress?.({
@@ -813,6 +1093,8 @@ export class CheepInfraClient {
 
     let completedCount = 0;
     const sharedPrefix = opts.sharedContext?.trim();
+    const prefixFingerprint = sharedPrefix ? computePrefixFingerprint(sharedPrefix) : undefined;
+    let barrierMode: PrefixBarrierMode = "none";
     const finalResults: Array<SwarmTaskResult | undefined> = new Array(batchSize);
     const queue: PendingSwarmTask[] = tasks.map((task, idx) => ({
       task,
@@ -852,6 +1134,46 @@ export class CheepInfraClient {
     };
 
     try {
+      // 3-tier anti-thundering-herd shared-prefix warmup selection
+      if (
+        sharedPrefix &&
+        prefixFingerprint &&
+        batchSize >= 2 &&
+        !masterController.signal.aborted
+      ) {
+        const supportsWarm =
+          modelMeta?.prefixCache?.supportsPrefixWarm === true && !this.prefixWarmUnsupported;
+        const supportsSingleFlight = modelMeta?.prefixCache?.supportsSingleFlight === true;
+
+        if (supportsWarm && prefixFingerprint.prefixBytes >= this.config.warmThresholdBytes) {
+          const warmRes = await this.warmPrefix({
+            model: opts.model,
+            cacheKey,
+            prefixHash: prefixFingerprint.prefixHash,
+            prefixBytes: prefixFingerprint.prefixBytes,
+            prefix: sharedPrefix,
+            swarmId,
+            sessionId,
+            pinTtlS,
+            signal: masterController.signal,
+          });
+          if (masterController.signal.aborted) {
+            markRemainingCancelled();
+          } else if (warmRes.ok) {
+            barrierMode = "warm";
+            recordAffinity(warmRes.affinityToken);
+          } else if (supportsSingleFlight) {
+            barrierMode = "coalesce";
+          } else {
+            barrierMode = "none";
+          }
+        } else if (supportsSingleFlight) {
+          barrierMode = "coalesce";
+        } else {
+          barrierMode = "none";
+        }
+      }
+
       while (queue.length > 0) {
         if (masterController.signal.aborted) {
           markRemainingCancelled();
@@ -861,7 +1183,49 @@ export class CheepInfraClient {
         waveCount += 1;
         const waveLimit = Math.max(1, Math.min(queue.length, currentWaveSize));
         const wave = queue.splice(0, waveLimit);
+        const waveRemaining = wave.length + queue.length;
+        const waveId = opts.waveId && waveCount === 1 ? opts.waveId : `w_${waveCount}`;
         if (wave.length > peakWaveSize) peakWaveSize = wave.length;
+
+        const useLeaderStagger =
+          waveCount === 1 &&
+          wave.length >= 2 &&
+          Boolean(sharedPrefix) &&
+          Boolean(prefixFingerprint) &&
+          barrierMode === "none";
+
+        let leaderReady: Promise<void> | undefined;
+        let signalLeaderReady: (() => void) | undefined;
+        let staggerCleanup: (() => void) | undefined;
+
+        if (useLeaderStagger) {
+          let resolved = false;
+          let resolveFn!: () => void;
+          leaderReady = new Promise<void>((resolve) => {
+            resolveFn = resolve;
+          });
+          const onStaggerAbort = () => {
+            signalLeaderReady?.();
+          };
+          const staggerTimer = setTimeout(() => {
+            signalLeaderReady?.();
+          }, this.config.leaderStaggerCapMs);
+          staggerCleanup = () => {
+            clearTimeout(staggerTimer);
+            masterController.signal.removeEventListener("abort", onStaggerAbort);
+          };
+          signalLeaderReady = () => {
+            if (resolved) return;
+            resolved = true;
+            staggerCleanup?.();
+            resolveFn();
+          };
+          if (masterController.signal.aborted) {
+            signalLeaderReady();
+          } else {
+            masterController.signal.addEventListener("abort", onStaggerAbort, { once: true });
+          }
+        }
 
         const isSplit = waveCount > 1 || queue.length > 0;
         opts.onProgress?.({
@@ -874,247 +1238,335 @@ export class CheepInfraClient {
             : `Dispatching ${wave.length} parallel subagents (B=${wave.length})…`,
         });
 
-        const outcomes = await Promise.all(
-          wave.map(async (entry): Promise<WaveWorkerOutcome> => {
-            const { task, originalIndex, attempts } = entry;
-            const workerStart = Date.now();
-            const indexStr = `${originalIndex + 1}/${batchSize}`;
-            const messages: Array<{ role: "system" | "user"; content: string }> = [];
-            if (sharedPrefix) {
-              messages.push({ role: "system", content: sharedPrefix });
-            }
-            messages.push({ role: "user", content: task.prompt });
-
-            const payload: Record<string, unknown> = {
-              model: opts.model,
-              messages,
-              stream: true,
-              stream_options: { include_usage: true },
-              prompt_cache_key: cacheKey,
-            };
-            if (effort) payload.reasoning_effort = effort;
-            if (typeof opts.maxTokens === "number") payload.max_tokens = opts.maxTokens;
-            if (typeof opts.temperature === "number") payload.temperature = opts.temperature;
-
-            const { signal: reqSignal, cleanup } = linkAbortSignals(
-              masterController.signal,
-              this.config.requestTimeoutMs,
-            );
-
-            let content = "";
-            let reasoning = "";
-            let ttftMs: number | null = null;
-            let promptTokens = 0;
-            let cachedTokens = 0;
-            let completionTokens = 0;
-            let reportedBatchSize: number | undefined;
-            let recommendedBatch: number | undefined;
-
-            try {
-              const resp = await this.fetchImpl(`${this.config.baseUrl}/chat/completions`, {
-                method: "POST",
-                headers: this.authHeaders({
-                  "Content-Type": "application/json",
-                  Accept: "text/event-stream",
-                  "x-cheepinfra-phase": "subagent",
-                  "x-cheepinfra-run-id": runId,
-                  "x-cheepinfra-batch-hint": String(wave.length),
-                  "x-cheepinfra-agent-index": indexStr,
-                  "x-cheepinfra-session-id": sessionId,
-                  "x-cheepinfra-cache-key": cacheKey,
-                }),
-                body: JSON.stringify(payload),
-                signal: reqSignal,
-              });
-
-              reportedBatchSize = asOptionalPosInt(
-                resp.headers.get("x-cheepinfra-batch-size") ?? undefined,
-              );
-              recommendedBatch = asOptionalPosInt(
-                resp.headers.get("x-cheepinfra-recommended-batch") ?? undefined,
-              );
-              if (recommendedBatch !== undefined) {
-                this.observeRecommendedBatch(opts.model, recommendedBatch);
-              }
-              const hdrTtft = asOptionalFinite(
-                resp.headers.get("x-cheepinfra-ttft-ms") ?? undefined,
-              );
-              if (hdrTtft !== undefined) ttftMs = hdrTtft;
-
-              if (!resp.ok) {
-                if (
-                  RETRYABLE_HTTP_STATUSES.has(resp.status) &&
-                  attempts < this.config.maxRetries &&
-                  !masterController.signal.aborted
-                ) {
-                  await resp.body?.cancel().catch(() => undefined);
-                  const retryAfterMs = parseRetryAfterMs(
-                    resp.headers.get("retry-after"),
-                    this.config.retryMaxDelayMs,
-                  );
+        let outcomes: WaveWorkerOutcome[];
+        try {
+          outcomes = await Promise.all(
+            wave.map(async (entry, waveIdx): Promise<WaveWorkerOutcome> => {
+              const { task, originalIndex, attempts } = entry;
+              const isLeader = useLeaderStagger && waveIdx === 0;
+              if (useLeaderStagger && waveIdx > 0 && leaderReady) {
+                await leaderReady;
+                if (masterController.signal.aborted) {
+                  completedCount += 1;
+                  opts.onProgress?.({
+                    phase: "swarm",
+                    completed: completedCount,
+                    total: batchSize,
+                    batchSize: wave.length,
+                    message: `Cancelled ${task.title} (${completedCount}/${batchSize})`,
+                  });
                   return {
-                    kind: "retry",
-                    entry,
-                    status: resp.status,
-                    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-                    ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                    kind: "done",
+                    originalIndex,
+                    result: {
+                      id: task.id,
+                      title: task.title,
+                      status: "cancelled",
+                      content: "",
+                      reasoning: "",
+                      error: "Aborted",
+                      ttftMs: null,
+                      durationMs: 0,
+                      promptTokens: 0,
+                      cachedTokens: 0,
+                      completionTokens: 0,
+                      tokPerSec: null,
+                      ...(attempts > 0 ? { retries: attempts } : {}),
+                    },
                   };
                 }
-                await resp.body?.cancel().catch(() => undefined);
-                throw new Error(
-                  attempts > 0
-                    ? `HTTP ${resp.status} after ${attempts} ${attempts === 1 ? "retry" : "retries"}`
-                    : `HTTP ${resp.status}`,
-                );
               }
 
-              const contentType = (resp.headers.get("content-type") ?? "").toLowerCase();
-              if (contentType.includes("text/event-stream") && resp.body) {
-                const reader = resp.body.getReader();
-                const inspector = new SseStreamInspector();
-                let sawDone = false;
+              const workerStart = Date.now();
+              const indexStr = `${originalIndex + 1}/${batchSize}`;
+              const messages: Array<{ role: "system" | "user"; content: string }> = [];
+              if (sharedPrefix) {
+                messages.push({ role: "system", content: sharedPrefix });
+              }
+              messages.push({ role: "user", content: task.prompt });
 
-                const onEvent = (evt: {
-                  firstToken: boolean;
-                  contentDelta: string;
-                  reasoningDelta: string;
-                  usage?: {
-                    promptTokens?: number;
-                    cachedTokens?: number;
-                    completionTokens?: number;
-                  };
-                  done: boolean;
-                }) => {
-                  if (evt.done) {
-                    sawDone = true;
-                    return;
+              const payload: Record<string, unknown> = {
+                model: opts.model,
+                messages,
+                stream: true,
+                stream_options: { include_usage: true },
+                prompt_cache_key: cacheKey,
+              };
+              if (effort) payload.reasoning_effort = effort;
+              if (typeof opts.maxTokens === "number") payload.max_tokens = opts.maxTokens;
+              if (typeof opts.temperature === "number") payload.temperature = opts.temperature;
+
+              const { signal: reqSignal, cleanup } = linkAbortSignals(
+                masterController.signal,
+                this.config.requestTimeoutMs,
+              );
+
+              let content = "";
+              let reasoning = "";
+              let ttftMs: number | null = null;
+              let promptTokens = 0;
+              let cachedTokens = 0;
+              let completionTokens = 0;
+              let reportedBatchSize: number | undefined;
+              let recommendedBatch: number | undefined;
+              let cacheStatus: CacheStatus | undefined;
+              let coalescedWaitMs: number | undefined;
+              let pinGrantedS: number | undefined;
+              let responseAffinityToken: string | undefined;
+
+              try {
+                const extHeaders = buildSwarmRequestHeaders({
+                  sendExtensionHeaders: this.config.sendExtensionHeaders,
+                  protocolVersion: modelMeta?.protocolVersion,
+                  phase: "subagent",
+                  runId,
+                  batchHint: wave.length,
+                  agentIndex: indexStr,
+                  sessionId,
+                  cacheKey,
+                  swarmId,
+                  waveId,
+                  swarmSize: wave.length,
+                  swarmRemaining: waveRemaining,
+                  role: opts.role ?? "worker",
+                  ...(prefixFingerprint
+                    ? {
+                        prefixHash: prefixFingerprint.prefixHash,
+                        prefixBytes: prefixFingerprint.prefixBytes,
+                        prefixBoundaryMsg: 0,
+                      }
+                    : {}),
+                  prefixBarrier: barrierMode,
+                  ...(activeAffinityToken ? { affinityToken: activeAffinityToken } : {}),
+                  pinTtlS,
+                });
+
+                const resp = await this.fetchImpl(`${this.config.baseUrl}/chat/completions`, {
+                  method: "POST",
+                  headers: this.authHeaders({
+                    "Content-Type": "application/json",
+                    Accept: "text/event-stream",
+                    ...extHeaders,
+                  }),
+                  body: JSON.stringify(payload),
+                  signal: reqSignal,
+                });
+
+                const parsedHeaders = parseSwarmResponseHeaders(resp.headers);
+                reportedBatchSize = parsedHeaders.batchSize;
+                recommendedBatch = parsedHeaders.recommendedBatchSize;
+                if (recommendedBatch !== undefined) {
+                  this.observeRecommendedBatch(opts.model, recommendedBatch);
+                }
+                if (parsedHeaders.ttftMs !== undefined) ttftMs = parsedHeaders.ttftMs;
+                cacheStatus = parsedHeaders.cacheStatus;
+                coalescedWaitMs = parsedHeaders.coalescedWaitMs;
+                pinGrantedS = parsedHeaders.pinGrantedS;
+                responseAffinityToken = parsedHeaders.affinityToken;
+                if (responseAffinityToken) {
+                  recordAffinity(responseAffinityToken);
+                }
+
+                if (!resp.ok) {
+                  if (
+                    RETRYABLE_HTTP_STATUSES.has(resp.status) &&
+                    attempts < this.config.maxRetries &&
+                    !masterController.signal.aborted
+                  ) {
+                    await resp.body?.cancel().catch(() => undefined);
+                    const retryAfterMs = parseRetryAfterMs(
+                      resp.headers.get("retry-after"),
+                      this.config.retryMaxDelayMs,
+                    );
+                    return {
+                      kind: "retry",
+                      entry,
+                      status: resp.status,
+                      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+                      ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                    };
                   }
-                  if (evt.firstToken && ttftMs === null) {
-                    ttftMs = Math.max(0, Date.now() - workerStart);
-                  }
-                  if (evt.reasoningDelta) reasoning += evt.reasoningDelta;
-                  if (evt.contentDelta) content += evt.contentDelta;
-                  if (evt.usage) {
-                    if (evt.usage.promptTokens !== undefined) promptTokens = evt.usage.promptTokens;
-                    if (evt.usage.completionTokens !== undefined) {
-                      completionTokens = evt.usage.completionTokens;
+                  await resp.body?.cancel().catch(() => undefined);
+                  throw new Error(
+                    attempts > 0
+                      ? `HTTP ${resp.status} after ${attempts} ${attempts === 1 ? "retry" : "retries"}`
+                      : `HTTP ${resp.status}`,
+                  );
+                }
+
+                const contentType = (resp.headers.get("content-type") ?? "").toLowerCase();
+                if (contentType.includes("text/event-stream") && resp.body) {
+                  const reader = resp.body.getReader();
+                  const inspector = new SseStreamInspector();
+                  let sawDone = false;
+
+                  const onEvent = (evt: {
+                    firstToken: boolean;
+                    contentDelta: string;
+                    reasoningDelta: string;
+                    usage?: {
+                      promptTokens?: number;
+                      cachedTokens?: number;
+                      completionTokens?: number;
+                    };
+                    done: boolean;
+                  }) => {
+                    if (evt.done) {
+                      sawDone = true;
+                      return;
                     }
-                    if (evt.usage.cachedTokens !== undefined) cachedTokens = evt.usage.cachedTokens;
+                    if (evt.firstToken) {
+                      if (ttftMs === null) {
+                        ttftMs = Math.max(0, Date.now() - workerStart);
+                      }
+                      if (isLeader) {
+                        signalLeaderReady?.();
+                      }
+                    }
+                    if (evt.reasoningDelta) reasoning += evt.reasoningDelta;
+                    if (evt.contentDelta) content += evt.contentDelta;
+                    if (evt.usage) {
+                      if (evt.usage.promptTokens !== undefined) promptTokens = evt.usage.promptTokens;
+                      if (evt.usage.completionTokens !== undefined) {
+                        completionTokens = evt.usage.completionTokens;
+                      }
+                      if (evt.usage.cachedTokens !== undefined) cachedTokens = evt.usage.cachedTokens;
+                    }
+                  };
+
+                  while (!sawDone) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (inspector.feed(value, onEvent)) {
+                      sawDone = true;
+                    }
                   }
+                  inspector.finish(onEvent);
+                } else {
+                  const jsonBody = asRecord(await resp.json());
+                  if (isLeader) {
+                    signalLeaderReady?.();
+                  }
+                  const choices = Array.isArray(jsonBody.choices) ? jsonBody.choices : [];
+                  if (choices.length > 0) {
+                    const msg = asRecord(asRecord(choices[0]).message);
+                    if (hasFirstTokenPayload(msg) && ttftMs === null) {
+                      ttftMs = Math.max(0, Date.now() - workerStart);
+                    }
+                    if (typeof msg.reasoning_content === "string") {
+                      reasoning = msg.reasoning_content;
+                    } else if (typeof msg.reasoning === "string") {
+                      reasoning = msg.reasoning;
+                    } else if (typeof msg.reasoning_text === "string") {
+                      reasoning = msg.reasoning_text;
+                    }
+                    if (typeof msg.content === "string") {
+                      content = msg.content;
+                    }
+                  }
+                  const parsedUsage = extractUsage(jsonBody.usage);
+                  if (parsedUsage) {
+                    if (parsedUsage.promptTokens !== undefined) promptTokens = parsedUsage.promptTokens;
+                    if (parsedUsage.completionTokens !== undefined) {
+                      completionTokens = parsedUsage.completionTokens;
+                    }
+                    if (parsedUsage.cachedTokens !== undefined) cachedTokens = parsedUsage.cachedTokens;
+                  }
+                }
+
+                const durationMs = Math.max(1, Date.now() - workerStart);
+                const tokPerSec =
+                  completionTokens > 0
+                    ? Math.round((completionTokens / (durationMs / 1000)) * 10) / 10
+                    : null;
+                completedCount += 1;
+                opts.onProgress?.({
+                  phase: "swarm",
+                  completed: completedCount,
+                  total: batchSize,
+                  batchSize: wave.length,
+                  message: `Completed ${completedCount}/${batchSize}: ${task.title}`,
+                });
+
+                return {
+                  kind: "done",
+                  originalIndex,
+                  ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                  result: {
+                    id: task.id,
+                    title: task.title,
+                    status: "ok",
+                    content,
+                    reasoning,
+                    ttftMs,
+                    durationMs,
+                    promptTokens,
+                    cachedTokens,
+                    completionTokens,
+                    tokPerSec,
+                    ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
+                    ...(recommendedBatch !== undefined ? { recommendedBatchSize: recommendedBatch } : {}),
+                    ...(cacheStatus !== undefined ? { cacheStatus } : {}),
+                    ...(coalescedWaitMs !== undefined ? { coalescedWaitMs } : {}),
+                    ...(pinGrantedS !== undefined ? { pinGrantedS } : {}),
+                    ...(responseAffinityToken !== undefined
+                      ? { affinityToken: responseAffinityToken }
+                      : {}),
+                    ...(attempts > 0 ? { retries: attempts } : {}),
+                  },
                 };
-
-                while (!sawDone) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  if (inspector.feed(value, onEvent)) {
-                    sawDone = true;
-                  }
+              } catch (err) {
+                const durationMs = Math.max(1, Date.now() - workerStart);
+                const cancelled = isAbortError(err, opts.signal);
+                completedCount += 1;
+                opts.onProgress?.({
+                  phase: "swarm",
+                  completed: completedCount,
+                  total: batchSize,
+                  batchSize: wave.length,
+                  message: cancelled
+                    ? `Cancelled ${task.title} (${completedCount}/${batchSize})`
+                    : `Failed ${task.title} (${completedCount}/${batchSize})`,
+                });
+                return {
+                  kind: "done",
+                  originalIndex,
+                  ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                  result: {
+                    id: task.id,
+                    title: task.title,
+                    status: cancelled ? "cancelled" : "error",
+                    content,
+                    reasoning,
+                    error: err instanceof Error ? err.message : String(err),
+                    ttftMs,
+                    durationMs,
+                    promptTokens,
+                    cachedTokens,
+                    completionTokens,
+                    tokPerSec: null,
+                    ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
+                    ...(recommendedBatch !== undefined ? { recommendedBatchSize: recommendedBatch } : {}),
+                    ...(cacheStatus !== undefined ? { cacheStatus } : {}),
+                    ...(coalescedWaitMs !== undefined ? { coalescedWaitMs } : {}),
+                    ...(pinGrantedS !== undefined ? { pinGrantedS } : {}),
+                    ...(responseAffinityToken !== undefined
+                      ? { affinityToken: responseAffinityToken }
+                      : {}),
+                    ...(attempts > 0 ? { retries: attempts } : {}),
+                  },
+                };
+              } finally {
+                if (isLeader) {
+                  signalLeaderReady?.();
                 }
-                inspector.finish(onEvent);
-              } else {
-                const jsonBody = asRecord(await resp.json());
-                const choices = Array.isArray(jsonBody.choices) ? jsonBody.choices : [];
-                if (choices.length > 0) {
-                  const msg = asRecord(asRecord(choices[0]).message);
-                  if (hasFirstTokenPayload(msg) && ttftMs === null) {
-                    ttftMs = Math.max(0, Date.now() - workerStart);
-                  }
-                  if (typeof msg.reasoning_content === "string") {
-                    reasoning = msg.reasoning_content;
-                  } else if (typeof msg.reasoning === "string") {
-                    reasoning = msg.reasoning;
-                  } else if (typeof msg.reasoning_text === "string") {
-                    reasoning = msg.reasoning_text;
-                  }
-                  if (typeof msg.content === "string") {
-                    content = msg.content;
-                  }
-                }
-                const parsedUsage = extractUsage(jsonBody.usage);
-                if (parsedUsage) {
-                  if (parsedUsage.promptTokens !== undefined) promptTokens = parsedUsage.promptTokens;
-                  if (parsedUsage.completionTokens !== undefined) {
-                    completionTokens = parsedUsage.completionTokens;
-                  }
-                  if (parsedUsage.cachedTokens !== undefined) cachedTokens = parsedUsage.cachedTokens;
-                }
+                cleanup();
               }
-
-              const durationMs = Math.max(1, Date.now() - workerStart);
-              const tokPerSec =
-                completionTokens > 0
-                  ? Math.round((completionTokens / (durationMs / 1000)) * 10) / 10
-                  : null;
-              completedCount += 1;
-              opts.onProgress?.({
-                phase: "swarm",
-                completed: completedCount,
-                total: batchSize,
-                batchSize: wave.length,
-                message: `Completed ${completedCount}/${batchSize}: ${task.title}`,
-              });
-
-              return {
-                kind: "done",
-                originalIndex,
-                ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
-                result: {
-                  id: task.id,
-                  title: task.title,
-                  status: "ok",
-                  content,
-                  reasoning,
-                  ttftMs,
-                  durationMs,
-                  promptTokens,
-                  cachedTokens,
-                  completionTokens,
-                  tokPerSec,
-                  ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
-                  ...(recommendedBatch !== undefined ? { recommendedBatchSize: recommendedBatch } : {}),
-                  ...(attempts > 0 ? { retries: attempts } : {}),
-                },
-              };
-            } catch (err) {
-              const durationMs = Math.max(1, Date.now() - workerStart);
-              const cancelled = isAbortError(err, opts.signal);
-              completedCount += 1;
-              opts.onProgress?.({
-                phase: "swarm",
-                completed: completedCount,
-                total: batchSize,
-                batchSize: wave.length,
-                message: cancelled
-                  ? `Cancelled ${task.title} (${completedCount}/${batchSize})`
-                  : `Failed ${task.title} (${completedCount}/${batchSize})`,
-              });
-              return {
-                kind: "done",
-                originalIndex,
-                ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
-                result: {
-                  id: task.id,
-                  title: task.title,
-                  status: cancelled ? "cancelled" : "error",
-                  content,
-                  reasoning,
-                  error: err instanceof Error ? err.message : String(err),
-                  ttftMs,
-                  durationMs,
-                  promptTokens,
-                  cachedTokens,
-                  completionTokens,
-                  tokPerSec: null,
-                  ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
-                  ...(recommendedBatch !== undefined ? { recommendedBatchSize: recommendedBatch } : {}),
-                  ...(attempts > 0 ? { retries: attempts } : {}),
-                },
-              };
-            } finally {
-              cleanup();
-            }
-          }),
-        );
+            }),
+          );
+        } finally {
+          staggerCleanup?.();
+        }
 
         const toRetry: Array<Extract<WaveWorkerOutcome, { kind: "retry" }>> = [];
         let observedRecBatch: number | undefined;
@@ -1234,6 +1686,9 @@ export class CheepInfraClient {
 
       const runResult: SwarmRunResult = {
         runId,
+        swarmId,
+        barrierMode,
+        ...(activeAffinityToken ? { affinityToken: activeAffinityToken } : {}),
         model: opts.model,
         ...(effort ? { effort } : {}),
         batchSize,
@@ -1259,6 +1714,15 @@ export class CheepInfraClient {
       return runResult;
     } finally {
       opts.signal?.removeEventListener("abort", onParentAbort);
+      if (opts.ephemeral !== false) {
+        void this.completeSwarm(swarmId, {
+          reason: masterController.signal.aborted ? "cancelled" : "completed",
+          cacheKeys: [cacheKey],
+          ...(prefixFingerprint ? { prefixHashes: [prefixFingerprint.prefixHash] } : {}),
+          model: opts.model,
+          sessionId,
+        });
+      }
     }
   }
 }

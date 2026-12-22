@@ -5,8 +5,11 @@ import type { Types } from "effect";
 import {
   CheepInfraClient,
   TelemetryTracker,
+  buildSwarmRequestHeaders,
   buildSwarmSystemGuidance,
+  clampPinTtlS,
   computePrefixCacheKey,
+  createSwarmId,
   formatUsd,
   resolveConfig,
   tapResponseStream,
@@ -94,9 +97,11 @@ function buildProviderInfo(config: CheepInfraPluginConfig): Provider.Info {
     activation: "enabled",
     package: "@opencode/ai/providers/openai-compatible",
     settings,
-    headers: {
-      "x-cheepinfra-client": "opencode-plugin",
-    },
+    headers: config.sendExtensionHeaders
+      ? {
+          "x-cheepinfra-client": "opencode-plugin",
+        }
+      : {},
     compatibility: {
       supportsPromptCacheKey: true,
       streamUsage: true,
@@ -236,6 +241,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       const client = new CheepInfraClient(config, telemetry);
       const registrations: Registration[] = [];
       const requestStartTimes = new WeakMap<Request, number>();
+      const activeSessions = new Map<
+        string,
+        { swarmId: string; modelId: string; cacheKey: string }
+      >();
 
       // Best-effort startup discovery — never block/crash OpenCode startup when offline.
       await client.discoverModels().catch(() => []);
@@ -258,10 +267,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 baseURL: config.baseUrl,
                 ...(config.apiKey ? { apiKey: config.apiKey } : {}),
               };
-              draft.headers = {
-                ...(draft.headers ?? {}),
-                "x-cheepinfra-client": "opencode-plugin",
-              };
+              if (config.sendExtensionHeaders) {
+                draft.headers = {
+                  ...(draft.headers ?? {}),
+                  "x-cheepinfra-client": "opencode-plugin",
+                };
+              }
               draft.compatibility = {
                 ...(draft.compatibility ?? {}),
                 supportsPromptCacheKey: true,
@@ -320,12 +331,39 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 })
                 .catch(() => undefined);
             }
-            const cacheKey = computePrefixCacheKey(ctx.location.project.id, String(input.sessionID));
-            input.headers["x-cheepinfra-client"] = "opencode-plugin";
-            input.headers["x-cheepinfra-session-id"] = String(input.sessionID);
-            input.headers["x-cheepinfra-cache-key"] = cacheKey;
-            input.headers["x-cheepinfra-phase"] = mapRequestKindToPhase(input.kind);
-            input.headers["x-cheepinfra-batch-hint"] = "1";
+            const sessionId = String(input.sessionID);
+            const modelId = String(input.model.id);
+            const cacheKey = computePrefixCacheKey(ctx.location.project.id, sessionId);
+            const modelMeta = client.getCachedModel(modelId);
+            const isPrimary = input.kind === "primary";
+            let active = activeSessions.get(sessionId);
+            if (isPrimary) {
+              if (!active) {
+                active = { swarmId: createSwarmId(), modelId, cacheKey };
+                activeSessions.set(sessionId, active);
+              } else {
+                active.modelId = modelId;
+                active.cacheKey = cacheKey;
+              }
+            }
+            const pinTtlS = isPrimary
+              ? clampPinTtlS(config.defaultToolLoopPinTtlS, modelMeta?.prefixCache?.maxPinTtlS)
+              : 0;
+            const affinityToken = client.getAffinityToken(`${modelId}\0${sessionId}`);
+            const extHeaders = buildSwarmRequestHeaders({
+              sendExtensionHeaders: config.sendExtensionHeaders,
+              protocolVersion: modelMeta?.protocolVersion,
+              phase: mapRequestKindToPhase(input.kind),
+              sessionId,
+              cacheKey,
+              batchHint: 1,
+              swarmId: active?.swarmId,
+              role: "solo",
+              affinityToken,
+              pinTtlS,
+              cacheRelease: input.kind === "title",
+            });
+            Object.assign(input.headers, extHeaders);
           },
           { providerID: config.providerId },
         ),
@@ -394,6 +432,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             if (headerInfo.recommendedBatchSize !== undefined && modelId) {
               client.observeRecommendedBatch(modelId, headerInfo.recommendedBatchSize);
             }
+            if (headerInfo.affinityToken && modelId && input.sessionID) {
+              client.observeAffinityToken(
+                `${modelId}\0${String(input.sessionID)}`,
+                headerInfo.affinityToken,
+              );
+            }
             if (!input.response.ok || !input.response.body) return;
 
             const startMs =
@@ -419,6 +463,22 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           },
           { providerID: config.providerId },
         ),
+      );
+
+      registrations.push(
+        await ctx.session.hook("experimental.idle", async (input) => {
+          if (input.background.length > 0) return;
+          const sessionId = String(input.sessionID);
+          const active = activeSessions.get(sessionId);
+          if (!active) return;
+          activeSessions.delete(sessionId);
+          void client.completeSwarm(active.swarmId, {
+            reason: "idle",
+            cacheKeys: [active.cacheKey],
+            model: active.modelId,
+            sessionId,
+          });
+        }),
       );
 
       // 3. Register custom tools: cheepinfra_swarm & cheepinfra_models
@@ -621,6 +681,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
 
       // 5. Return deterministic cleanup
       return async () => {
+        for (const [sessionId, active] of activeSessions.entries()) {
+          void client.completeSwarm(active.swarmId, {
+            reason: "cleanup",
+            cacheKeys: [active.cacheKey],
+            model: active.modelId,
+            sessionId,
+          });
+        }
+        activeSessions.clear();
         for (const reg of registrations.reverse()) {
           await reg.dispose().catch(() => undefined);
         }

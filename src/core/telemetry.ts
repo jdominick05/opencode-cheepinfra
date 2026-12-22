@@ -1,29 +1,11 @@
+import { parseSwarmResponseHeaders } from "./protocol.js";
 import type {
+  CacheStatus,
   ModelPricing,
   NormalizedModel,
   SessionTelemetrySnapshot,
   SwarmRunResult,
 } from "./types.js";
-
-function getHeader(
-  headers: Headers | Record<string, string | undefined>,
-  name: string,
-): string | undefined {
-  if (typeof (headers as Headers).get === "function") {
-    return (headers as Headers).get(name) ?? undefined;
-  }
-  const target = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers as Record<string, string | undefined>)) {
-    if (k.toLowerCase() === target) return v;
-  }
-  return undefined;
-}
-
-function parseFiniteNumber(raw: string | undefined): number | undefined {
-  if (!raw) return undefined;
-  const num = Number(raw.trim());
-  return Number.isFinite(num) && num >= 0 ? num : undefined;
-}
 
 function roundUsd(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
@@ -95,8 +77,42 @@ export class TelemetryTracker {
   private completionTokens = 0;
   private ttftSumMs = 0;
   private ttftSamples = 0;
+  private cacheStatusCounts: Record<CacheStatus, number> = {
+    hit: 0,
+    partial: 0,
+    miss: 0,
+    coalesced: 0,
+  };
+  private coalescedWaitSumMs = 0;
+  private coalescedWaitSamples = 0;
+  private lastPinGrantedS: number | null = null;
   private lastUpdatedAt: string | null = null;
   private readonly usageByModel = new Map<string, ModelUsageBucket>();
+
+  private recordCacheMeta(meta: {
+    cacheStatus?: CacheStatus;
+    coalescedWaitMs?: number;
+    pinGrantedS?: number;
+  }): void {
+    if (meta.cacheStatus) {
+      this.cacheStatusCounts[meta.cacheStatus] += 1;
+    }
+    if (
+      typeof meta.coalescedWaitMs === "number" &&
+      Number.isFinite(meta.coalescedWaitMs) &&
+      meta.coalescedWaitMs >= 0
+    ) {
+      this.coalescedWaitSumMs += meta.coalescedWaitMs;
+      this.coalescedWaitSamples += 1;
+    }
+    if (
+      typeof meta.pinGrantedS === "number" &&
+      Number.isFinite(meta.pinGrantedS) &&
+      meta.pinGrantedS >= 0
+    ) {
+      this.lastPinGrantedS = meta.pinGrantedS;
+    }
+  }
 
   private accumulateModelUsage(
     modelId: string | undefined,
@@ -122,31 +138,39 @@ export class TelemetryTracker {
   recordHttpResponse(headers: Headers | Record<string, string | undefined>): {
     hasTtftHeader: boolean;
     recommendedBatchSize?: number;
+    cacheStatus?: CacheStatus;
+    coalescedWaitMs?: number;
+    pinGrantedS?: number;
+    affinityToken?: string;
   } {
-    const batch = parseFiniteNumber(getHeader(headers, "x-cheepinfra-batch-size"));
-    const ttft = parseFiniteNumber(getHeader(headers, "x-cheepinfra-ttft-ms"));
-    const recommended = parseFiniteNumber(getHeader(headers, "x-cheepinfra-recommended-batch"));
+    const parsed = parseSwarmResponseHeaders(headers);
 
     this.totalRequests += 1;
-    if (batch !== undefined && batch > 0) {
-      const b = Math.floor(batch);
-      this.lastBatchSize = b;
-      if (b > this.peakBatchSize) this.peakBatchSize = b;
+    if (parsed.batchSize !== undefined) {
+      this.lastBatchSize = parsed.batchSize;
+      if (parsed.batchSize > this.peakBatchSize) this.peakBatchSize = parsed.batchSize;
     }
-    if (recommended !== undefined && recommended > 0) {
-      this.recommendedBatchSize = Math.floor(recommended);
+    if (parsed.recommendedBatchSize !== undefined) {
+      this.recommendedBatchSize = parsed.recommendedBatchSize;
     }
-    if (ttft !== undefined) {
-      this.ttftSumMs += ttft;
+    if (parsed.ttftMs !== undefined) {
+      this.ttftSumMs += parsed.ttftMs;
       this.ttftSamples += 1;
     }
+    this.recordCacheMeta(parsed);
     this.lastUpdatedAt = new Date().toISOString();
 
     return {
-      hasTtftHeader: ttft !== undefined,
-      ...(recommended !== undefined && recommended > 0
-        ? { recommendedBatchSize: Math.floor(recommended) }
+      hasTtftHeader: parsed.ttftMs !== undefined,
+      ...(parsed.recommendedBatchSize !== undefined
+        ? { recommendedBatchSize: parsed.recommendedBatchSize }
         : {}),
+      ...(parsed.cacheStatus !== undefined ? { cacheStatus: parsed.cacheStatus } : {}),
+      ...(parsed.coalescedWaitMs !== undefined
+        ? { coalescedWaitMs: parsed.coalescedWaitMs }
+        : {}),
+      ...(parsed.pinGrantedS !== undefined ? { pinGrantedS: parsed.pinGrantedS } : {}),
+      ...(parsed.affinityToken !== undefined ? { affinityToken: parsed.affinityToken } : {}),
     };
   }
 
@@ -238,6 +262,7 @@ export class TelemetryTracker {
       if (typeof r.recommendedBatchSize === "number" && r.recommendedBatchSize > 0) {
         this.recommendedBatchSize = Math.floor(r.recommendedBatchSize);
       }
+      this.recordCacheMeta(r);
     }
 
     this.promptTokens += runPrompt;
@@ -305,6 +330,12 @@ export class TelemetryTracker {
       completionTokens: this.completionTokens,
       cacheHitPct,
       avgTtftMs,
+      cacheStatusCounts: { ...this.cacheStatusCounts },
+      avgCoalescedWaitMs:
+        this.coalescedWaitSamples > 0
+          ? Math.round((this.coalescedWaitSumMs / this.coalescedWaitSamples) * 10) / 10
+          : null,
+      lastPinGrantedS: this.lastPinGrantedS,
       estimatedInputSavingsUsd: roundedSavings,
       estimatedUncachedInputCostUsd: roundedUncached,
       estimatedActualInputCostUsd: roundedActual,
@@ -331,6 +362,26 @@ export class TelemetryTracker {
       `- **tokens:** prompt ${snap.promptTokens.toLocaleString("en-US")} (cached ${snap.cachedPromptTokens.toLocaleString("en-US")}, **${snap.cacheHitPct}%** hit) · completion ${snap.completionTokens.toLocaleString("en-US")}`,
       `- **avg ttft:** ${snap.avgTtftMs !== null ? `${snap.avgTtftMs} ms` : "—"}`,
     );
+    const totalCacheStatuses =
+      snap.cacheStatusCounts.hit +
+      snap.cacheStatusCounts.partial +
+      snap.cacheStatusCounts.miss +
+      snap.cacheStatusCounts.coalesced;
+    if (totalCacheStatuses > 0 || snap.avgCoalescedWaitMs !== null || snap.lastPinGrantedS !== null) {
+      const parts: string[] = [];
+      if (totalCacheStatuses > 0) {
+        parts.push(
+          `hit ${snap.cacheStatusCounts.hit} · partial ${snap.cacheStatusCounts.partial} · miss ${snap.cacheStatusCounts.miss} · coalesced ${snap.cacheStatusCounts.coalesced}`,
+        );
+      }
+      if (snap.avgCoalescedWaitMs !== null) {
+        parts.push(`avg coalesce wait ${snap.avgCoalescedWaitMs} ms`);
+      }
+      if (snap.lastPinGrantedS !== null) {
+        parts.push(`last pin ${snap.lastPinGrantedS}s`);
+      }
+      lines.push(`- **cache status:** ${parts.join(" · ")}`);
+    }
     if (
       snap.estimatedInputSavingsUsd !== null &&
       snap.estimatedUncachedInputCostUsd !== null &&

@@ -59,6 +59,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
                 },
                 cheepinfra: {
                   status: modelState,
+                  protocol_version: "swarm/1",
                   effort_levels: ["low", "medium", "high"],
                   default_effort: "medium",
                   context_window: 131072,
@@ -66,11 +67,16 @@ describe("opencode-cheepinfra plugin & cli", () => {
                   supports_tool_calls: true,
                   supports_parallel_tool_calls: true,
                   supports_prefix_cache: true,
+                  prefix_cache: {
+                    max_pin_ttl_s: 10,
+                    supports_single_flight: true,
+                  },
                   swarm: {
                     enabled: true,
                     max_parallel_agents: 8,
                     optimal_batch_sizes: [1, 4, 8],
                     supports_reasoning_content: true,
+                    supports_swarm_release: true,
                   },
                 },
               },
@@ -132,6 +138,11 @@ describe("opencode-cheepinfra plugin & cli", () => {
         );
         res.write("data: [DONE]\n\n");
         res.end();
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname.startsWith("/v1/swarms/") && url.pathname.endsWith("/complete")) {
+        res.writeHead(204).end();
         return;
       }
 
@@ -327,9 +338,25 @@ describe("opencode-cheepinfra plugin & cli", () => {
     assert.equal(loadCalls, 1);
     assert.equal(modelState, "ready");
     assert.equal(reqInput.headers["x-cheepinfra-client"], "opencode-plugin");
+    assert.equal(reqInput.headers["x-cheepinfra-protocol"], "swarm/1");
+    assert.equal(reqInput.headers["x-cheepinfra-role"], "solo");
     assert.equal(reqInput.headers["x-cheepinfra-phase"], "tool_loop");
     assert.equal(reqInput.headers["x-cheepinfra-batch-hint"], "1");
+    assert.equal(reqInput.headers["x-cheepinfra-cache-pin-ttl-s"], "10");
+    assert.equal(reqInput.headers["x-cheepinfra-cache-release"], undefined);
+    assert.match(reqInput.headers["x-cheepinfra-swarm-id"], /^swm_[0-9a-f]{16}$/);
     assert.match(reqInput.headers["x-cheepinfra-cache-key"], /^ci_pfx_[0-9a-f]{16}$/);
+
+    // title request sets pin=0 and cache-release=true
+    const titleReqInput = {
+      sessionID: "ses_1",
+      model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
+      kind: "title",
+      headers: {} as Record<string, string>,
+    };
+    await reqHook!.cb(titleReqInput);
+    assert.equal(titleReqInput.headers["x-cheepinfra-cache-pin-ttl-s"], "0");
+    assert.equal(titleReqInput.headers["x-cheepinfra-cache-release"], "true");
 
     // 4. http.request injects prompt_cache_key & stream_options.include_usage
     const httpReqHook = hooks.get("http.request")?.[0];
@@ -385,10 +412,24 @@ describe("opencode-cheepinfra plugin & cli", () => {
           "content-type": "text/event-stream; charset=utf-8",
           "x-cheepinfra-batch-size": "4",
           "x-cheepinfra-ttft-ms": "31.5",
+          "x-cheepinfra-cache-status": "hit",
+          "x-cheepinfra-cache-pin-granted-s": "10",
+          "x-cheepinfra-affinity-token": "aff_sess_1",
         },
       }),
     };
     await httpResHook!.cb(httpResInput);
+
+    // Next model.request echoes affinity token observed on http.response
+    const reqInput2 = {
+      sessionID: "ses_1",
+      model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
+      kind: "primary",
+      headers: {} as Record<string, string>,
+    };
+    await reqHook!.cb(reqInput2);
+    assert.equal(reqInput2.headers["x-cheepinfra-affinity-token"], "aff_sess_1");
+    assert.equal(reqInput2.headers["x-cheepinfra-swarm-id"], reqInput.headers["x-cheepinfra-swarm-id"]);
 
     // Verify zero-buffering pass-through: first chunk arrives BEFORE second chunk is released!
     const reader = httpResInput.response.body!.getReader();
@@ -490,13 +531,94 @@ describe("opencode-cheepinfra plugin & cli", () => {
     // Public-price cache savings receipt displayed using only /v1/models list prices
     assert.match(synthetics[0].text, /cache savings \(est\.\):.*\$0\.0036/);
     assert.match(synthetics[0].text, /recommended `B=2`/);
+    assert.match(synthetics[0].text, /cache status:.*hit 1/);
     assert.match(synthetics[0].text, /text, image, video/);
     assert.equal(/CheepInfra|CHEEPINFRA/.test(synthetics[0].text), false);
+
+    // 8b. experimental.idle releases ONLY when background is empty
+    const idleHook = hooks.get("experimental.idle")?.[0];
+    assert.ok(idleHook);
+    const activeSwarmId = reqInput.headers["x-cheepinfra-swarm-id"];
+    captured = [];
+    await idleHook!.cb({
+      sessionID: "ses_1",
+      background: [{ kind: "shell", sessionID: "ses_1", shellID: "sh1", command: "sleep 1" }],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      captured.some((c) => c.url === `/v1/swarms/${activeSwarmId}/complete`),
+      false,
+    );
+
+    await idleHook!.cb({ sessionID: "ses_1", background: [] });
+    await new Promise((r) => setTimeout(r, 40));
+    const releaseCall = captured.find((c) => c.url === `/v1/swarms/${activeSwarmId}/complete`);
+    assert.ok(releaseCall);
+    assert.equal(JSON.parse(releaseCall.body).reason, "idle");
 
     // 9. Cleanup disposes all registrations
     assert.equal(typeof cleanup, "function");
     await (cleanup as () => Promise<void>)();
-    assert.equal(disposedCount, 7);
+    assert.equal(disposedCount, 8);
+  });
+
+  it("suppresses x-cheepinfra-* headers when sendExtensionHeaders is false", async () => {
+    const providers = new Map<string, { info: Provider.Info; models: Model.Info[] }>();
+    const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void }>>();
+    const reg = () => ({ dispose: async () => {} });
+    const mockCtx = {
+      location: { project: { id: "proj_no_ext" } },
+      options: { baseUrl, sendExtensionHeaders: false },
+      provider: {
+        transform: async (cb: (editor: any) => void) => {
+          cb({
+            list: () => [],
+            get: () => undefined,
+            add: ({ info, models }: { info: Provider.Info; models: Model.Info[] }) => {
+              providers.set(info.id, { info, models });
+            },
+            update: () => {},
+            remove: () => {},
+            models: { set: () => {}, update: () => {}, remove: () => {} },
+          });
+          return reg();
+        },
+        reload: async () => {},
+      },
+      session: {
+        hook: async (name: string, cb: (input: any) => Promise<void> | void) => {
+          const list = hooks.get(name) ?? [];
+          list.push({ cb });
+          hooks.set(name, list);
+          return reg();
+        },
+        synthetic: async () => ({}),
+      },
+      tool: { transform: async () => reg() },
+      command: { transform: async () => reg() },
+    } as unknown as Plugin.Context;
+
+    const plugin = createCheepInfraPlugin({ sendExtensionHeaders: false });
+    const cleanup = await plugin.setup(mockCtx);
+    try {
+      const registered = providers.get("cheepinfra");
+      assert.ok(registered);
+      assert.equal(registered.info.headers?.["x-cheepinfra-client"], undefined);
+
+      const reqInput = {
+        sessionID: "ses_no_ext",
+        model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
+        kind: "primary",
+        headers: {} as Record<string, string>,
+      };
+      await hooks.get("model.request")![0].cb(reqInput);
+      assert.deepEqual(
+        Object.keys(reqInput.headers).filter((k) => k.toLowerCase().startsWith("x-cheepinfra-")),
+        [],
+      );
+    } finally {
+      await (cleanup as () => Promise<void>)();
+    }
   });
 
   it("runCli init is idempotent, supports --dry-run, and doctor checks live mock endpoint", async () => {
