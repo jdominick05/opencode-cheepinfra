@@ -229,10 +229,10 @@ async function runDoctor(args: ParsedArgs, io: CliIo): Promise<number> {
     io.stdout(`models discovered: ${models.length}\n`);
     if (models.length > 0) {
       io.stdout("\n");
-      io.stdout("model\tstatus\tefforts\tmax_parallel\toptimal_batches\tcontext\n");
+      io.stdout("model\tstatus\tmodalities\tefforts\tmax_parallel\toptimal_batches\tcontext\tmax_out\n");
       for (const m of models) {
         io.stdout(
-          `${m.id}\t${m.status}\t${m.effortLevels.join(",")}\t${m.swarm.maxParallelAgents}\t[${m.swarm.optimalBatchSizes.join(",")}]\t${m.contextWindow}\n`,
+          `${m.id}\t${m.status}\t${m.inputModalities.join(",")}\t${m.effortLevels.join(",")}\t${m.swarm.maxParallelAgents}\t[${m.swarm.optimalBatchSizes.join(",")}]\t${m.contextWindow}\t${m.maxOutputTokens}\n`,
         );
       }
     }

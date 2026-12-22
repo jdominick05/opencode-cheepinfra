@@ -7,7 +7,9 @@ import {
   TelemetryTracker,
   buildSwarmSystemGuidance,
   computePrefixCacheKey,
+  formatUsd,
   resolveConfig,
+  tapResponseStream,
   type CheepInfraPluginConfig,
   type NormalizedModel,
   type SwarmRunResult,
@@ -39,6 +41,20 @@ export function buildProviderModels(providerId: string, models: NormalizedModel[
       id: Model.VariantID.make(level),
       body: { reasoning_effort: level },
     }));
+    const inputModalities = m.inputModalities.length > 0 ? [...m.inputModalities] : ["text"];
+    const outputModalities = m.outputModalities.length > 0 ? [...m.outputModalities] : ["text"];
+    const cost: Model.Cost[] = m.pricing
+      ? [
+          {
+            input: m.pricing.inputPer1M as Model.Cost["input"],
+            output: m.pricing.outputPer1M as Model.Cost["output"],
+            cache: {
+              read: (m.pricing.cacheReadPer1M ?? m.pricing.inputPer1M) as Model.Cost["cache"]["read"],
+              write: (m.pricing.cacheWritePer1M ?? m.pricing.inputPer1M) as Model.Cost["cache"]["write"],
+            },
+          },
+        ]
+      : [];
     const info: Types.DeepMutable<Model.Info> = {
       ...base,
       name: m.displayName,
@@ -48,9 +64,10 @@ export function buildProviderModels(providerId: string, models: NormalizedModel[
       },
       capabilities: {
         tools: m.supportsToolCalls,
-        input: ["text"],
-        output: ["text"],
+        input: inputModalities,
+        output: outputModalities,
       },
+      cost,
       compatibility: {
         supportsPromptCacheKey: m.supportsPrefixCache,
         streamUsage: true,
@@ -98,10 +115,19 @@ function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker
       ? ((result.totalCachedTokens / result.totalPromptTokens) * 100).toFixed(1)
       : "0.0";
 
+  const waveInfo =
+    result.waveCount && result.waveCount > 1
+      ? ` (${result.waveCount} waves @ \`B=${result.effectiveWaveSize ?? result.batchSize}\`)`
+      : "";
+  const savingsPart =
+    result.estimatedInputSavingsUsd !== undefined && result.estimatedInputSavingsUsd > 0
+      ? ` · **cache savings (est.):** ${formatUsd(result.estimatedInputSavingsUsd)}`
+      : "";
+
   const lines: string[] = [
     `### cheepinfra swarm receipt`,
     `- **run:** \`${result.runId}\` · **model:** \`${result.model}\`${result.effort ? ` · **effort:** \`${result.effort}\`` : ""}`,
-    `- **batch:** \`B=${result.batchSize}\` · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")}) · **duration:** ${durS}s`,
+    `- **batch:** \`B=${result.batchSize}\`${waveInfo} · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart} · **duration:** ${durS}s`,
     `- **session peak:** \`B=${snap.peakBatchSize}\` · **total subagents:** ${snap.totalSubagents}`,
     "",
   ];
@@ -132,12 +158,16 @@ function formatModelsTable(models: NormalizedModel[], baseUrl: string): string {
   const lines: string[] = [
     `### cheepinfra models (\`${baseUrl}\`)`,
     "",
-    "| model | status | efforts (thinking) | max parallel | optimal batches | context | tools | prefix cache |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| model | status | modalities | efforts (thinking) | max parallel | optimal batches | context / out | list price (in / cached / out per 1M) | tools | prefix cache |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   ];
   for (const m of models) {
+    const mods = (m.inputModalities.length > 0 ? m.inputModalities : ["text"]).join(", ");
+    const priceStr = m.pricing
+      ? `$${m.pricing.inputPer1M} / ${m.pricing.cacheReadPer1M !== undefined ? `$${m.pricing.cacheReadPer1M}` : "—"} / $${m.pricing.outputPer1M}`
+      : "—";
     lines.push(
-      `| \`${m.id}\` | ${m.status} | ${m.effortLevels.join(", ")} | ${m.swarm.maxParallelAgents} | [${m.swarm.optimalBatchSizes.join(", ")}] | ${m.contextWindow.toLocaleString("en-US")} | ${m.supportsToolCalls ? "yes" : "no"} | ${m.supportsPrefixCache ? "yes" : "no"} |`,
+      `| \`${m.id}\` | ${m.status} | ${mods} | ${m.effortLevels.join(", ")} | ${m.swarm.maxParallelAgents} | [${m.swarm.optimalBatchSizes.join(", ")}] | ${m.contextWindow.toLocaleString("en-US")} / ${m.maxOutputTokens.toLocaleString("en-US")} | ${priceStr} | ${m.supportsToolCalls ? "yes" : "no"} | ${m.supportsPrefixCache ? "yes" : "no"} |`,
     );
   }
   return lines.join("\n");
@@ -205,6 +235,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       const telemetry = new TelemetryTracker();
       const client = new CheepInfraClient(config, telemetry);
       const registrations: Registration[] = [];
+      const requestStartTimes = new WeakMap<Request, number>();
 
       // Best-effort startup discovery — never block/crash OpenCode startup when offline.
       await client.discoverModels().catch(() => []);
@@ -304,6 +335,8 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         await ctx.session.hook(
           "http.request",
           async (input) => {
+            const startedAt = Date.now();
+            requestStartTimes.set(input.request, startedAt);
             try {
               const req = input.request;
               if (req.method.toUpperCase() !== "POST") return;
@@ -342,6 +375,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   body: JSON.stringify(body),
                   signal: req.signal,
                 });
+                requestStartTimes.set(input.request, startedAt);
               }
             } catch {
               // Leave non-JSON or unreadable requests untouched.
@@ -355,7 +389,33 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         await ctx.session.hook(
           "http.response",
           async (input) => {
-            telemetry.recordHttpResponse(input.response.headers);
+            const headerInfo = telemetry.recordHttpResponse(input.response.headers);
+            const modelId = input.model?.id ? String(input.model.id) : undefined;
+            if (headerInfo.recommendedBatchSize !== undefined && modelId) {
+              client.observeRecommendedBatch(modelId, headerInfo.recommendedBatchSize);
+            }
+            if (!input.response.ok || !input.response.body) return;
+
+            const startMs =
+              (input.request ? requestStartTimes.get(input.request) : undefined) ?? Date.now();
+            input.response = tapResponseStream(input.response, {
+              startMs,
+              onComplete: ({ ttftMs, usage, hasUsage }) => {
+                const pricing = modelId ? client.getCachedModel(modelId)?.pricing : undefined;
+                const recordTtft = !headerInfo.hasTtftHeader && ttftMs !== null ? ttftMs : null;
+                if (!hasUsage && recordTtft === null) return;
+                telemetry.recordUsage({
+                  ...(modelId ? { modelId } : {}),
+                  ...(pricing ? { pricing } : {}),
+                  ...(usage.promptTokens !== undefined ? { promptTokens: usage.promptTokens } : {}),
+                  ...(usage.cachedTokens !== undefined ? { cachedTokens: usage.cachedTokens } : {}),
+                  ...(usage.completionTokens !== undefined
+                    ? { completionTokens: usage.completionTokens }
+                    : {}),
+                  ...(recordTtft !== null ? { ttftMs: recordTtft } : {}),
+                });
+              },
+            });
           },
           { providerID: config.providerId },
         ),

@@ -1,9 +1,12 @@
 import { computePrefixCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
-import { TelemetryTracker } from "./telemetry.js";
+import { SseStreamInspector, extractUsage, hasFirstTokenPayload } from "./sse.js";
+import { TelemetryTracker, computeUsageCostBreakdown } from "./telemetry.js";
 import type {
   CheepInfraPluginConfig,
   ModelLoadState,
   ModelLoadStatus,
+  ModelModalityDetail,
+  ModelPricing,
   NormalizedModel,
   SwarmRunOptions,
   SwarmRunResult,
@@ -11,6 +14,7 @@ import type {
 } from "./types.js";
 
 const VALID_LOAD_STATES = new Set<ModelLoadState>(["ready", "unloaded", "loading", "error"]);
+const RETRYABLE_HTTP_STATUSES = new Set<number>([429, 502, 503]);
 
 function asRecord(val: unknown): Record<string, unknown> {
   return val && typeof val === "object" && !Array.isArray(val)
@@ -57,23 +61,155 @@ function asOptionalPosInt(val: unknown): number | undefined {
 function asOptionalFinite(val: unknown): number | undefined {
   if (typeof val === "number" && Number.isFinite(val) && val >= 0) return val;
   if (typeof val === "string") {
-    const n = Number(val.trim());
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    const n = Number(trimmed);
     if (Number.isFinite(n) && n >= 0) return n;
   }
   return undefined;
 }
 
-function normalizeModel(rawEntry: unknown): NormalizedModel | null {
+function roundPer1M(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+function parseModalityString(raw: unknown): { input: string[]; output: string[] } {
+  if (typeof raw !== "string" || !raw.trim()) return { input: [], output: [] };
+  const [left, right] = raw.toLowerCase().split("->");
+  const splitSide = (side?: string): string[] =>
+    side
+      ? side
+          .split(/[+,/\s]+/)
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0)
+      : [];
+  return {
+    input: splitSide(left),
+    output: splitSide(right),
+  };
+}
+
+function parseModalityDetails(
+  raw: unknown,
+): { modalities: string[]; details?: Record<string, ModelModalityDetail> } {
+  const obj = asRecord(raw);
+  const keys = Object.keys(obj);
+  if (keys.length === 0) return { modalities: [] };
+
+  const modalities: string[] = [];
+  const details: Record<string, ModelModalityDetail> = {};
+
+  for (const rawKey of keys) {
+    const val = obj[rawKey];
+    if (val === false || val === null || val === undefined) continue;
+    const key = rawKey.trim().toLowerCase();
+    if (!key) continue;
+    modalities.push(key);
+
+    if (typeof val === "object" && !Array.isArray(val)) {
+      const rec = val as Record<string, unknown>;
+      const rawEnc =
+        rec.encoding ?? rec.encodings ?? rec.supported_encodings ?? rec.formats;
+      const encoding =
+        typeof rawEnc === "string"
+          ? [rawEnc.trim().toLowerCase()].filter(Boolean)
+          : asStringArray(rawEnc);
+      details[key] = encoding.length > 0 ? { encoding } : {};
+    } else if (typeof val === "string" && val.trim()) {
+      details[key] = { encoding: [val.trim().toLowerCase()] };
+    } else {
+      details[key] = {};
+    }
+  }
+
+  return {
+    modalities,
+    ...(Object.keys(details).length > 0 ? { details } : {}),
+  };
+}
+
+function dedupeModalities(lists: string[][]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of lists) {
+    for (const item of list) {
+      const lower = item.trim().toLowerCase();
+      if (lower && !seen.has(lower)) {
+        seen.add(lower);
+        out.push(lower);
+      }
+    }
+  }
+  return out.length > 0 ? out : ["text"];
+}
+
+function parsePricing(
+  entry: Record<string, unknown>,
+  ext: Record<string, unknown>,
+): ModelPricing | undefined {
+  // 1. Explicit per-1M pricing block (cheepinfra.pricing_per_1m or entry.pricing_per_1m)
+  const per1M = asRecord(ext.pricing_per_1m ?? entry.pricing_per_1m);
+  if (Object.keys(per1M).length > 0) {
+    const input = asOptionalFinite(per1M.input ?? per1M.prompt);
+    const output = asOptionalFinite(per1M.output ?? per1M.completion);
+    if (input !== undefined && output !== undefined) {
+      const cacheRead = asOptionalFinite(
+        per1M.cache_read ?? per1M.input_cache_read ?? per1M.cached_input,
+      );
+      const cacheWrite = asOptionalFinite(
+        per1M.cache_write ?? per1M.input_cache_write,
+      );
+      return {
+        inputPer1M: roundPer1M(input),
+        outputPer1M: roundPer1M(output),
+        ...(cacheRead !== undefined ? { cacheReadPer1M: roundPer1M(cacheRead) } : {}),
+        ...(cacheWrite !== undefined ? { cacheWritePer1M: roundPer1M(cacheWrite) } : {}),
+      };
+    }
+  }
+
+  // 2. OpenRouter Schema v2.4 pricing (USD per single token, usually numeric strings)
+  const rawPricing = asRecord(entry.pricing ?? ext.pricing);
+  if (Object.keys(rawPricing).length > 0) {
+    const promptPerTok = asOptionalFinite(rawPricing.prompt ?? rawPricing.input);
+    const completionPerTok = asOptionalFinite(rawPricing.completion ?? rawPricing.output);
+    if (promptPerTok !== undefined && completionPerTok !== undefined) {
+      const cacheReadPerTok = asOptionalFinite(
+        rawPricing.input_cache_read ?? rawPricing.prompt_cache_read ?? rawPricing.cached_prompt,
+      );
+      const cacheWritePerTok = asOptionalFinite(
+        rawPricing.input_cache_write ?? rawPricing.prompt_cache_write,
+      );
+      return {
+        inputPer1M: roundPer1M(promptPerTok * 1_000_000),
+        outputPer1M: roundPer1M(completionPerTok * 1_000_000),
+        ...(cacheReadPerTok !== undefined
+          ? { cacheReadPer1M: roundPer1M(cacheReadPerTok * 1_000_000) }
+          : {}),
+        ...(cacheWritePerTok !== undefined
+          ? { cacheWritePer1M: roundPer1M(cacheWritePerTok * 1_000_000) }
+          : {}),
+      };
+    }
+  }
+
+  return undefined;
+}
+
+export function normalizeModel(rawEntry: unknown): NormalizedModel | null {
   const entry = asRecord(rawEntry);
   const id = typeof entry.id === "string" ? entry.id.trim() : "";
   if (!id) return null;
 
   const ext = asRecord(entry.cheepinfra);
   const swarmExt = asRecord(ext.swarm ?? entry.swarm);
+  const arch = asRecord(entry.architecture);
+  const topProvider = asRecord(entry.top_provider);
 
   const displayName =
     (typeof ext.display_name === "string" && ext.display_name.trim()) ||
     (typeof entry.display_name === "string" && entry.display_name.trim()) ||
+    (typeof entry.name === "string" && entry.name.trim()) ||
     id;
 
   const status = asLoadState(ext.status ?? entry.status, "ready");
@@ -90,9 +226,50 @@ function normalizeModel(rawEntry: unknown): NormalizedModel | null {
       : effortLevels[0];
 
   const contextWindow =
-    asOptionalPosInt(ext.context_window ?? entry.context_window) ?? 131072;
+    asOptionalPosInt(
+      ext.context_window ??
+        ext.context_length ??
+        entry.context_length ??
+        topProvider.context_length ??
+        entry.context_window,
+    ) ?? 131072;
+
   const maxOutputTokens =
-    asOptionalPosInt(ext.max_output_tokens ?? entry.max_output_tokens) ?? 16384;
+    asOptionalPosInt(
+      ext.max_output_tokens ??
+        ext.max_completion_tokens ??
+        entry.max_output_tokens ??
+        topProvider.max_completion_tokens ??
+        entry.max_completion_tokens,
+    ) ?? 16384;
+
+  const archModality = parseModalityString(arch.modality);
+  const detailsParsed = parseModalityDetails(
+    entry.input_modalities_details ?? ext.input_modalities_details ?? arch.input_modalities_details,
+  );
+  const declaredInputMods = [
+    asStringArray(ext.input_modalities),
+    asStringArray(entry.input_modalities),
+    asStringArray(arch.input_modalities),
+    archModality.input,
+  ];
+  const hasDeclaredInput = declaredInputMods.some((arr) => arr.length > 0);
+  const inputModalities = hasDeclaredInput
+    ? dedupeModalities([...declaredInputMods, detailsParsed.modalities])
+    : detailsParsed.modalities.length > 0
+      ? dedupeModalities([["text"], detailsParsed.modalities])
+      : ["text"];
+
+  const explicitOutputMods = [
+    asStringArray(ext.output_modalities),
+    asStringArray(entry.output_modalities),
+    asStringArray(arch.output_modalities),
+    archModality.output,
+  ];
+  const hasExplicitOutput = explicitOutputMods.some((arr) => arr.length > 0);
+  const outputModalities = hasExplicitOutput ? dedupeModalities(explicitOutputMods) : ["text"];
+
+  const pricing = parsePricing(entry, ext);
 
   const maxParallelAgents =
     asOptionalPosInt(swarmExt.max_parallel_agents ?? swarmExt.maxParallelAgents) ?? 8;
@@ -103,6 +280,35 @@ function normalizeModel(rawEntry: unknown): NormalizedModel | null {
     optimalRaw.length > 0
       ? optimalRaw
       : [1, 4, 8, 16, 32].filter((b) => b <= maxParallelAgents);
+  const recommendedBatchSize = asOptionalPosInt(
+    swarmExt.recommended_batch_size ?? swarmExt.recommendedBatchSize,
+  );
+
+  const supportsToolCalls =
+    typeof ext.supports_tool_calls === "boolean"
+      ? ext.supports_tool_calls
+      : typeof entry.supports_tool_calls === "boolean"
+        ? entry.supports_tool_calls
+        : true;
+
+  const supportsParallelToolCalls =
+    typeof ext.supports_parallel_tool_calls === "boolean"
+      ? ext.supports_parallel_tool_calls
+      : typeof entry.supports_parallel_tool_calls === "boolean"
+        ? entry.supports_parallel_tool_calls
+        : true;
+
+  const supportsPrefixCache =
+    typeof ext.supports_prefix_cache === "boolean"
+      ? ext.supports_prefix_cache
+      : typeof entry.supports_prefix_cache === "boolean"
+        ? entry.supports_prefix_cache
+        : true;
+
+  const supportsReasoningContent =
+    typeof swarmExt.supports_reasoning_content === "boolean"
+      ? swarmExt.supports_reasoning_content
+      : true;
 
   return {
     id,
@@ -112,24 +318,13 @@ function normalizeModel(rawEntry: unknown): NormalizedModel | null {
     defaultEffort,
     contextWindow,
     maxOutputTokens,
-    supportsToolCalls:
-      typeof ext.supports_tool_calls === "boolean"
-        ? ext.supports_tool_calls
-        : typeof entry.supports_tool_calls === "boolean"
-          ? entry.supports_tool_calls
-          : true,
-    supportsParallelToolCalls:
-      typeof ext.supports_parallel_tool_calls === "boolean"
-        ? ext.supports_parallel_tool_calls
-        : typeof entry.supports_parallel_tool_calls === "boolean"
-          ? entry.supports_parallel_tool_calls
-          : true,
-    supportsPrefixCache:
-      typeof ext.supports_prefix_cache === "boolean"
-        ? ext.supports_prefix_cache
-        : typeof entry.supports_prefix_cache === "boolean"
-          ? entry.supports_prefix_cache
-          : true,
+    inputModalities,
+    outputModalities,
+    ...(detailsParsed.details ? { inputModalitiesDetails: detailsParsed.details } : {}),
+    ...(pricing ? { pricing } : {}),
+    supportsToolCalls,
+    supportsParallelToolCalls,
+    supportsPrefixCache,
     swarm: {
       enabled:
         typeof swarmExt.enabled === "boolean"
@@ -137,10 +332,8 @@ function normalizeModel(rawEntry: unknown): NormalizedModel | null {
           : maxParallelAgents >= 2,
       maxParallelAgents,
       optimalBatchSizes: optimalBatchSizes.length > 0 ? optimalBatchSizes : [1],
-      supportsReasoningContent:
-        typeof swarmExt.supports_reasoning_content === "boolean"
-          ? swarmExt.supports_reasoning_content
-          : true,
+      ...(recommendedBatchSize !== undefined ? { recommendedBatchSize } : {}),
+      supportsReasoningContent,
     },
   };
 }
@@ -179,10 +372,60 @@ function normalizeLoadStatus(modelId: string, rawBody: unknown): ModelLoadStatus
   };
 }
 
+export function parseRetryAfterMs(
+  rawHeader: string | null | undefined,
+  maxDelayMs: number,
+  nowMs: number = Date.now(),
+): number | undefined {
+  if (!rawHeader) return undefined;
+  const trimmed = rawHeader.trim();
+  if (!trimmed) return undefined;
+
+  const numericSeconds = Number(trimmed);
+  if (Number.isFinite(numericSeconds) && numericSeconds >= 0) {
+    return Math.min(maxDelayMs, Math.max(0, Math.ceil(numericSeconds * 1000)));
+  }
+
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    return Math.min(maxDelayMs, Math.max(0, parsedDateMs - nowMs));
+  }
+
+  return undefined;
+}
+
+function computeJitteredBackoffMs(
+  attempt: number,
+  baseDelayMs: number,
+  maxDelayMs: number,
+  retryAfterMs?: number,
+): number {
+  if (retryAfterMs !== undefined) {
+    return Math.min(maxDelayMs, Math.max(0, retryAfterMs));
+  }
+  const exp = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, Math.max(0, attempt)));
+  const jitterFactor = 0.5 + Math.random() * 0.5;
+  return Math.max(1, Math.round(exp * jitterFactor));
+}
+
+function stepDownWaveSize(currentWaveSize: number, modelMeta?: NormalizedModel): number {
+  if (currentWaveSize <= 1) return 1;
+  const buckets = modelMeta?.swarm.optimalBatchSizes ?? [];
+  const lowerBuckets = buckets.filter((b) => b >= 1 && b < currentWaveSize);
+  if (lowerBuckets.length > 0) {
+    return lowerBuckets[lowerBuckets.length - 1];
+  }
+  return Math.max(1, Math.floor(currentWaveSize / 2));
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    if (ms <= 0) {
+      resolve();
       return;
     }
     const timer = setTimeout(() => {
@@ -232,6 +475,51 @@ function isAbortError(err: unknown, signal?: AbortSignal): boolean {
   return false;
 }
 
+function cloneModel(m: NormalizedModel): NormalizedModel {
+  const clonedDetails = m.inputModalitiesDetails
+    ? Object.fromEntries(
+        Object.entries(m.inputModalitiesDetails).map(([k, v]) => [
+          k,
+          v.encoding ? { encoding: [...v.encoding] } : {},
+        ]),
+      )
+    : undefined;
+
+  return {
+    ...m,
+    effortLevels: [...m.effortLevels],
+    inputModalities: [...m.inputModalities],
+    outputModalities: [...m.outputModalities],
+    ...(clonedDetails ? { inputModalitiesDetails: clonedDetails } : {}),
+    ...(m.pricing ? { pricing: { ...m.pricing } } : {}),
+    swarm: {
+      ...m.swarm,
+      optimalBatchSizes: [...m.swarm.optimalBatchSizes],
+    },
+  };
+}
+
+interface PendingSwarmTask {
+  task: { id: string; title: string; prompt: string };
+  originalIndex: number;
+  attempts: number;
+}
+
+type WaveWorkerOutcome =
+  | {
+      kind: "done";
+      originalIndex: number;
+      result: SwarmTaskResult;
+      recommendedBatch?: number;
+    }
+  | {
+      kind: "retry";
+      entry: PendingSwarmTask;
+      status: number;
+      retryAfterMs?: number;
+      recommendedBatch?: number;
+    };
+
 export class CheepInfraClient {
   readonly config: CheepInfraPluginConfig;
   private readonly telemetry: TelemetryTracker;
@@ -239,6 +527,7 @@ export class CheepInfraClient {
   private cachedModels: NormalizedModel[] = [];
   private cachedAtMs = 0;
   private readonly inflightLoads = new Map<string, Promise<ModelLoadStatus>>();
+  private readonly recommendedBatchByModel = new Map<string, number>();
 
   constructor(
     config: CheepInfraPluginConfig,
@@ -250,28 +539,23 @@ export class CheepInfraClient {
     this.fetchImpl = fetchImpl;
   }
 
+  observeRecommendedBatch(modelId: string, batchSize: number): void {
+    const id = modelId.trim();
+    if (!id || !Number.isFinite(batchSize) || batchSize < 1) return;
+    this.recommendedBatchByModel.set(id, Math.floor(batchSize));
+  }
+
+  getRecommendedBatch(modelId: string): number | undefined {
+    return this.recommendedBatchByModel.get(modelId.trim());
+  }
+
   getCachedModels(): NormalizedModel[] {
-    return this.cachedModels.map((m) => ({
-      ...m,
-      effortLevels: [...m.effortLevels],
-      swarm: {
-        ...m.swarm,
-        optimalBatchSizes: [...m.swarm.optimalBatchSizes],
-      },
-    }));
+    return this.cachedModels.map(cloneModel);
   }
 
   getCachedModel(modelId: string): NormalizedModel | undefined {
     const found = this.cachedModels.find((m) => m.id === modelId);
-    if (!found) return undefined;
-    return {
-      ...found,
-      effortLevels: [...found.effortLevels],
-      swarm: {
-        ...found.swarm,
-        optimalBatchSizes: [...found.swarm.optimalBatchSizes],
-      },
-    };
+    return found ? cloneModel(found) : undefined;
   }
 
   private authHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -320,6 +604,11 @@ export class CheepInfraClient {
         .filter((m): m is NormalizedModel => m !== null);
       this.cachedModels = normalized;
       this.cachedAtMs = Date.now();
+      for (const m of normalized) {
+        if (m.swarm.recommendedBatchSize !== undefined) {
+          this.observeRecommendedBatch(m.id, m.swarm.recommendedBatchSize);
+        }
+      }
       return this.getCachedModels();
     } finally {
       cleanup();
@@ -512,14 +801,6 @@ export class CheepInfraClient {
       });
     }
 
-    opts.onProgress?.({
-      phase: "swarm",
-      completed: 0,
-      total: batchSize,
-      batchSize,
-      message: `Dispatching ${batchSize} parallel subagents (B=${batchSize})…`,
-    });
-
     const masterController = new AbortController();
     const onParentAbort = () => masterController.abort(opts.signal?.reason);
     if (opts.signal) {
@@ -532,216 +813,401 @@ export class CheepInfraClient {
 
     let completedCount = 0;
     const sharedPrefix = opts.sharedContext?.trim();
+    const finalResults: Array<SwarmTaskResult | undefined> = new Array(batchSize);
+    const queue: PendingSwarmTask[] = tasks.map((task, idx) => ({
+      task,
+      originalIndex: idx,
+      attempts: 0,
+    }));
+
+    const hintedBatch =
+      this.recommendedBatchByModel.get(opts.model) ?? modelMeta?.swarm.recommendedBatchSize;
+    let currentWaveSize =
+      hintedBatch !== undefined
+        ? Math.max(1, Math.min(batchSize, hintedBatch))
+        : batchSize;
+    let waveCount = 0;
+    let peakWaveSize = 0;
+    let peakSucceededWaveSize = 0;
+
+    const markRemainingCancelled = () => {
+      for (const pending of queue.splice(0)) {
+        completedCount += 1;
+        finalResults[pending.originalIndex] = {
+          id: pending.task.id,
+          title: pending.task.title,
+          status: "cancelled",
+          content: "",
+          reasoning: "",
+          error: "Aborted",
+          ttftMs: null,
+          durationMs: 0,
+          promptTokens: 0,
+          cachedTokens: 0,
+          completionTokens: 0,
+          tokPerSec: null,
+          ...(pending.attempts > 0 ? { retries: pending.attempts } : {}),
+        };
+      }
+    };
 
     try {
-      const results = await Promise.all(
-        tasks.map(async (task, idx): Promise<SwarmTaskResult> => {
-          const workerStart = Date.now();
-          const indexStr = `${idx + 1}/${batchSize}`;
-          const messages: Array<{ role: "system" | "user"; content: string }> = [];
-          if (sharedPrefix) {
-            messages.push({ role: "system", content: sharedPrefix });
+      while (queue.length > 0) {
+        if (masterController.signal.aborted) {
+          markRemainingCancelled();
+          break;
+        }
+
+        waveCount += 1;
+        const waveLimit = Math.max(1, Math.min(queue.length, currentWaveSize));
+        const wave = queue.splice(0, waveLimit);
+        if (wave.length > peakWaveSize) peakWaveSize = wave.length;
+
+        const isSplit = waveCount > 1 || queue.length > 0;
+        opts.onProgress?.({
+          phase: "swarm",
+          completed: completedCount,
+          total: batchSize,
+          batchSize: wave.length,
+          message: isSplit
+            ? `Dispatching wave ${waveCount}: ${wave.length} parallel subagents (B=${wave.length})…`
+            : `Dispatching ${wave.length} parallel subagents (B=${wave.length})…`,
+        });
+
+        const outcomes = await Promise.all(
+          wave.map(async (entry): Promise<WaveWorkerOutcome> => {
+            const { task, originalIndex, attempts } = entry;
+            const workerStart = Date.now();
+            const indexStr = `${originalIndex + 1}/${batchSize}`;
+            const messages: Array<{ role: "system" | "user"; content: string }> = [];
+            if (sharedPrefix) {
+              messages.push({ role: "system", content: sharedPrefix });
+            }
+            messages.push({ role: "user", content: task.prompt });
+
+            const payload: Record<string, unknown> = {
+              model: opts.model,
+              messages,
+              stream: true,
+              stream_options: { include_usage: true },
+              prompt_cache_key: cacheKey,
+            };
+            if (effort) payload.reasoning_effort = effort;
+            if (typeof opts.maxTokens === "number") payload.max_tokens = opts.maxTokens;
+            if (typeof opts.temperature === "number") payload.temperature = opts.temperature;
+
+            const { signal: reqSignal, cleanup } = linkAbortSignals(
+              masterController.signal,
+              this.config.requestTimeoutMs,
+            );
+
+            let content = "";
+            let reasoning = "";
+            let ttftMs: number | null = null;
+            let promptTokens = 0;
+            let cachedTokens = 0;
+            let completionTokens = 0;
+            let reportedBatchSize: number | undefined;
+            let recommendedBatch: number | undefined;
+
+            try {
+              const resp = await this.fetchImpl(`${this.config.baseUrl}/chat/completions`, {
+                method: "POST",
+                headers: this.authHeaders({
+                  "Content-Type": "application/json",
+                  Accept: "text/event-stream",
+                  "x-cheepinfra-phase": "subagent",
+                  "x-cheepinfra-run-id": runId,
+                  "x-cheepinfra-batch-hint": String(wave.length),
+                  "x-cheepinfra-agent-index": indexStr,
+                  "x-cheepinfra-session-id": sessionId,
+                  "x-cheepinfra-cache-key": cacheKey,
+                }),
+                body: JSON.stringify(payload),
+                signal: reqSignal,
+              });
+
+              reportedBatchSize = asOptionalPosInt(
+                resp.headers.get("x-cheepinfra-batch-size") ?? undefined,
+              );
+              recommendedBatch = asOptionalPosInt(
+                resp.headers.get("x-cheepinfra-recommended-batch") ?? undefined,
+              );
+              if (recommendedBatch !== undefined) {
+                this.observeRecommendedBatch(opts.model, recommendedBatch);
+              }
+              const hdrTtft = asOptionalFinite(
+                resp.headers.get("x-cheepinfra-ttft-ms") ?? undefined,
+              );
+              if (hdrTtft !== undefined) ttftMs = hdrTtft;
+
+              if (!resp.ok) {
+                if (
+                  RETRYABLE_HTTP_STATUSES.has(resp.status) &&
+                  attempts < this.config.maxRetries &&
+                  !masterController.signal.aborted
+                ) {
+                  await resp.body?.cancel().catch(() => undefined);
+                  const retryAfterMs = parseRetryAfterMs(
+                    resp.headers.get("retry-after"),
+                    this.config.retryMaxDelayMs,
+                  );
+                  return {
+                    kind: "retry",
+                    entry,
+                    status: resp.status,
+                    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+                    ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                  };
+                }
+                await resp.body?.cancel().catch(() => undefined);
+                throw new Error(
+                  attempts > 0
+                    ? `HTTP ${resp.status} after ${attempts} ${attempts === 1 ? "retry" : "retries"}`
+                    : `HTTP ${resp.status}`,
+                );
+              }
+
+              const contentType = (resp.headers.get("content-type") ?? "").toLowerCase();
+              if (contentType.includes("text/event-stream") && resp.body) {
+                const reader = resp.body.getReader();
+                const inspector = new SseStreamInspector();
+                let sawDone = false;
+
+                const onEvent = (evt: {
+                  firstToken: boolean;
+                  contentDelta: string;
+                  reasoningDelta: string;
+                  usage?: {
+                    promptTokens?: number;
+                    cachedTokens?: number;
+                    completionTokens?: number;
+                  };
+                  done: boolean;
+                }) => {
+                  if (evt.done) {
+                    sawDone = true;
+                    return;
+                  }
+                  if (evt.firstToken && ttftMs === null) {
+                    ttftMs = Math.max(0, Date.now() - workerStart);
+                  }
+                  if (evt.reasoningDelta) reasoning += evt.reasoningDelta;
+                  if (evt.contentDelta) content += evt.contentDelta;
+                  if (evt.usage) {
+                    if (evt.usage.promptTokens !== undefined) promptTokens = evt.usage.promptTokens;
+                    if (evt.usage.completionTokens !== undefined) {
+                      completionTokens = evt.usage.completionTokens;
+                    }
+                    if (evt.usage.cachedTokens !== undefined) cachedTokens = evt.usage.cachedTokens;
+                  }
+                };
+
+                while (!sawDone) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  if (inspector.feed(value, onEvent)) {
+                    sawDone = true;
+                  }
+                }
+                inspector.finish(onEvent);
+              } else {
+                const jsonBody = asRecord(await resp.json());
+                const choices = Array.isArray(jsonBody.choices) ? jsonBody.choices : [];
+                if (choices.length > 0) {
+                  const msg = asRecord(asRecord(choices[0]).message);
+                  if (hasFirstTokenPayload(msg) && ttftMs === null) {
+                    ttftMs = Math.max(0, Date.now() - workerStart);
+                  }
+                  if (typeof msg.reasoning_content === "string") {
+                    reasoning = msg.reasoning_content;
+                  } else if (typeof msg.reasoning === "string") {
+                    reasoning = msg.reasoning;
+                  } else if (typeof msg.reasoning_text === "string") {
+                    reasoning = msg.reasoning_text;
+                  }
+                  if (typeof msg.content === "string") {
+                    content = msg.content;
+                  }
+                }
+                const parsedUsage = extractUsage(jsonBody.usage);
+                if (parsedUsage) {
+                  if (parsedUsage.promptTokens !== undefined) promptTokens = parsedUsage.promptTokens;
+                  if (parsedUsage.completionTokens !== undefined) {
+                    completionTokens = parsedUsage.completionTokens;
+                  }
+                  if (parsedUsage.cachedTokens !== undefined) cachedTokens = parsedUsage.cachedTokens;
+                }
+              }
+
+              const durationMs = Math.max(1, Date.now() - workerStart);
+              const tokPerSec =
+                completionTokens > 0
+                  ? Math.round((completionTokens / (durationMs / 1000)) * 10) / 10
+                  : null;
+              completedCount += 1;
+              opts.onProgress?.({
+                phase: "swarm",
+                completed: completedCount,
+                total: batchSize,
+                batchSize: wave.length,
+                message: `Completed ${completedCount}/${batchSize}: ${task.title}`,
+              });
+
+              return {
+                kind: "done",
+                originalIndex,
+                ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                result: {
+                  id: task.id,
+                  title: task.title,
+                  status: "ok",
+                  content,
+                  reasoning,
+                  ttftMs,
+                  durationMs,
+                  promptTokens,
+                  cachedTokens,
+                  completionTokens,
+                  tokPerSec,
+                  ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
+                  ...(recommendedBatch !== undefined ? { recommendedBatchSize: recommendedBatch } : {}),
+                  ...(attempts > 0 ? { retries: attempts } : {}),
+                },
+              };
+            } catch (err) {
+              const durationMs = Math.max(1, Date.now() - workerStart);
+              const cancelled = isAbortError(err, opts.signal);
+              completedCount += 1;
+              opts.onProgress?.({
+                phase: "swarm",
+                completed: completedCount,
+                total: batchSize,
+                batchSize: wave.length,
+                message: cancelled
+                  ? `Cancelled ${task.title} (${completedCount}/${batchSize})`
+                  : `Failed ${task.title} (${completedCount}/${batchSize})`,
+              });
+              return {
+                kind: "done",
+                originalIndex,
+                ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                result: {
+                  id: task.id,
+                  title: task.title,
+                  status: cancelled ? "cancelled" : "error",
+                  content,
+                  reasoning,
+                  error: err instanceof Error ? err.message : String(err),
+                  ttftMs,
+                  durationMs,
+                  promptTokens,
+                  cachedTokens,
+                  completionTokens,
+                  tokPerSec: null,
+                  ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
+                  ...(recommendedBatch !== undefined ? { recommendedBatchSize: recommendedBatch } : {}),
+                  ...(attempts > 0 ? { retries: attempts } : {}),
+                },
+              };
+            } finally {
+              cleanup();
+            }
+          }),
+        );
+
+        const toRetry: Array<Extract<WaveWorkerOutcome, { kind: "retry" }>> = [];
+        let observedRecBatch: number | undefined;
+        let succeededInWave = 0;
+
+        for (const outcome of outcomes) {
+          if (outcome.recommendedBatch !== undefined) {
+            observedRecBatch =
+              observedRecBatch === undefined
+                ? outcome.recommendedBatch
+                : Math.min(observedRecBatch, outcome.recommendedBatch);
           }
-          messages.push({ role: "user", content: task.prompt });
+          if (outcome.kind === "done") {
+            finalResults[outcome.originalIndex] = outcome.result;
+            if (outcome.result.status === "ok") {
+              succeededInWave += 1;
+            }
+          } else {
+            toRetry.push(outcome);
+          }
+        }
+        if (succeededInWave > peakSucceededWaveSize) {
+          peakSucceededWaveSize = succeededInWave;
+        }
 
-          const payload: Record<string, unknown> = {
-            model: opts.model,
-            messages,
-            stream: true,
-            stream_options: { include_usage: true },
-            prompt_cache_key: cacheKey,
-          };
-          if (effort) payload.reasoning_effort = effort;
-          if (typeof opts.maxTokens === "number") payload.max_tokens = opts.maxTokens;
-          if (typeof opts.temperature === "number") payload.temperature = opts.temperature;
+        if (observedRecBatch !== undefined) {
+          currentWaveSize = Math.max(1, Math.min(maxAgents, observedRecBatch));
+        }
 
-          const { signal: reqSignal, cleanup } = linkAbortSignals(
-            masterController.signal,
-            this.config.requestTimeoutMs,
-          );
+        if (toRetry.length > 0) {
+          const sawSaturation = toRetry.some((r) => r.status === 429 || r.status === 503);
+          if (sawSaturation && (observedRecBatch === undefined || observedRecBatch >= wave.length)) {
+            const steppedDown = stepDownWaveSize(wave.length, modelMeta);
+            if (steppedDown < currentWaveSize) {
+              currentWaveSize = steppedDown;
+              this.observeRecommendedBatch(opts.model, currentWaveSize);
+            }
+          }
 
-          let content = "";
-          let reasoning = "";
-          let ttftMs: number | null = null;
-          let promptTokens = 0;
-          let cachedTokens = 0;
-          let completionTokens = 0;
-          let reportedBatchSize: number | undefined;
+          let delayMs = 0;
+          for (const item of toRetry) {
+            const candidateDelay = computeJitteredBackoffMs(
+              item.entry.attempts,
+              this.config.retryBaseDelayMs,
+              this.config.retryMaxDelayMs,
+              item.retryAfterMs,
+            );
+            if (candidateDelay > delayMs) delayMs = candidateDelay;
+          }
+
+          const requeued = toRetry.map((item) => ({
+            ...item.entry,
+            attempts: item.entry.attempts + 1,
+          }));
+          queue.unshift(...requeued);
+
+          opts.onProgress?.({
+            phase: "swarm",
+            completed: completedCount,
+            total: batchSize,
+            batchSize: Math.min(queue.length, currentWaveSize),
+            message: `Backpressure detected: retrying ${requeued.length} subtask(s) at B=${Math.min(queue.length, currentWaveSize)} after ${delayMs}ms…`,
+          });
 
           try {
-            const resp = await this.fetchImpl(`${this.config.baseUrl}/chat/completions`, {
-              method: "POST",
-              headers: this.authHeaders({
-                "Content-Type": "application/json",
-                Accept: "text/event-stream",
-                "x-cheepinfra-phase": "subagent",
-                "x-cheepinfra-run-id": runId,
-                "x-cheepinfra-batch-hint": String(batchSize),
-                "x-cheepinfra-agent-index": indexStr,
-                "x-cheepinfra-session-id": sessionId,
-                "x-cheepinfra-cache-key": cacheKey,
-              }),
-              body: JSON.stringify(payload),
-              signal: reqSignal,
-            });
-
-            reportedBatchSize = asOptionalPosInt(
-              resp.headers.get("x-cheepinfra-batch-size") ?? undefined,
-            );
-            const hdrTtft = asOptionalFinite(
-              resp.headers.get("x-cheepinfra-ttft-ms") ?? undefined,
-            );
-            if (hdrTtft !== undefined) ttftMs = hdrTtft;
-
-            if (!resp.ok) {
-              throw new Error(`HTTP ${resp.status}`);
+            await sleep(delayMs, masterController.signal);
+          } catch (sleepErr) {
+            if (isAbortError(sleepErr, opts.signal)) {
+              markRemainingCancelled();
+              break;
             }
-
-            const contentType = (resp.headers.get("content-type") ?? "").toLowerCase();
-            if (contentType.includes("text/event-stream") && resp.body) {
-              const reader = resp.body.getReader();
-              const decoder = new TextDecoder();
-              let buffer = "";
-              let sawDone = false;
-
-              const processLine = (rawLine: string): void => {
-                const line = rawLine.trim();
-                if (!line.startsWith("data:")) return;
-                const dataStr = line.slice(5).trim();
-                if (!dataStr) return;
-                if (dataStr === "[DONE]") {
-                  sawDone = true;
-                  return;
-                }
-                let parsed: Record<string, unknown>;
-                try {
-                  parsed = asRecord(JSON.parse(dataStr));
-                } catch {
-                  return;
-                }
-                const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
-                if (choices.length > 0) {
-                  const delta = asRecord(asRecord(choices[0]).delta);
-                  if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
-                    reasoning += delta.reasoning_content;
-                  }
-                  if (typeof delta.content === "string" && delta.content) {
-                    if (ttftMs === null) ttftMs = Date.now() - workerStart;
-                    content += delta.content;
-                  }
-                }
-                const usage = asRecord(parsed.usage);
-                if (Object.keys(usage).length > 0) {
-                  const p = asOptionalFinite(usage.prompt_tokens);
-                  const c = asOptionalFinite(usage.completion_tokens);
-                  const details = asRecord(usage.prompt_tokens_details);
-                  const cached = asOptionalFinite(details.cached_tokens);
-                  if (p !== undefined) promptTokens = Math.floor(p);
-                  if (c !== undefined) completionTokens = Math.floor(c);
-                  if (cached !== undefined) cachedTokens = Math.floor(cached);
-                }
-              };
-
-              while (!sawDone) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split(/\r?\n/);
-                buffer = lines.pop() ?? "";
-                for (const l of lines) {
-                  processLine(l);
-                }
-              }
-              buffer += decoder.decode();
-              if (buffer.trim()) {
-                for (const l of buffer.split(/\r?\n/)) {
-                  processLine(l);
-                }
-              }
-            } else {
-              const jsonBody = asRecord(await resp.json());
-              const choices = Array.isArray(jsonBody.choices) ? jsonBody.choices : [];
-              if (choices.length > 0) {
-                const msg = asRecord(asRecord(choices[0]).message);
-                if (typeof msg.reasoning_content === "string") reasoning = msg.reasoning_content;
-                if (typeof msg.content === "string") {
-                  content = msg.content;
-                  if (ttftMs === null) ttftMs = Date.now() - workerStart;
-                }
-              }
-              const usage = asRecord(jsonBody.usage);
-              if (Object.keys(usage).length > 0) {
-                const p = asOptionalFinite(usage.prompt_tokens);
-                const c = asOptionalFinite(usage.completion_tokens);
-                const details = asRecord(usage.prompt_tokens_details);
-                const cached = asOptionalFinite(details.cached_tokens);
-                if (p !== undefined) promptTokens = Math.floor(p);
-                if (c !== undefined) completionTokens = Math.floor(c);
-                if (cached !== undefined) cachedTokens = Math.floor(cached);
-              }
-            }
-
-            const durationMs = Math.max(1, Date.now() - workerStart);
-            const tokPerSec =
-              completionTokens > 0
-                ? Math.round((completionTokens / (durationMs / 1000)) * 10) / 10
-                : null;
-            completedCount += 1;
-            opts.onProgress?.({
-              phase: "swarm",
-              completed: completedCount,
-              total: batchSize,
-              batchSize,
-              message: `Completed ${completedCount}/${batchSize}: ${task.title}`,
-            });
-
-            return {
-              id: task.id,
-              title: task.title,
-              status: "ok",
-              content,
-              reasoning,
-              ttftMs,
-              durationMs,
-              promptTokens,
-              cachedTokens,
-              completionTokens,
-              tokPerSec,
-              ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
-            };
-          } catch (err) {
-            const durationMs = Math.max(1, Date.now() - workerStart);
-            const cancelled = isAbortError(err, opts.signal);
-            completedCount += 1;
-            opts.onProgress?.({
-              phase: "swarm",
-              completed: completedCount,
-              total: batchSize,
-              batchSize,
-              message: cancelled
-                ? `Cancelled ${task.title} (${completedCount}/${batchSize})`
-                : `Failed ${task.title} (${completedCount}/${batchSize})`,
-            });
-            return {
-              id: task.id,
-              title: task.title,
-              status: cancelled ? "cancelled" : "error",
-              content,
-              reasoning,
-              error: err instanceof Error ? err.message : String(err),
-              ttftMs,
-              durationMs,
-              promptTokens,
-              cachedTokens,
-              completionTokens,
-              tokPerSec: null,
-              ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
-            };
-          } finally {
-            cleanup();
+            throw sleepErr;
           }
-        }),
-      );
+        }
+      }
+
+      const results: SwarmTaskResult[] = finalResults.map((res, idx) => {
+        if (res) return res;
+        return {
+          id: tasks[idx].id,
+          title: tasks[idx].title,
+          status: "cancelled",
+          content: "",
+          reasoning: "",
+          error: "Aborted",
+          ttftMs: null,
+          durationMs: 0,
+          promptTokens: 0,
+          cachedTokens: 0,
+          completionTokens: 0,
+          tokPerSec: null,
+        };
+      });
 
       const totalDurationMs = Math.max(1, Date.now() - runStartMs);
       const totalPromptTokens = results.reduce((acc, r) => acc + r.promptTokens, 0);
@@ -752,25 +1218,42 @@ export class CheepInfraClient {
           ? Math.round((totalCompletionTokens / (totalDurationMs / 1000)) * 10) / 10
           : null;
 
+      const estimatedInputSavingsUsd =
+        modelMeta?.pricing && totalPromptTokens > 0
+          ? computeUsageCostBreakdown(
+              {
+                promptTokens: totalPromptTokens,
+                cachedTokens: totalCachedTokens,
+                completionTokens: totalCompletionTokens,
+              },
+              modelMeta.pricing,
+            ).inputSavingsUsd
+          : undefined;
+
+      const effectiveWaveSize = peakSucceededWaveSize || peakWaveSize || batchSize;
+
       const runResult: SwarmRunResult = {
         runId,
         model: opts.model,
         ...(effort ? { effort } : {}),
         batchSize,
+        effectiveWaveSize,
+        waveCount: Math.max(1, waveCount),
         cacheKey,
         durationMs: totalDurationMs,
         totalPromptTokens,
         totalCachedTokens,
         totalCompletionTokens,
         aggTokPerSec,
+        ...(estimatedInputSavingsUsd !== undefined ? { estimatedInputSavingsUsd } : {}),
         results,
       };
-      this.telemetry.recordSwarmRun(runResult);
+      this.telemetry.recordSwarmRun(runResult, modelMeta?.pricing);
       opts.onProgress?.({
         phase: "done",
         completed: batchSize,
         total: batchSize,
-        batchSize,
+        batchSize: effectiveWaveSize,
         message: `Finished ${batchSize} parallel subagents`,
       });
       return runResult;
