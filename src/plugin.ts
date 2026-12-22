@@ -21,6 +21,27 @@ import {
 
 const SWARM_GUIDANCE_META_KEY = "cheepinfra-swarm-guidance";
 
+function stripExtensionHeaderKeys(headers: Record<string, string>): void {
+  for (const key of Object.keys(headers)) {
+    if (/^x-cheepinfra-/i.test(key)) {
+      delete headers[key];
+    }
+  }
+}
+
+function stripExtensionHeadersFromObject(headers: Headers): boolean {
+  const toDelete: string[] = [];
+  headers.forEach((_value, key) => {
+    if (/^x-cheepinfra-/i.test(key)) {
+      toDelete.push(key);
+    }
+  });
+  for (const key of toDelete) {
+    headers.delete(key);
+  }
+  return toDelete.length > 0;
+}
+
 export function mapRequestKindToPhase(kind: SessionRequestKind | string): string {
   switch (kind) {
     case "primary":
@@ -272,6 +293,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   ...(draft.headers ?? {}),
                   "x-cheepinfra-client": "opencode-plugin",
                 };
+              } else if (draft.headers) {
+                const cleaned = { ...draft.headers };
+                stripExtensionHeaderKeys(cleaned);
+                draft.headers = cleaned;
               }
               draft.compatibility = {
                 ...(draft.compatibility ?? {}),
@@ -352,7 +377,6 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             const affinityToken = client.getAffinityToken(`${modelId}\0${sessionId}`);
             const extHeaders = buildSwarmRequestHeaders({
               sendExtensionHeaders: config.sendExtensionHeaders,
-              protocolVersion: modelMeta?.protocolVersion,
               phase: mapRequestKindToPhase(input.kind),
               sessionId,
               cacheKey,
@@ -361,9 +385,13 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               role: "solo",
               affinityToken,
               pinTtlS,
-              cacheRelease: input.kind === "title",
+              cacheRelease: input.kind === "title" || input.kind === "compaction",
             });
-            Object.assign(input.headers, extHeaders);
+            if (config.sendExtensionHeaders) {
+              Object.assign(input.headers, extHeaders);
+            } else {
+              stripExtensionHeaderKeys(input.headers);
+            }
           },
           { providerID: config.providerId },
         ),
@@ -377,42 +405,75 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             requestStartTimes.set(input.request, startedAt);
             try {
               const req = input.request;
-              if (req.method.toUpperCase() !== "POST") return;
-              if (!req.url.includes("/chat/completions")) return;
-              const contentType = req.headers.get("content-type") ?? "";
-              if (!contentType.toLowerCase().includes("application/json")) return;
-
-              const rawText = await req.clone().text();
-              if (!rawText) return;
-              const body = JSON.parse(rawText) as Record<string, unknown>;
-              if (!body || typeof body !== "object" || Array.isArray(body)) return;
-
-              let mutated = false;
-              if (body.prompt_cache_key === undefined) {
-                body.prompt_cache_key = computePrefixCacheKey(ctx.location.project.id, String(input.sessionID));
-                mutated = true;
-              }
-              if (body.stream === true) {
-                const streamOpts =
-                  body.stream_options && typeof body.stream_options === "object"
-                    ? { ...(body.stream_options as Record<string, unknown>) }
-                    : {};
-                if (streamOpts.include_usage !== true) {
-                  streamOpts.include_usage = true;
-                  body.stream_options = streamOpts;
-                  mutated = true;
+              let nextHeaders: Headers | undefined;
+              let headersChanged = false;
+              if (!config.sendExtensionHeaders) {
+                const candidate = new Headers(req.headers);
+                if (stripExtensionHeadersFromObject(candidate)) {
+                  nextHeaders = candidate;
+                  headersChanged = true;
                 }
               }
 
-              if (mutated) {
-                const headers = new Headers(req.headers);
-                headers.delete("content-length");
-                input.request = new Request(req.url, {
-                  method: req.method,
-                  headers,
-                  body: JSON.stringify(body),
-                  signal: req.signal,
-                });
+              let mutatedBody: string | undefined;
+              const isChatPost =
+                req.method.toUpperCase() === "POST" &&
+                req.url.includes("/chat/completions") &&
+                (req.headers.get("content-type") ?? "").toLowerCase().includes("application/json");
+
+              if (isChatPost) {
+                const rawText = await req.clone().text();
+                if (rawText) {
+                  const body = JSON.parse(rawText) as Record<string, unknown>;
+                  if (body && typeof body === "object" && !Array.isArray(body)) {
+                    let mutated = false;
+                    if (body.prompt_cache_key === undefined) {
+                      body.prompt_cache_key = computePrefixCacheKey(
+                        ctx.location.project.id,
+                        String(input.sessionID),
+                      );
+                      mutated = true;
+                    }
+                    if (body.stream === true) {
+                      const streamOpts =
+                        body.stream_options && typeof body.stream_options === "object"
+                          ? { ...(body.stream_options as Record<string, unknown>) }
+                          : {};
+                      if (streamOpts.include_usage !== true) {
+                        streamOpts.include_usage = true;
+                        body.stream_options = streamOpts;
+                        mutated = true;
+                      }
+                    }
+                    if (mutated) {
+                      mutatedBody = JSON.stringify(body);
+                    }
+                  }
+                }
+              }
+
+              if (mutatedBody !== undefined || headersChanged) {
+                const headers = nextHeaders ?? new Headers(req.headers);
+                if (mutatedBody !== undefined) {
+                  headers.delete("content-length");
+                  input.request = new Request(req.url, {
+                    method: req.method,
+                    headers,
+                    body: mutatedBody,
+                    signal: req.signal,
+                  });
+                } else {
+                  const hasBody =
+                    req.method.toUpperCase() !== "GET" &&
+                    req.method.toUpperCase() !== "HEAD" &&
+                    req.body !== null;
+                  input.request = new Request(req.url, {
+                    method: req.method,
+                    headers,
+                    ...(hasBody ? { body: await req.clone().arrayBuffer() } : {}),
+                    signal: req.signal,
+                  });
+                }
                 requestStartTimes.set(input.request, startedAt);
               }
             } catch {

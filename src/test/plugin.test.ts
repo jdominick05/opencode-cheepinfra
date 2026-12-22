@@ -347,7 +347,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
     assert.match(reqInput.headers["x-cheepinfra-swarm-id"], /^swm_[0-9a-f]{16}$/);
     assert.match(reqInput.headers["x-cheepinfra-cache-key"], /^ci_pfx_[0-9a-f]{16}$/);
 
-    // title request sets pin=0 and cache-release=true
+    // title & compaction requests set pin=0 and cache-release=true
     const titleReqInput = {
       sessionID: "ses_1",
       model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
@@ -357,6 +357,16 @@ describe("opencode-cheepinfra plugin & cli", () => {
     await reqHook!.cb(titleReqInput);
     assert.equal(titleReqInput.headers["x-cheepinfra-cache-pin-ttl-s"], "0");
     assert.equal(titleReqInput.headers["x-cheepinfra-cache-release"], "true");
+
+    const compactionReqInput = {
+      sessionID: "ses_1",
+      model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
+      kind: "compaction",
+      headers: {} as Record<string, string>,
+    };
+    await reqHook!.cb(compactionReqInput);
+    assert.equal(compactionReqInput.headers["x-cheepinfra-cache-pin-ttl-s"], "0");
+    assert.equal(compactionReqInput.headers["x-cheepinfra-cache-release"], "true");
 
     // 4. http.request injects prompt_cache_key & stream_options.include_usage
     const httpReqHook = hooks.get("http.request")?.[0];
@@ -562,8 +572,19 @@ describe("opencode-cheepinfra plugin & cli", () => {
     assert.equal(disposedCount, 8);
   });
 
-  it("suppresses x-cheepinfra-* headers when sendExtensionHeaders is false", async () => {
-    const providers = new Map<string, { info: Provider.Info; models: Model.Info[] }>();
+  it("strips pre-existing x-cheepinfra-* headers and skips extension endpoints when sendExtensionHeaders is false", async () => {
+    captured = [];
+    const existingInfo = {
+      ...Provider.Info.empty(Provider.ID.make("cheepinfra")),
+      name: "cheepinfra",
+      headers: {
+        "x-cheepinfra-client": "opencode-plugin",
+        "x-custom": "keep",
+      },
+    } as Provider.Info;
+    const providers = new Map<string, { info: Provider.Info; models: Model.Info[] }>([
+      ["cheepinfra", { info: existingInfo, models: [] }],
+    ]);
     const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void }>>();
     const reg = () => ({ dispose: async () => {} });
     const mockCtx = {
@@ -572,12 +593,24 @@ describe("opencode-cheepinfra plugin & cli", () => {
       provider: {
         transform: async (cb: (editor: any) => void) => {
           cb({
-            list: () => [],
-            get: () => undefined,
+            list: () =>
+              [...providers.values()].map((p) => ({
+                provider: p.info,
+                models: new Map(p.models.map((m) => [m.id, m])),
+              })),
+            get: (id: string) => {
+              const found = providers.get(id);
+              return found
+                ? { provider: found.info, models: new Map(found.models.map((m) => [m.id, m])) }
+                : undefined;
+            },
             add: ({ info, models }: { info: Provider.Info; models: Model.Info[] }) => {
               providers.set(info.id, { info, models });
             },
-            update: () => {},
+            update: (id: string, fn: (p: any) => void) => {
+              const found = providers.get(id);
+              if (found) fn(found.info);
+            },
             remove: () => {},
             models: { set: () => {}, update: () => {}, remove: () => {} },
           });
@@ -604,17 +637,49 @@ describe("opencode-cheepinfra plugin & cli", () => {
       const registered = providers.get("cheepinfra");
       assert.ok(registered);
       assert.equal(registered.info.headers?.["x-cheepinfra-client"], undefined);
+      assert.equal(registered.info.headers?.["x-custom"], "keep");
 
       const reqInput = {
         sessionID: "ses_no_ext",
         model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
         kind: "primary",
-        headers: {} as Record<string, string>,
+        headers: {
+          "x-cheepinfra-client": "opencode-plugin",
+          "X-Cheepinfra-Custom": "stale",
+          "x-custom": "keep",
+        } as Record<string, string>,
       };
       await hooks.get("model.request")![0].cb(reqInput);
       assert.deepEqual(
         Object.keys(reqInput.headers).filter((k) => k.toLowerCase().startsWith("x-cheepinfra-")),
         [],
+      );
+      assert.equal(reqInput.headers["x-custom"], "keep");
+
+      const httpReqInput = {
+        sessionID: "ses_no_ext",
+        request: new Request(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-cheepinfra-client": "opencode-plugin",
+            "x-custom": "keep",
+          },
+          body: JSON.stringify({ model: "gemma-4-26b-a4b", messages: [{ role: "user", content: "hi" }] }),
+        }),
+      };
+      await hooks.get("http.request")![0].cb(httpReqInput);
+      assert.equal(httpReqInput.request.headers.get("x-cheepinfra-client"), null);
+      assert.equal(httpReqInput.request.headers.get("x-custom"), "keep");
+      const rewritten = JSON.parse(await httpReqInput.request.text()) as Record<string, unknown>;
+      assert.match(String(rewritten.prompt_cache_key ?? ""), /^ci_pfx_[a-f0-9]{16}$/);
+
+      captured = [];
+      await hooks.get("experimental.idle")![0].cb({ sessionID: "ses_no_ext", background: [] });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(
+        captured.some((c) => c.url.includes("/v1/prefix/warm") || c.url.includes("/complete")),
+        false,
       );
     } finally {
       await (cleanup as () => Promise<void>)();

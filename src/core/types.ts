@@ -85,6 +85,7 @@ export interface CheepInfraPluginConfig {
   retryMaxDelayMs: number;
   sendExtensionHeaders: boolean;
   warmThresholdBytes: number;
+  warmTimeoutMs: number;
   leaderStaggerCapMs: number;
   defaultToolLoopPinTtlS: number;
   defaultSwarmPinTtlS: number;
@@ -251,6 +252,7 @@ export function resolveConfig(
     retryMaxDelayMs: readPosInt(raw.retryMaxDelayMs, 30_000, 50),
     sendExtensionHeaders: readBool(raw.sendExtensionHeaders, true),
     warmThresholdBytes: readPosInt(raw.warmThresholdBytes, 16_384, 0),
+    warmTimeoutMs: readPosInt(raw.warmTimeoutMs, 10_000, 100),
     leaderStaggerCapMs: readPosInt(raw.leaderStaggerCapMs, 2_500, 10),
     defaultToolLoopPinTtlS: readPosInt(raw.defaultToolLoopPinTtlS, 15, 0),
     defaultSwarmPinTtlS: readPosInt(raw.defaultSwarmPinTtlS, 30, 0),

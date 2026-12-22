@@ -103,7 +103,7 @@ export function buildSwarmRequestHeaders(
 
   const headers: Record<string, string> = {
     "x-cheepinfra-client": input.client ?? "opencode-plugin",
-    "x-cheepinfra-protocol": input.protocolVersion ?? SWARM_PROTOCOL_VERSION,
+    "x-cheepinfra-protocol": SWARM_PROTOCOL_VERSION,
   };
 
   // Backward-compatible v0.1.0 headers

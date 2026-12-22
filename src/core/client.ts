@@ -695,10 +695,10 @@ export class CheepInfraClient {
   }
 
   async warmPrefix(opts: WarmPrefixOptions): Promise<WarmPrefixResult> {
-    if (this.prefixWarmUnsupported) {
+    if (!this.config.sendExtensionHeaders || this.prefixWarmUnsupported) {
       return { ok: false };
     }
-    const { signal, cleanup } = linkAbortSignals(opts.signal, this.config.requestTimeoutMs);
+    const { signal, cleanup } = linkAbortSignals(opts.signal, this.config.warmTimeoutMs);
     try {
       const extHeaders = buildSwarmRequestHeaders({
         sendExtensionHeaders: this.config.sendExtensionHeaders,
@@ -780,6 +780,7 @@ export class CheepInfraClient {
       this.affinityTokens.delete(sessionScopeKey);
     }
 
+    if (!this.config.sendExtensionHeaders) return false;
     if (this.swarmReleaseUnsupported) return false;
     if (opts?.supportsSwarmRelease === false) return false;
     if (opts?.model) {
@@ -864,6 +865,10 @@ export class CheepInfraClient {
         .filter((m): m is NormalizedModel => m !== null);
       this.cachedModels = normalized;
       this.cachedAtMs = Date.now();
+      if (opts?.force) {
+        this.prefixWarmUnsupported = false;
+        this.swarmReleaseUnsupported = false;
+      }
       for (const m of normalized) {
         if (m.swarm.recommendedBatchSize !== undefined) {
           this.observeRecommendedBatch(m.id, m.swarm.recommendedBatchSize);
@@ -1135,17 +1140,22 @@ export class CheepInfraClient {
 
     try {
       // 3-tier anti-thundering-herd shared-prefix warmup selection
+      // Precedence: Path A (coalesce) -> Path B (explicit warm) -> Path C (leader-stagger)
       if (
         sharedPrefix &&
         prefixFingerprint &&
         batchSize >= 2 &&
         !masterController.signal.aborted
       ) {
-        const supportsWarm =
-          modelMeta?.prefixCache?.supportsPrefixWarm === true && !this.prefixWarmUnsupported;
         const supportsSingleFlight = modelMeta?.prefixCache?.supportsSingleFlight === true;
+        const supportsWarm =
+          this.config.sendExtensionHeaders &&
+          modelMeta?.prefixCache?.supportsPrefixWarm === true &&
+          !this.prefixWarmUnsupported;
 
-        if (supportsWarm && prefixFingerprint.prefixBytes >= this.config.warmThresholdBytes) {
+        if (supportsSingleFlight) {
+          barrierMode = "coalesce";
+        } else if (supportsWarm && prefixFingerprint.prefixBytes >= this.config.warmThresholdBytes) {
           const warmRes = await this.warmPrefix({
             model: opts.model,
             cacheKey,
@@ -1162,17 +1172,15 @@ export class CheepInfraClient {
           } else if (warmRes.ok) {
             barrierMode = "warm";
             recordAffinity(warmRes.affinityToken);
-          } else if (supportsSingleFlight) {
-            barrierMode = "coalesce";
           } else {
             barrierMode = "none";
           }
-        } else if (supportsSingleFlight) {
-          barrierMode = "coalesce";
         } else {
           barrierMode = "none";
         }
       }
+
+      let prefixKnownWarm = barrierMode === "warm" || barrierMode === "coalesce";
 
       while (queue.length > 0) {
         if (masterController.signal.aborted) {
@@ -1188,11 +1196,10 @@ export class CheepInfraClient {
         if (wave.length > peakWaveSize) peakWaveSize = wave.length;
 
         const useLeaderStagger =
-          waveCount === 1 &&
+          !prefixKnownWarm &&
           wave.length >= 2 &&
           Boolean(sharedPrefix) &&
-          Boolean(prefixFingerprint) &&
-          barrierMode === "none";
+          Boolean(prefixFingerprint);
 
         let leaderReady: Promise<void> | undefined;
         let signalLeaderReady: (() => void) | undefined;
@@ -1416,6 +1423,7 @@ export class CheepInfraClient {
                       return;
                     }
                     if (evt.firstToken) {
+                      prefixKnownWarm = true;
                       if (ttftMs === null) {
                         ttftMs = Math.max(0, Date.now() - workerStart);
                       }
@@ -1444,6 +1452,7 @@ export class CheepInfraClient {
                   inspector.finish(onEvent);
                 } else {
                   const jsonBody = asRecord(await resp.json());
+                  prefixKnownWarm = true;
                   if (isLeader) {
                     signalLeaderReady?.();
                   }
@@ -1475,6 +1484,7 @@ export class CheepInfraClient {
                 }
 
                 const durationMs = Math.max(1, Date.now() - workerStart);
+                prefixKnownWarm = true;
                 const tokPerSec =
                   completionTokens > 0
                     ? Math.round((completionTokens / (durationMs / 1000)) * 10) / 10
@@ -1517,6 +1527,7 @@ export class CheepInfraClient {
                 };
               } catch (err) {
                 const durationMs = Math.max(1, Date.now() - workerStart);
+                prefixKnownWarm = true;
                 const cancelled = isAbortError(err, opts.signal);
                 completedCount += 1;
                 opts.onProgress?.({
@@ -1714,7 +1725,7 @@ export class CheepInfraClient {
       return runResult;
     } finally {
       opts.signal?.removeEventListener("abort", onParentAbort);
-      if (opts.ephemeral !== false) {
+      if (this.config.sendExtensionHeaders && opts.ephemeral !== false) {
         void this.completeSwarm(swarmId, {
           reason: masterController.signal.aborted ? "cancelled" : "completed",
           cacheKeys: [cacheKey],

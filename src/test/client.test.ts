@@ -837,10 +837,14 @@ describe("swarm/1 wire protocol", () => {
     const cfg = resolveConfig({}, {});
     assert.equal(cfg.sendExtensionHeaders, true);
     assert.equal(cfg.warmThresholdBytes, 16_384);
+    assert.equal(cfg.warmTimeoutMs, 10_000);
     assert.equal(cfg.leaderStaggerCapMs, 2_500);
     assert.equal(cfg.defaultToolLoopPinTtlS, 15);
     assert.equal(cfg.defaultSwarmPinTtlS, 30);
     assert.equal(cfg.releaseTimeoutMs, 2_000);
+
+    const cfgWarm = resolveConfig({ warmTimeoutMs: 500 }, {});
+    assert.equal(cfgWarm.warmTimeoutMs, 500);
 
     const suppressed = buildSwarmRequestHeaders({
       sendExtensionHeaders: false,
@@ -849,6 +853,13 @@ describe("swarm/1 wire protocol", () => {
       pinTtlS: 30,
     });
     assert.deepEqual(suppressed, {});
+
+    // Always pin protocol header to implemented swarm/1 (never echo unknown server version)
+    const pinnedProto = buildSwarmRequestHeaders({
+      protocolVersion: "swarm/2",
+      swarmId: "swm_0123456789abcdef",
+    });
+    assert.equal(pinnedProto["x-cheepinfra-protocol"], "swarm/1");
 
     const built = buildSwarmRequestHeaders({
       swarmId: "swm_0123456789abcdef",
@@ -1068,7 +1079,83 @@ describe("swarm/1 wire protocol", () => {
     }
   });
 
-  it("Path B (explicit warm): calls /v1/prefix/warm once, echoes affinity token, and caches 404 fallback", async () => {
+  it("Path A takes precedence over Path B when both single-flight and prefix-warm are advertised", async () => {
+    let warmCalls = 0;
+    const chatHeaders: http.IncomingHttpHeaders[] = [];
+
+    const mock = await listenMockServer((req, res) => {
+      if (req.method === "GET" && req.url === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "both-model",
+                cheepinfra: {
+                  status: "ready",
+                  protocol_version: "swarm/2",
+                  prefix_cache: {
+                    supports_single_flight: true,
+                    supports_prefix_warm: true,
+                  },
+                  swarm: { max_parallel_agents: 8 },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/prefix/warm") {
+        warmCalls += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ affinity_token: "should_not_be_used" }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        chatHeaders.push(req.headers);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && req.url?.startsWith("/v1/swarms/")) {
+        res.writeHead(204).end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      const client = new CheepInfraClient(
+        resolveConfig({ baseUrl: mock.url, autoLoad: false, warmThresholdBytes: 16 }),
+      );
+      await client.discoverModels();
+      const res = await client.runParallelSwarm({
+        model: "both-model",
+        sharedContext: "B".repeat(64),
+        tasks: [
+          { title: "T1", prompt: "p1" },
+          { title: "T2", prompt: "p2" },
+          { title: "T3", prompt: "p3" },
+          { title: "T4", prompt: "p4" },
+        ],
+      });
+      assert.equal(warmCalls, 0);
+      assert.equal(res.barrierMode, "coalesce");
+      assert.equal(chatHeaders.length, 4);
+      for (const h of chatHeaders) {
+        assert.equal(h["x-cheepinfra-prefix-barrier"], "coalesce");
+        assert.equal(h["x-cheepinfra-protocol"], "swarm/1");
+      }
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("Path B (explicit warm): calls /v1/prefix/warm when single-flight is false, caches 404 fallback, resets on forced discovery", async () => {
     let warmCalls = 0;
     let warmMode: "ok" | "404" = "ok";
     const chatHeaders: http.IncomingHttpHeaders[] = [];
@@ -1087,7 +1174,7 @@ describe("swarm/1 wire protocol", () => {
                   protocol_version: "swarm/1",
                   prefix_cache: {
                     supports_prefix_warm: true,
-                    supports_single_flight: true,
+                    supports_single_flight: false,
                   },
                   swarm: { max_parallel_agents: 8 },
                 },
@@ -1160,7 +1247,7 @@ describe("swarm/1 wire protocol", () => {
         assert.equal(h["x-cheepinfra-affinity-token"], "aff_warm_123");
       }
 
-      // 2. 404 disables prefix/warm and falls back to Path A (coalesce) without error
+      // 2. 404 disables prefix/warm and falls back to Path C (none) without error
       warmMode = "404";
       warmCalls = 0;
       chatHeaders.length = 0;
@@ -1170,7 +1257,7 @@ describe("swarm/1 wire protocol", () => {
         tasks,
       });
       assert.equal(warmCalls, 1);
-      assert.equal(r2.barrierMode, "coalesce");
+      assert.equal(r2.barrierMode, "none");
       assert.ok(r2.results.every((r) => r.status === "ok"));
 
       // 3. Subsequent run skips /v1/prefix/warm entirely (cached unsupported flag)
@@ -1180,7 +1267,18 @@ describe("swarm/1 wire protocol", () => {
         tasks,
       });
       assert.equal(warmCalls, 1);
-      assert.equal(r3.barrierMode, "coalesce");
+      assert.equal(r3.barrierMode, "none");
+
+      // 4. Forced discoverModels resets unsupported latch so warm works again
+      warmMode = "ok";
+      await client.discoverModels({ force: true });
+      const r4 = await client.runParallelSwarm({
+        model: "warm-model",
+        sharedContext: longPrefix,
+        tasks,
+      });
+      assert.equal(warmCalls, 2);
+      assert.equal(r4.barrierMode, "warm");
     } finally {
       await mock.close();
     }
@@ -1294,13 +1392,110 @@ describe("swarm/1 wire protocol", () => {
     }
   });
 
-  it("completeSwarm fires on completion/cancel, auto-disables on 404, and sendExtensionHeaders=false suppresses x-cheepinfra-*", async () => {
+  it("Path C retries still stagger wave 2 when wave 1 failed with 429, then skip stagger on wave 3 once warm", async () => {
+    const waveArrivals: Array<{ wave: string; idx: string; at: number }> = [];
+    const mock = await listenMockServer((req, res) => {
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        const wave = String(req.headers["x-cheepinfra-wave-id"] ?? "");
+        const idx = String(req.headers["x-cheepinfra-agent-index"] ?? "");
+        waveArrivals.push({ wave, idx, at: Date.now() });
+
+        if (wave === "w_1") {
+          res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "0.02" });
+          res.end(JSON.stringify({ error: "saturated" }));
+          return;
+        }
+
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (wave === "w_2" && idx === "1/4") {
+          setTimeout(() => {
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "lead" } }] })}\n\n`);
+            res.write("data: [DONE]\n\n");
+            res.end();
+          }, 45);
+          return;
+        }
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "follow" } }] })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      const client = new CheepInfraClient(
+        resolveConfig({
+          baseUrl: mock.url,
+          autoLoad: false,
+          leaderStaggerCapMs: 500,
+          retryBaseDelayMs: 10,
+          retryMaxDelayMs: 50,
+        }),
+      );
+      const res = await client.runParallelSwarm({
+        model: "vanilla-retry",
+        sharedContext: "SHARED_RETRY_PREFIX",
+        tasks: [
+          { id: "t1", title: "T1", prompt: "p1" },
+          { id: "t2", title: "T2", prompt: "p2" },
+          { id: "t3", title: "T3", prompt: "p3" },
+          { id: "t4", title: "T4", prompt: "p4" },
+        ],
+      });
+      assert.ok(res.results.every((r) => r.status === "ok"));
+      const w2 = waveArrivals.filter((a) => a.wave === "w_2");
+      assert.equal(w2.length, 2);
+      const w2Lead = w2.find((a) => a.idx === "1/4")!;
+      const w2Follow = w2.find((a) => a.idx !== "1/4")!;
+      assert.ok(
+        w2Follow.at - w2Lead.at >= 30,
+        `expected wave 2 stagger >= 30ms, got ${w2Follow.at - w2Lead.at}ms`,
+      );
+      const w3 = waveArrivals.filter((a) => a.wave === "w_3");
+      assert.equal(w3.length, 2);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("completeSwarm fires on completion/cancel, auto-disables on 404, and sendExtensionHeaders=false suppresses headers and extension endpoints", async () => {
     const completeCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let warmCalls = 0;
     let lastChatHeaders: http.IncomingHttpHeaders = {};
     let lastChatBody: Record<string, unknown> = {};
     let completeStatus = 200;
 
     const mock = await listenMockServer((req, res) => {
+      if (req.method === "GET" && req.url === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "m-ext",
+                cheepinfra: {
+                  status: "ready",
+                  protocol_version: "swarm/1",
+                  prefix_cache: {
+                    supports_single_flight: false,
+                    supports_prefix_warm: true,
+                  },
+                  swarm: { max_parallel_agents: 8, supports_swarm_release: true },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/prefix/warm") {
+        warmCalls += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ affinity_token: "aff_1" }));
+        return;
+      }
       if (req.method === "POST" && req.url?.startsWith("/v1/swarms/") && req.url.endsWith("/complete")) {
         let raw = "";
         req.on("data", (c) => (raw += c));
@@ -1356,19 +1551,33 @@ describe("swarm/1 wire protocol", () => {
       assert.equal(skippedFlag, false);
       assert.equal(completeCalls.length, 2);
 
-      // sendExtensionHeaders: false suppresses all x-cheepinfra-* headers while keeping prompt_cache_key
+      // sendExtensionHeaders: false suppresses all x-cheepinfra-* headers AND extension endpoints
+      completeCalls.length = 0;
+      warmCalls = 0;
       const noExtClient = new CheepInfraClient(
-        resolveConfig({ baseUrl: mock.url, autoLoad: false, sendExtensionHeaders: false }),
+        resolveConfig({
+          baseUrl: mock.url,
+          autoLoad: false,
+          sendExtensionHeaders: false,
+          warmThresholdBytes: 1,
+        }),
       );
+      await noExtClient.discoverModels();
       await noExtClient.runParallelSwarm({
-        model: "m1",
-        sharedContext: "PFX",
-        tasks: [{ title: "T1", prompt: "hi" }],
+        model: "m-ext",
+        sharedContext: "PFX_LONG_ENOUGH",
+        tasks: [
+          { title: "T1", prompt: "hi 1" },
+          { title: "T2", prompt: "hi 2" },
+        ],
       });
+      await new Promise((r) => setTimeout(r, 40));
       const ciHeaders = Object.keys(lastChatHeaders).filter((k) =>
         k.toLowerCase().startsWith("x-cheepinfra-"),
       );
       assert.deepEqual(ciHeaders, []);
+      assert.equal(warmCalls, 0);
+      assert.equal(completeCalls.length, 0);
       assert.match(String(lastChatBody.prompt_cache_key ?? ""), /^ci_pfx_[a-f0-9]{16}$/);
     } finally {
       await mock.close();
