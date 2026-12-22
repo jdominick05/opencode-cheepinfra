@@ -114,6 +114,8 @@ describe("Desktop GUI plugin (./gui-experimental, Contract 1.22)", () => {
     const commands = new Map<string, any>();
     const badgesHistory: any[][] = [];
     const rpcCalls: Array<{ rpcId: string; method: string; input: any }> = [];
+    let serverAutoBatch = false;
+    let failNextToggle = false;
     const toasts: Array<{ title: string; description?: string }> = [];
     const openedPanels: string[] = [];
     const serverEventSig = createSignal();
@@ -174,7 +176,7 @@ describe("Desktop GUI plugin (./gui-experimental, Contract 1.22)", () => {
                   json: {
                     providerId: "cheepinfra",
                     baseUrl: "https://api.cheepinfra.com/v1",
-                    experimentalAutoBatchTps: false,
+                    experimentalAutoBatchTps: serverAutoBatch,
                     experimentalAutoBatchObjective: "tasks_per_hour",
                     models: [
                       {
@@ -209,6 +211,10 @@ describe("Desktop GUI plugin (./gui-experimental, Contract 1.22)", () => {
                 };
               }
               if (method === "setExperimentalAutoBatchTps") {
+                if (failNextToggle) {
+                  return { ok: false, status: 500, error: "boom" };
+                }
+                serverAutoBatch = Boolean(input.enabled);
                 return {
                   ok: true,
                   status: 200,
@@ -452,5 +458,49 @@ describe("Desktop GUI plugin (./gui-experimental, Contract 1.22)", () => {
     // Command toggles panel
     commands.get("swarm-inspector").run();
     assert.deepEqual(openedPanels, ["swarm-inspector"]);
+
+    // Session scoping: swarm on ses_other does NOT leak into ses_1 banner or pill
+    serverEventSig.Fire({
+      type: "rpc.cheepinfra.swarm_update",
+      data: {
+        snapshot: {
+          runId: "run_other",
+          swarmId: "swm_other",
+          sessionId: "ses_other",
+          model: "model-alpha",
+          mode: "single_shot",
+          executionPath: "runParallelSwarm",
+          phase: "swarm",
+          completed: 1,
+          total: 4,
+          activeWorkers: 3,
+          requestedConcurrency: 4,
+          simultaneousWorkers: 3,
+          elapsedMs: 1000,
+          liveAggTokPerSec: 900,
+          isEstimatedTokPerSec: true,
+          cacheHitPct: 50,
+          workers: [],
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    });
+    assert.equal(banner.render(viewMock, { sessionId: "ses_1", draft: false }), null);
+    assert.doesNotMatch(pill.show({ sessionId: "ses_1", directory: "/repo" }).label, /Swarming 1\/4/);
+    const scopedPanelJson = JSON.stringify(
+      panels.get("swarm-inspector").render(viewMock, { sessionId: "ses_1" }),
+    );
+    assert.match(scopedPanelJson, /Other active sessions \(1\)/);
+
+    // Failed Auto-TPS toggle RPC rolls switch state back cleanly
+    failNextToggle = true;
+    const menuBeforeFail = pill.renderMenu(viewMock, { sessionId: "ses_1", directory: "/repo" });
+    const swBeforeFail = findSwitch(menuBeforeFail);
+    assert.equal(swBeforeFail.props.checked, true);
+    swBeforeFail.props.onChange({ checked: false });
+    await new Promise((r) => setTimeout(r, 20));
+    const menuAfterFail = pill.renderMenu(viewMock, { sessionId: "ses_1", directory: "/repo" });
+    const swAfterFail = findSwitch(menuAfterFail);
+    assert.equal(swAfterFail.props.checked, true, "failed toggle must roll back to previous value");
   });
 });

@@ -43,16 +43,10 @@ export function buildSwarmSystemGuidance(
   return lines.join("\n");
 }
 
-export function buildDelegationGuidance(models: NormalizedModel[]): string {
-  const ready = models.filter((m) => m.status === "ready");
-  const pool = ready.length > 0 ? ready : models;
-  const top = pool[0];
-  const modelNote = top
-    ? ` (\`${top.id}\`, up to ${top.swarm.maxParallelAgents} parallel workers)`
-    : "";
+export function buildDelegationGuidance(_models?: NormalizedModel[]): string {
   return [
     `[cheepinfra delegation hint]`,
-    `The \`@cheepinfra\` subagent${modelNote} is available for parallel codebase exploration, multi-file audits, architecture reviews, and bulk research.`,
+    `The \`@cheepinfra\` subagent is available for parallel codebase exploration, multi-file audits, architecture reviews, and bulk research.`,
     `Delegate independent read-only tracks to \`@cheepinfra\` when parallel fan-out saves time; it runs nested prefix-cached \`cheepinfra_swarm\` waves automatically.`,
   ].join("\n");
 }

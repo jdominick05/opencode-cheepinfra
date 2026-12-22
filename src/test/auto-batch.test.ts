@@ -269,8 +269,9 @@ describe("AutoBatchOptimizer", () => {
     assert.match(subPrompt, /cheepinfra_swarm/);
     assert.match(subPrompt, /B\*=8/);
 
-    const delegation = buildDelegationGuidance([model]);
-    assert.match(delegation, /@cheepinfra/);
-    assert.match(delegation, /test\/model-a/);
+    const delegationEmpty = buildDelegationGuidance([]);
+    const delegationWithModel = buildDelegationGuidance([model]);
+    assert.match(delegationWithModel, /@cheepinfra/);
+    assert.equal(delegationWithModel, delegationEmpty, "delegation hint must stay cache-stable across model changes");
   });
 });

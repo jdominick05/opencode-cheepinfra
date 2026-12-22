@@ -1859,6 +1859,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
       const cfg1 = JSON.parse(await readFile(cfgPath, "utf8")) as Record<string, any>;
       assert.equal(cfg1.experimental.subagent_depth, 2);
       assert.equal(cfg1.agents.cheepinfra.mode, "subagent");
+      assert.equal(cfg1.agents.cheepinfra.system, undefined, "init must not write static system prompt");
       assert.ok(Array.isArray(cfg1.agents.cheepinfra.permissions));
       assert.equal(cfg1.agents.cheepinfra.permissions[0].action, "read");
       assert.equal(cfg1.agents.cheepinfra.permissions[0].resource, "*");
@@ -1942,11 +1943,12 @@ describe("opencode-cheepinfra plugin & cli", () => {
     const plugin = createCheepInfraPlugin({ baseUrl });
     const cleanup = await plugin.setup(mockCtx);
     try {
-      // Agent transform bound discovered cheepinfra model + instructions
+      // Agent transform bound discovered cheepinfra model + single system prompt (instructions untouched)
       const boundAgent = agentDrafts.get("cheepinfra");
       assert.equal(String(boundAgent.model.providerID), "cheepinfra");
       assert.ok(boundAgent.model.id);
-      assert.match(boundAgent.instructions, /cheepinfra_swarm/);
+      assert.match(boundAgent.system, /cheepinfra_swarm/);
+      assert.equal(boundAgent.instructions, undefined);
 
       // Cross-provider delegation hook appends hint without touching tools or prompt_cache_key
       const crossHook = contextHooks.find((h) => !h.filter);
@@ -2000,6 +2002,138 @@ describe("opencode-cheepinfra plugin & cli", () => {
       );
     } finally {
       await (cleanup as () => Promise<void>)();
+    }
+  });
+
+  it("preserves explicit user cheepinfra/* model pin, custom system/instructions, and survives ctx.rpc.register rejection", async () => {
+    const pinnedAgent = {
+      id: "cheepinfra",
+      mode: "subagent",
+      model: { providerID: "cheepinfra", id: "google/gemma-4-26B-A4B-it" },
+      system: "Custom user system prompt",
+      instructions: "Custom user instructions",
+      permissions: [],
+    };
+    let transformFn: ((editor: any) => void) | undefined;
+    let providerRegistered = false;
+    let toolRegistered = false;
+    const contextHooks: Array<{ cb: (input: any) => Promise<void> | void; filter?: any }> = [];
+    const customServer = http.createServer((req, res) => {
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: "meta-models/Muse-Glimmer-1.5-30B", cheepinfra: { status: "ready" } },
+              { id: "google/gemma-4-26B-A4B-it", cheepinfra: { status: "ready" } },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(204).end();
+    });
+    await new Promise<void>((resolve) => customServer.listen(0, "127.0.0.1", resolve));
+    const customUrl = `http://127.0.0.1:${(customServer.address() as AddressInfo).port}/v1`;
+
+    try {
+      const mockCtx = {
+        location: { project: { id: "proj_pin" } },
+        options: { baseUrl: customUrl },
+        rpc: {
+          register: async () => {
+            throw new Error("duplicate rpc id");
+          },
+        },
+        agent: {
+          transform: async (cb: (editor: any) => void) => {
+            transformFn = cb;
+            cb({
+              get: () => pinnedAgent,
+              update: (_id: string, fn: (draft: any) => void) => fn(pinnedAgent),
+            });
+            return { dispose: async () => {} };
+          },
+          reload: async () => {},
+        },
+        provider: {
+          transform: async () => {
+            providerRegistered = true;
+            return { dispose: async () => {} };
+          },
+          reload: async () => {},
+        },
+        session: {
+          hook: async (name: string, cb: (input: any) => Promise<void> | void, filter?: any) => {
+            if (name === "context") contextHooks.push({ cb, filter });
+            return { dispose: async () => {} };
+          },
+          synthetic: async () => ({}),
+        },
+        tool: {
+          transform: async () => {
+            toolRegistered = true;
+            return { dispose: async () => {} };
+          },
+        },
+        command: { transform: async () => ({ dispose: async () => {} }) },
+        event: {
+          subscribe: () => {
+            let emitted = false;
+            return {
+              [Symbol.asyncIterator]: () => ({
+                next: async () => {
+                  if (!emitted) {
+                    emitted = true;
+                    return {
+                      value: {
+                        type: "session.created",
+                        data: { sessionID: "child_other", parentID: "parent_other" },
+                      },
+                      done: false,
+                    };
+                  }
+                  return { value: undefined, done: true };
+                },
+                return: async () => ({ value: undefined, done: true }),
+              }),
+            };
+          },
+        },
+      } as unknown as Plugin.Context;
+
+      const plugin = createCheepInfraPlugin({ baseUrl: customUrl });
+      const cleanup = await plugin.setup(mockCtx);
+      try {
+        // Provider and tools still registered despite ctx.rpc.register throwing
+        assert.equal(providerRegistered, true);
+        assert.equal(toolRegistered, true);
+        assert.ok(transformFn);
+
+        // User's explicit cheepinfra/* model pin, system, and instructions are ALL untouched
+        assert.equal(pinnedAgent.model.id, "google/gemma-4-26B-A4B-it");
+        assert.equal(pinnedAgent.system, "Custom user system prompt");
+        assert.equal(pinnedAgent.instructions, "Custom user instructions");
+
+        // Child session on another provider does not receive delegation hint
+        await new Promise((r) => setTimeout(r, 15));
+        const crossHook = contextHooks.find((h) => !h.filter);
+        assert.ok(crossHook);
+        const childInput = {
+          sessionID: "child_other",
+          model: { providerID: "anthropic", id: "claude-sonnet" },
+          system: [] as any[],
+          tools: {},
+          options: {},
+        };
+        await crossHook.cb(childInput);
+        assert.equal(childInput.system.length, 0);
+      } finally {
+        await (cleanup as () => Promise<void>)();
+      }
+    } finally {
+      customServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => customServer.close(() => resolve()));
     }
   });
 });

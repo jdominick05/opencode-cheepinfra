@@ -875,49 +875,55 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       // Best-effort startup discovery — never block/crash OpenCode startup when offline.
       await client.discoverModels().catch(() => []);
 
-      // 0. Register portable server <-> desktop RPC channel (guarded for older hosts)
+      // 0. Register portable server <-> desktop RPC channel (guarded for older hosts or duplicate hot-reload)
       if (typeof ctx.rpc?.register === "function") {
-        const rpcReg = await ctx.rpc.register(cheepinfraRpc, {
-          getStatus: async () => {
-            const models = client.getCachedModels();
-            const autoBatch = buildAutoBatchSummary();
-            return {
-              providerId: config.providerId,
-              baseUrl: config.baseUrl,
-              experimentalAutoBatchTps: client.isExperimentalAutoBatchTpsEnabled(),
-              experimentalAutoBatchObjective: config.experimentalAutoBatchObjective,
-              models: serializeModelsForRpc(models),
-              ...(autoBatch ? { autoBatch } : {}),
-              telemetry: telemetry.snapshot(models) as unknown as Record<string, unknown>,
+        try {
+          const rpcReg = await ctx.rpc.register(cheepinfraRpc, {
+            getStatus: async () => {
+              const models = client.getCachedModels();
+              const autoBatch = buildAutoBatchSummary();
+              return {
+                providerId: config.providerId,
+                baseUrl: config.baseUrl,
+                experimentalAutoBatchTps: client.isExperimentalAutoBatchTpsEnabled(),
+                experimentalAutoBatchObjective: config.experimentalAutoBatchObjective,
+                models: serializeModelsForRpc(models),
+                ...(autoBatch ? { autoBatch } : {}),
+                telemetry: telemetry.snapshot(models) as unknown as Record<string, unknown>,
+                activeSwarms: [...activeSwarms.values()],
+                recentSwarms: [...recentSwarms],
+              };
+            },
+            listActiveSwarms: async () => ({
               activeSwarms: [...activeSwarms.values()],
               recentSwarms: [...recentSwarms],
-            };
-          },
-          listActiveSwarms: async () => ({
-            activeSwarms: [...activeSwarms.values()],
-            recentSwarms: [...recentSwarms],
-          }),
-          setExperimentalAutoBatchTps: async (input) => {
-            const enabled = Boolean((input as { enabled?: unknown } | undefined)?.enabled);
-            client.setExperimentalAutoBatchTps(enabled);
-            if (typeof ctx.agent?.reload === "function") {
-              void ctx.agent.reload().catch(() => undefined);
-            }
-            const autoBatch = buildAutoBatchSummary();
-            emitTelemetryUpdate(true);
-            return {
-              enabled,
-              ...(autoBatch ? { autoBatch } : {}),
-            };
-          },
-        });
-        registrations.push(rpcReg);
-        rpcEmit = rpcReg.events as unknown as {
-          emit: (event: string, data: Record<string, unknown>) => Promise<void>;
-        };
+            }),
+            setExperimentalAutoBatchTps: async (input) => {
+              const enabled = Boolean((input as { enabled?: unknown } | undefined)?.enabled);
+              client.setExperimentalAutoBatchTps(enabled);
+              if (typeof ctx.agent?.reload === "function") {
+                void ctx.agent.reload().catch(() => undefined);
+              }
+              const autoBatch = buildAutoBatchSummary();
+              emitTelemetryUpdate(true);
+              return {
+                enabled,
+                ...(autoBatch ? { autoBatch } : {}),
+              };
+            },
+          });
+          registrations.push(rpcReg);
+          rpcEmit = rpcReg.events as unknown as {
+            emit: (event: string, data: Record<string, unknown>) => Promise<void>;
+          };
+        } catch {
+          rpcEmit = undefined;
+        }
       }
 
-      // 0b. Dynamically bind @cheepinfra subagent model & instructions (without clobbering user pins)
+      // 0b. Dynamically bind @cheepinfra subagent model & system prompt (without clobbering user pins or custom prompts)
+      let pluginManagedAgentModel: { providerID: string; id: string } | undefined;
+      let pluginManagedAgentSystem: string | undefined;
       if (typeof ctx.agent?.transform === "function") {
         registrations.push(
           await ctx.agent.transform((editor) => {
@@ -930,20 +936,30 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               autoBatchEnabled && target
                 ? client.getAutoBatchRecommendation(target.id)
                 : undefined;
+            const nextSystem = buildSubagentSystemPrompt(target, autoBatchRec);
             editor.update("cheepinfra", (draft) => {
               if (target) {
                 const pinnedModel = draft.model;
-                const shouldBindModel =
-                  !pinnedModel ||
-                  String(pinnedModel.providerID) === config.providerId && !config.defaultSubagentModel;
-                if (shouldBindModel) {
+                const isPluginManaged =
+                  pluginManagedAgentModel !== undefined &&
+                  pinnedModel !== undefined &&
+                  String(pinnedModel.providerID) === pluginManagedAgentModel.providerID &&
+                  String(pinnedModel.id) === pluginManagedAgentModel.id;
+                if (!pinnedModel || isPluginManaged) {
                   draft.model = {
                     providerID: Provider.ID.make(config.providerId),
                     id: Model.ID.make(target.id),
                   };
+                  pluginManagedAgentModel = {
+                    providerID: config.providerId,
+                    id: target.id,
+                  };
                 }
               }
-              draft.instructions = buildSubagentSystemPrompt(target, autoBatchRec);
+              if (!draft.system || draft.system === pluginManagedAgentSystem) {
+                draft.system = nextSystem;
+                pluginManagedAgentSystem = nextSystem;
+              }
             });
           }),
         );
@@ -1090,13 +1106,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         await ctx.session.hook("context", async (input) => {
           if (String(input.model.providerID) === config.providerId) return;
           if (!config.injectDelegationGuidance) return;
+          const sessionId = String(input.sessionID);
+          if (topology.getNode(sessionId)?.parentId) return;
           const alreadyInjected = input.system.some(
             (part) =>
               (part.metadata as Record<string, unknown> | undefined)?.source ===
               DELEGATION_GUIDANCE_META_KEY,
           );
           if (alreadyInjected) return;
-          const guidance = buildDelegationGuidance(client.getCachedModels());
+          const guidance = buildDelegationGuidance();
           input.system.push({
             type: "text",
             text: guidance,

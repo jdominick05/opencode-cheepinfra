@@ -47,6 +47,54 @@ export function createLiveWorkerTrackers(
   }));
 }
 
+export function resetLiveWorkerForRetry(tracker: LiveWorkerTracker | undefined): void {
+  if (!tracker) return;
+  tracker.state = "queued";
+  tracker.activeTool = undefined;
+  tracker.streamedChars = 0;
+  tracker.currentTurnExactTokens = undefined;
+  tracker.startedAtMs = undefined;
+  tracker.finishedAtMs = undefined;
+  tracker.error = undefined;
+}
+
+export interface LiveAutoBatchTracker {
+  target?: number;
+  reason?: AutoBatchReason;
+  objective?: AutoBatchObjective;
+  tasksPerHour?: number;
+  setAutoBatch(target?: number, reason?: AutoBatchReason): void;
+}
+
+export function createLiveAutoBatchTracker(initial?: {
+  targetBatchSize: number;
+  reason: AutoBatchReason;
+  objective: AutoBatchObjective;
+  bestObservedTasksPerHour?: number;
+}): LiveAutoBatchTracker {
+  const tracker: LiveAutoBatchTracker = {
+    ...(initial
+      ? {
+          target: initial.targetBatchSize,
+          reason: initial.reason,
+          objective: initial.objective,
+          ...(initial.bestObservedTasksPerHour !== undefined
+            ? { tasksPerHour: initial.bestObservedTasksPerHour }
+            : {}),
+        }
+      : {}),
+    setAutoBatch(target?: number, reason?: AutoBatchReason) {
+      if (target !== undefined) {
+        tracker.target = Math.max(1, Math.floor(target));
+      }
+      if (reason !== undefined) {
+        tracker.reason = reason;
+      }
+    },
+  };
+  return tracker;
+}
+
 export function buildLiveSwarmSnapshot(opts: {
   runId: string;
   swarmId: string;

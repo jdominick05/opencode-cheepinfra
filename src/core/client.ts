@@ -8,7 +8,9 @@ import { computePrefixCacheKey, createRunId, deduplicateTasks } from "./cache-ke
 import {
   LIVE_PROGRESS_TICK_MS,
   buildLiveSwarmSnapshot,
+  createLiveAutoBatchTracker,
   createLiveWorkerTrackers,
+  resetLiveWorkerForRetry,
 } from "./live-snapshot.js";
 import {
   SWARM_PROTOCOL_VERSION,
@@ -1092,6 +1094,7 @@ export class CheepInfraClient {
     const autoBatchRec = autoBatchEnabled
       ? this.getAutoBatchRecommendation(opts.model)
       : undefined;
+    const liveTracker = createLiveAutoBatchTracker(autoBatchRec);
     const hintedBatch =
       autoBatchRec?.targetBatchSize ??
       this.recommendedBatchByModel.get(opts.model) ??
@@ -1135,13 +1138,13 @@ export class CheepInfraClient {
         simultaneousWorkers: activeInflight,
         runStartMs,
         pricing: modelMeta?.pricing,
-        ...(autoBatchRec
+        ...(liveTracker.target !== undefined
           ? {
-              autoBatchTarget: autoBatchRec.targetBatchSize,
-              autoBatchReason: autoBatchRec.reason,
-              autoBatchObjective: autoBatchRec.objective,
-              ...(autoBatchRec.bestObservedTasksPerHour !== undefined
-                ? { autoBatchTasksPerHour: autoBatchRec.bestObservedTasksPerHour }
+              autoBatchTarget: liveTracker.target,
+              autoBatchReason: liveTracker.reason,
+              autoBatchObjective: liveTracker.objective,
+              ...(liveTracker.tasksPerHour !== undefined
+                ? { autoBatchTasksPerHour: liveTracker.tasksPerHour }
                 : {}),
             }
           : {}),
@@ -1764,7 +1767,11 @@ export class CheepInfraClient {
         }
 
         if (observedRecBatch !== undefined) {
+          const prevWaveSize = currentWaveSize;
           currentWaveSize = Math.max(1, Math.min(maxAgents, observedRecBatch));
+          if (autoBatchEnabled && currentWaveSize < prevWaveSize) {
+            liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+          }
         }
 
         const sawSaturationInWave = toRetry.some((r) => r.status === 429 || r.status === 503);
@@ -1813,6 +1820,9 @@ export class CheepInfraClient {
             if (steppedDown < currentWaveSize) {
               currentWaveSize = steppedDown;
               this.observeRecommendedBatch(opts.model, currentWaveSize);
+              if (autoBatchEnabled) {
+                liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+              }
             }
           }
 
@@ -1828,11 +1838,7 @@ export class CheepInfraClient {
           }
 
           const requeued = toRetry.map((item) => {
-            const tr = trackers[item.entry.originalIndex];
-            if (tr) {
-              tr.state = "queued";
-              tr.streamedChars = 0;
-            }
+            resetLiveWorkerForRetry(trackers[item.entry.originalIndex]);
             return {
               ...item.entry,
               attempts: item.entry.attempts + 1,
@@ -1947,11 +1953,11 @@ export class CheepInfraClient {
         ...(barrierMs !== undefined ? { barrierMs } : {}),
         ...(stragglerRatio !== undefined ? { stragglerRatio } : {}),
         ...(estimatedInputSavingsUsd !== undefined ? { estimatedInputSavingsUsd } : {}),
-        ...(autoBatchRec
+        ...(liveTracker.target !== undefined
           ? {
-              autoBatchTarget: autoBatchRec.targetBatchSize,
-              autoBatchReason: autoBatchRec.reason,
-              autoBatchObjective: autoBatchRec.objective,
+              autoBatchTarget: liveTracker.target,
+              autoBatchReason: liveTracker.reason,
+              autoBatchObjective: liveTracker.objective,
             }
           : {}),
         results,

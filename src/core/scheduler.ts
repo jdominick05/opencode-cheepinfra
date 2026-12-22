@@ -3,7 +3,9 @@ import { computeBranchKey, computeHierarchicalCacheKey, createRunId, deduplicate
 import {
   LIVE_PROGRESS_TICK_MS,
   buildLiveSwarmSnapshot,
+  createLiveAutoBatchTracker,
   createLiveWorkerTrackers,
+  resetLiveWorkerForRetry,
 } from "./live-snapshot.js";
 import {
   buildSwarmRequestHeaders,
@@ -601,6 +603,7 @@ export async function runMultiTurnSwarmWaves(
     autoBatchEnabled && deps.getAutoBatchRecommendation
       ? deps.getAutoBatchRecommendation(opts.model)
       : undefined;
+  const liveTracker = createLiveAutoBatchTracker(autoBatchRec);
   const hintedBatch =
     autoBatchRec?.targetBatchSize ??
     deps.getRecommendedBatch(opts.model) ??
@@ -642,13 +645,13 @@ export async function runMultiTurnSwarmWaves(
       simultaneousWorkers: activeInflight,
       runStartMs,
       pricing: modelMeta?.pricing,
-      ...(autoBatchRec
+      ...(liveTracker.target !== undefined
         ? {
-            autoBatchTarget: autoBatchRec.targetBatchSize,
-            autoBatchReason: autoBatchRec.reason,
-            autoBatchObjective: autoBatchRec.objective,
-            ...(autoBatchRec.bestObservedTasksPerHour !== undefined
-              ? { autoBatchTasksPerHour: autoBatchRec.bestObservedTasksPerHour }
+            autoBatchTarget: liveTracker.target,
+            autoBatchReason: liveTracker.reason,
+            autoBatchObjective: liveTracker.objective,
+            ...(liveTracker.tasksPerHour !== undefined
+              ? { autoBatchTasksPerHour: liveTracker.tasksPerHour }
               : {}),
           }
         : {}),
@@ -1399,7 +1402,11 @@ export async function runMultiTurnSwarmWaves(
         }
 
         if (observedRecBatch !== undefined) {
+          const prevWaveSize = currentWaveSize;
           currentWaveSize = Math.max(1, Math.min(maxAgents, observedRecBatch));
+          if (autoBatchEnabled && currentWaveSize < prevWaveSize) {
+            liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+          }
         }
 
         const sawSaturationInWave = toRetry.some((r) => r.status === 429 || r.status === 503);
@@ -1450,6 +1457,9 @@ export async function runMultiTurnSwarmWaves(
             if (steppedDown < currentWaveSize) {
               currentWaveSize = steppedDown;
               deps.observeRecommendedBatch(opts.model, currentWaveSize);
+              if (autoBatchEnabled) {
+                liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+              }
             }
           }
 
@@ -1464,22 +1474,23 @@ export async function runMultiTurnSwarmWaves(
             if (candidateDelay > delayMs) delayMs = candidateDelay;
           }
 
-          const requeued = toRetry.map((item) => ({
-            ...item.entry,
-            attempts: item.entry.attempts + 1,
-          }));
+          const requeued = toRetry.map((item) => {
+            resetLiveWorkerForRetry(trackers[item.entry.worker.originalIndex]);
+            return {
+              ...item.entry,
+              attempts: item.entry.attempts + 1,
+            };
+          });
           queue.unshift(...requeued);
 
-          opts.onProgress?.({
-            phase: "wave",
+          emitWaveProgress(
+            "wave",
             turn,
             waveId,
-            completed: getSettledCount(),
-            total: batchSize,
-            activeWorkers: activeCount,
-            batchSize: Math.min(queue.length, currentWaveSize),
-            message: `Backpressure detected: retrying ${requeued.length} worker(s) at B=${Math.min(queue.length, currentWaveSize)} after ${delayMs}ms…`,
-          });
+            activeCount,
+            Math.min(queue.length, currentWaveSize),
+            `Backpressure detected: retrying ${requeued.length} worker(s) at B=${Math.min(queue.length, currentWaveSize)} after ${delayMs}ms…`,
+          );
 
           try {
             await sleep(delayMs, masterController.signal);
@@ -1702,11 +1713,11 @@ export async function runMultiTurnSwarmWaves(
       ...(barrierMs !== undefined ? { barrierMs } : {}),
       ...(stragglerRatio !== undefined ? { stragglerRatio } : {}),
       ...(estimatedInputSavingsUsd !== undefined ? { estimatedInputSavingsUsd } : {}),
-      ...(autoBatchRec
+      ...(liveTracker.target !== undefined
         ? {
-            autoBatchTarget: autoBatchRec.targetBatchSize,
-            autoBatchReason: autoBatchRec.reason,
-            autoBatchObjective: autoBatchRec.objective,
+            autoBatchTarget: liveTracker.target,
+            autoBatchReason: liveTracker.reason,
+            autoBatchObjective: liveTracker.objective,
           }
         : {}),
       turnSummaries,

@@ -333,20 +333,57 @@ module.exports = plugin.defineWindow((ctx) => {
     if (list.length === 0) return null;
     if (sessionId) {
       for (let i = 0; i < list.length; i += 1) {
-        if (list[i].sessionId === sessionId) return list[i];
+        const swarm = list[i];
+        if (!swarm.sessionId || swarm.sessionId === sessionId) {
+          return swarm;
+        }
       }
+      return null;
     }
     return list[0];
   }
 
   /**
-   * @returns {SwarmSnapshot | null}
+   * @param {string=} sessionId
+   * @returns {SwarmSnapshot[]}
    */
-  function pickDisplaySwarm() {
+  function listOtherActiveSwarms(sessionId) {
+    if (!sessionId) return [];
+    const list = getActiveList();
+    const out = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const swarm = list[i];
+      if (swarm.sessionId && swarm.sessionId !== sessionId) {
+        out.push(swarm);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * @returns {{ swarm: SwarmSnapshot | null, others: SwarmSnapshot[] }}
+   */
+  function pickDisplaySwarmState() {
     const routed = Sessions.Routed();
-    const active = pickActiveSwarm(routed ? routed.id : undefined);
-    if (active) return active;
-    return state.recentSwarms.length > 0 ? state.recentSwarms[0] : null;
+    const routedId = routed ? routed.id : undefined;
+    const active = pickActiveSwarm(routedId);
+    const others = listOtherActiveSwarms(routedId);
+    if (active) {
+      return { swarm: active, others };
+    }
+    if (routedId) {
+      for (let i = 0; i < state.recentSwarms.length; i += 1) {
+        const rec = state.recentSwarms[i];
+        if (!rec.sessionId || rec.sessionId === routedId) {
+          return { swarm: rec, others };
+        }
+      }
+      return { swarm: null, others };
+    }
+    return {
+      swarm: state.recentSwarms.length > 0 ? state.recentSwarms[0] : null,
+      others,
+    };
   }
 
   function syncModelBadges() {
@@ -456,6 +493,7 @@ module.exports = plugin.defineWindow((ctx) => {
    * @param {boolean} enabled
    */
   async function toggleAutoBatch(enabled) {
+    const prev = state.experimentalAutoBatchTps;
     state.experimentalAutoBatchTps = enabled;
     changed.Fire();
     try {
@@ -468,9 +506,15 @@ module.exports = plugin.defineWindow((ctx) => {
           state.autoBatch = res.json.autoBatch;
         }
         changed.Fire();
+        return;
       }
+      state.experimentalAutoBatchTps = prev;
+      changed.Fire();
+      void hydrate();
     } catch (_err) {
-      // Keep UI responsive; next hydrate will reconcile.
+      state.experimentalAutoBatchTps = prev;
+      changed.Fire();
+      void hydrate();
     }
   }
 
@@ -763,7 +807,9 @@ module.exports = plugin.defineWindow((ctx) => {
     order: 40,
     render: (view) => {
       return view.Memo("swarm-inspector", changed.Version(), () => {
-        const swarm = pickDisplaySwarm();
+        const displayState = pickDisplaySwarmState();
+        const swarm = displayState.swarm;
+        const otherActive = displayState.others;
         const tel = state.telemetry;
         const autoBatch = state.autoBatch;
 
@@ -860,11 +906,52 @@ module.exports = plugin.defineWindow((ctx) => {
               },
               [
                 ui.text(
-                  "No active or recent swarm runs yet. Invoke cheepinfra_swarm or delegate to @cheepinfra.",
+                  "No active or recent swarm runs for this session yet. Invoke cheepinfra_swarm or delegate to @cheepinfra.",
                   { size: 12, color: "text-weak", wrap: true },
                 ),
               ],
             ),
+          );
+        }
+
+        if (otherActive.length > 0) {
+          const otherRows = otherActive.map((o) =>
+            ui.row(
+              {
+                key: "oa-" + o.runId,
+                w: "full",
+                justify: "between",
+                align: "center",
+                pad: 6,
+                radius: 6,
+                fill: "surface-1",
+                border: "border-weak",
+                borderWidth: 1,
+              },
+              [
+                ui.text(
+                  (o.sessionId ? o.sessionId + " · " : "") +
+                    String(o.completed) +
+                    "/" +
+                    String(o.total),
+                  { size: 11, color: "text-weak", truncate: true },
+                ),
+                ui.badge({
+                  text: formatTps(o.liveAggTokPerSec, o.isEstimatedTokPerSec),
+                  variant: "subtle",
+                  mono: true,
+                }),
+              ],
+            ),
+          );
+          sections.push(
+            ui.col({ w: "full", gap: 4 }, [
+              ui.text(
+                "Other active sessions (" + String(otherActive.length) + ")",
+                { size: 12, weight: "semibold", color: "text-weak" },
+              ),
+              ...otherRows,
+            ]),
           );
         }
 

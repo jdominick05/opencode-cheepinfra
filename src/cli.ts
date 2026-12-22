@@ -7,7 +7,6 @@ import { fileURLToPath } from "node:url";
 import {
   CheepInfraClient,
   SWARM_PROTOCOL_VERSION,
-  buildSubagentSystemPrompt,
   resolveConfig,
 } from "./core/index.js";
 
@@ -227,7 +226,6 @@ async function runInit(args: ParsedArgs, io: CliIo): Promise<number> {
     mode: "subagent",
     description:
       "Delegate parallel codebase exploration, multi-file audits, architecture reviews, and bulk research to cheepinfra. Automatically fans out nested parallel swarm waves with shared prefix caching.",
-    system: buildSubagentSystemPrompt(),
     permissions: [
       { action: "read", resource: "*", effect: "allow" },
       { action: "glob", resource: "*", effect: "allow" },

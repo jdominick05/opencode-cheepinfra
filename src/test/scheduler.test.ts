@@ -1135,4 +1135,73 @@ describe("CheepInfraClient.runSwarmWaves integration", () => {
       await server.close();
     }
   });
+
+  it("resets requeued wave workers to queued during backoff sleep and syncs autoBatchTarget on stepdown", async () => {
+    let attempts = 0;
+    const server = await listenMockServer(async (req, res) => {
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        attempts += 1;
+        if (attempts <= 2) {
+          res.writeHead(429, {
+            "Content-Type": "application/json",
+            "Retry-After": "0.02",
+            "x-cheepinfra-recommended-batch": "1",
+          });
+          res.end(JSON.stringify({ error: "busy" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(sseFrame({ choices: [{ delta: { content: "ok" } }] }));
+        res.write(sseFrame({ choices: [], usage: { prompt_tokens: 40, completion_tokens: 6 } }));
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(204).end();
+    });
+
+    try {
+      const backoffSnapshots: Array<{ state?: string; est?: number; autoBatchTarget?: number; autoBatchReason?: string }> = [];
+      const client = new CheepInfraClient(
+        resolveConfig(
+          {
+            baseUrl: server.url,
+            autoLoad: false,
+            maxRetries: 2,
+            retryBaseDelayMs: 20,
+            experimentalAutoBatchTps: true,
+          },
+          {},
+        ),
+      );
+      const res = await client.runSwarmWaves({
+        model: "stepdown-model",
+        tools: SAMPLE_TOOLS,
+        tasks: [
+          { id: "q1", title: "Q1", prompt: "one" },
+          { id: "q2", title: "Q2", prompt: "two" },
+        ],
+        executeTool: async () => "unused",
+        onProgress: (p) => {
+          if (p.message.includes("Backpressure detected")) {
+            backoffSnapshots.push({
+              state: p.snapshot?.workers[0]?.state,
+              est: p.snapshot?.workers[0]?.estimatedTokens,
+              autoBatchTarget: p.snapshot?.autoBatchTarget,
+              autoBatchReason: p.snapshot?.autoBatchReason,
+            });
+          }
+        },
+      });
+
+      assert.ok(backoffSnapshots.length >= 1, "Expected backpressure snapshot");
+      assert.equal(backoffSnapshots[0].state, "queued");
+      assert.equal(backoffSnapshots[0].est, 0);
+      assert.equal(backoffSnapshots[0].autoBatchTarget, 1);
+      assert.equal(backoffSnapshots[0].autoBatchReason, "backpressure_stepdown");
+      assert.equal(res.autoBatchTarget, 1);
+      assert.equal(res.autoBatchReason, "backpressure_stepdown");
+    } finally {
+      await server.close();
+    }
+  });
 });
