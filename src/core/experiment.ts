@@ -60,7 +60,7 @@ export interface ResearchExperimentConfig {
   adaptiveBatching?: boolean;
   cacheControls?: Partial<ExperimentCacheControls>;
   fixedModel?: string;
-  reasoningEffort?: ReasoningEffortLevel;
+  reasoningEffort?: ReasoningEffortLevel | (string & {});
   strictReasoningEffort?: boolean;
   titleHelperPolicy?: TitleHelperPolicy;
   titleHelperMaxTokens?: number;
@@ -143,7 +143,7 @@ export interface NormalizedExperimentConfig {
   readonly adaptiveBatching: boolean;
   readonly cacheControls: Readonly<ExperimentCacheControls>;
   readonly fixedModel?: string;
-  readonly reasoningEffort?: ReasoningEffortLevel;
+  readonly reasoningEffort?: ReasoningEffortLevel | (string & {});
   readonly strictReasoningEffort?: boolean;
   readonly titleHelperPolicy: TitleHelperPolicy;
   readonly titleHelperMaxTokens?: number;
@@ -167,7 +167,7 @@ export interface NormalizedExperimentConfig {
 export interface ExperimentConfigSnapshot {
   readonly experimentId: string;
   readonly treatmentId: TreatmentId | null;
-  readonly reasoningEffort: ReasoningEffortLevel | null;
+  readonly reasoningEffort: (ReasoningEffortLevel | (string & {})) | null;
   readonly titleHelperPolicy: TitleHelperPolicy;
   readonly titleHelperMaxTokens: number | null;
   readonly config: NormalizedExperimentConfig;
@@ -473,7 +473,7 @@ export function createExperimentSnapshot(
   const fixedModel = cleanString(raw.fixedModel);
   const strictReasoningEffort = raw.strictReasoningEffort === true;
   const rawEffortStr = cleanString(raw.reasoningEffort)?.toLowerCase();
-  let reasoningEffort: ReasoningEffortLevel | undefined;
+  let reasoningEffort: (ReasoningEffortLevel | (string & {})) | undefined;
   if (strictReasoningEffort) {
     if (!rawEffortStr || !VALID_EFFORT_SET.has(rawEffortStr)) {
       throw new Error(
@@ -482,12 +482,17 @@ export function createExperimentSnapshot(
     }
     reasoningEffort = rawEffortStr as ReasoningEffortLevel;
   } else if (rawEffortStr !== undefined) {
+    reasoningEffort = rawEffortStr;
     if (!VALID_EFFORT_SET.has(rawEffortStr)) {
-      throw new Error(
-        `Invalid reasoningEffort "${rawEffortStr}": expected one of ${VALID_REASONING_EFFORT_LEVELS.join(", ")}.`,
-      );
+      initialFallbacks.push({
+        tsIso: createdAt,
+        elapsedMs: 0,
+        kind: "non_standard_reasoning_effort",
+        detail: `reasoningEffort="${rawEffortStr}" is outside canonical levels (${VALID_REASONING_EFFORT_LEVELS.join(", ")}); passed through because strictReasoningEffort is false.`,
+        from: rawEffortStr,
+        to: rawEffortStr,
+      });
     }
-    reasoningEffort = rawEffortStr as ReasoningEffortLevel;
   }
 
   let titleHelperPolicy: TitleHelperPolicy = "default";

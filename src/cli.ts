@@ -117,7 +117,7 @@ function helpText(): string {
     "  opencode-cheepinfra init [--base-url <url>] [--api-key-env <ENV>] [--experimental-auto-batch-tps] [--config <path> | --global] [--dry-run]",
     "  opencode-cheepinfra doctor [--base-url <url>] [--api-key-env <ENV>]",
     "  opencode-cheepinfra experiment run --config <path> [--out-dir <dir>] [--base-url <url>] [--api-key <key>]",
-    "  opencode-cheepinfra experiment multiplex --spec <file> [--out-dir <dir>] [--base-url <url>]",
+    "  opencode-cheepinfra experiment multiplex --spec <file> [--out-dir <dir>] [--base-url <url>] [--api-key-env <ENV>]",
     "  opencode-cheepinfra experiment validate --receipt <path> [--events <path>]",
     "  opencode-cheepinfra --help | --version",
     "",
@@ -414,6 +414,30 @@ async function runExperimentMultiplex(args: ParsedArgs, io: CliIo): Promise<numb
     io.stderr("Error: multiplex spec JSON must contain an `equalCapacityArm` field.\n");
     return 1;
   }
+  const hasBaseExp =
+    spec.baseSpec &&
+    typeof spec.baseSpec === "object" &&
+    spec.baseSpec.experiment &&
+    typeof spec.baseSpec.experiment === "object" &&
+    !Array.isArray(spec.baseSpec.experiment);
+  const allCustomersHaveExp =
+    Array.isArray(spec.customers) &&
+    spec.customers.length > 0 &&
+    spec.customers.every(
+      (c) =>
+        (c.spec &&
+          typeof c.spec === "object" &&
+          c.spec.experiment &&
+          typeof c.spec.experiment === "object" &&
+          !Array.isArray(c.spec.experiment)) ||
+        hasBaseExp,
+    );
+  if (!hasBaseExp && !allCustomersHaveExp) {
+    io.stderr(
+      "Error: multiplex spec JSON must provide an `experiment` object in `baseSpec` or every customer spec.\n",
+    );
+    return 1;
+  }
   const baseConfig: Record<string, unknown> = {
     ...(spec.baseConfig ?? {}),
     ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
@@ -421,6 +445,7 @@ async function runExperimentMultiplex(args: ParsedArgs, io: CliIo): Promise<numb
   };
   const output = await runEqualCapacityMultiplex({
     ...spec,
+    ...(args.apiKeyEnv ? { apiKeyEnv: args.apiKeyEnv } : {}),
     baseConfig,
     env: io.env,
     pluginVersion: VERSION,

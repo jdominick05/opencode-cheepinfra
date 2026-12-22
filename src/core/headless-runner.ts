@@ -357,13 +357,9 @@ export class HeadlessExperimentRunner {
       const delegationStripped =
         treatment === "single_agent" || snapshot.config.delegationEnabled === false;
       runRecorder.recordPluginHookAudit({
-        providerIdMatched: true,
-        systemGuidanceInjected: delegationStripped
-          ? false
-          : Boolean(effectiveConfig.injectSystemGuidance),
-        registeredTools: delegationStripped
-          ? bridgedToolNames
-          : ["cheepinfra_swarm", ...bridgedToolNames],
+        providerIdMatched: false,
+        systemGuidanceInjected: false,
+        registeredTools: bridgedToolNames,
         delegationToolsStripped: delegationStripped,
       });
 
@@ -806,6 +802,11 @@ export async function runEqualCapacityMultiplex(
         `Multiplex customer ${i + 1} is missing a run spec (provide customer.spec or baseSpec).`,
       );
     }
+    if (!baseSpec.experiment || typeof baseSpec.experiment !== "object" || Array.isArray(baseSpec.experiment)) {
+      throw new Error(
+        `Multiplex customer ${i + 1} is missing a valid \`experiment\` object in its run spec.`,
+      );
+    }
     const tenantId = (customer.tenantId ?? `${cohortId}_c${i + 1}`).trim();
     if (!tenantId) {
       throw new Error(`Multiplex customer ${i + 1} resolved to an empty tenantId.`);
@@ -817,7 +818,12 @@ export async function runEqualCapacityMultiplex(
     }
     seenTenants.add(tenantId);
 
-    const envName = (customer.apiKeyEnv ?? spec.apiKeyEnv ?? "CHEEPINFRA_API_KEY").trim();
+    const envName = (
+      customer.apiKeyEnv ??
+      spec.apiKeyEnv ??
+      spec.baseConfig?.apiKeyEnv ??
+      "CHEEPINFRA_API_KEY"
+    ).trim();
     const envSource = spec.env ?? process.env;
     const apiKey = envSource[envName];
 
@@ -842,6 +848,9 @@ export async function runEqualCapacityMultiplex(
       fixedGlobalConcurrencyCap: agentsPerCustomer,
       adaptiveBatching: false,
     };
+
+    // Pre-validate every customer's experiment config before launching any runner.
+    createExperimentSnapshot(mergedExperiment);
 
     const runner = new HeadlessExperimentRunner({
       config: {

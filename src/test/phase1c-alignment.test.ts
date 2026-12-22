@@ -403,6 +403,27 @@ describe("v0.6.1 Phase 1C research protocol alignment", () => {
         }),
       /strictReasoningEffort/,
     );
+    // Non-strict mode preserves v0.6.0 backward compatibility for non-standard effort strings
+    const minimalSnap = createExperimentSnapshot({
+      assignedTreatment: "flat_swarm",
+      strictReasoningEffort: false,
+      reasoningEffort: "minimal",
+    });
+    assert.equal(minimalSnap.reasoningEffort, "minimal");
+    assert.equal(minimalSnap.config.reasoningEffort, "minimal");
+    assert.ok(
+      minimalSnap.initialFallbacks.some((f) => f.kind === "non_standard_reasoning_effort"),
+      "Non-standard effort under non-strict mode should record a non-fatal fallback notice",
+    );
+    assert.throws(
+      () =>
+        createExperimentSnapshot({
+          assignedTreatment: "flat_swarm",
+          strictReasoningEffort: true,
+          reasoningEffort: "minimal",
+        }),
+      /strictReasoningEffort/,
+    );
 
     // 2. Fail closed in client dispatch when strictReasoningEffort is true without effort
     const mock = await startMockServer();
@@ -650,7 +671,7 @@ describe("v0.6.1 Phase 1C research protocol alignment", () => {
         }
       }
 
-      // Headless T0 vs T2 audit verification
+      // Headless T0 vs T2 audit verification — honest zero fabricated plugin hook activations
       const runner = createHeadlessExperimentRunner({
         config: { baseUrl: mock.baseUrl, autoLoad: false },
       });
@@ -659,12 +680,10 @@ describe("v0.6.1 Phase 1C research protocol alignment", () => {
         model: "model-alpha",
         tasks: [{ id: "s1", title: "Solo", prompt: "solo" }],
       });
-      assert.equal(hT0.receipt.measured.pluginHookAudit?.delegationToolsStripped, true);
+      assert.equal(hT0.receipt.measured.pluginHookAudit?.providerIdMatched, false);
       assert.equal(hT0.receipt.measured.pluginHookAudit?.systemGuidanceInjected, false);
-      assert.equal(
-        hT0.receipt.measured.pluginHookAudit?.registeredTools.includes("cheepinfra_swarm"),
-        false,
-      );
+      assert.equal(hT0.receipt.measured.pluginHookAudit?.delegationToolsStripped, true);
+      assert.deepEqual(hT0.receipt.measured.pluginHookAudit?.registeredTools, []);
 
       const hT2 = await runner.run({
         experiment: createTreatmentConfig("T2", {
@@ -677,12 +696,10 @@ describe("v0.6.1 Phase 1C research protocol alignment", () => {
           { id: "p2", title: "P2", prompt: "two" },
         ],
       });
+      assert.equal(hT2.receipt.measured.pluginHookAudit?.providerIdMatched, false);
+      assert.equal(hT2.receipt.measured.pluginHookAudit?.systemGuidanceInjected, false);
       assert.equal(hT2.receipt.measured.pluginHookAudit?.delegationToolsStripped, false);
-      assert.equal(hT2.receipt.measured.pluginHookAudit?.systemGuidanceInjected, true);
-      assert.equal(
-        hT2.receipt.measured.pluginHookAudit?.registeredTools.includes("cheepinfra_swarm"),
-        true,
-      );
+      assert.deepEqual(hT2.receipt.measured.pluginHookAudit?.registeredTools, []);
       assert.equal(hT2.receipt.measured.pluginHookAudit?.firstTurnPromptTokens, 400);
     } finally {
       await mock.close();
@@ -993,7 +1010,9 @@ describe("v0.6.1 Phase 1C research protocol alignment", () => {
         /Duplicate tenantId/,
       );
 
-      // 4x2 via CLI `experiment multiplex --spec <file> --out-dir <dir>`
+      // 4x2 via CLI `experiment multiplex --spec <file> --out-dir <dir> --api-key-env CUSTOM_KEY`
+      mock.resetMetrics();
+      const customSecret = "sk-test-custom-env-token-77777";
       const specPath = path.join(tmpDir, "mux-4x2.json");
       const outDir = path.join(tmpDir, "out-4x2");
       await writeFile(
@@ -1021,7 +1040,18 @@ describe("v0.6.1 Phase 1C research protocol alignment", () => {
       let stdout = "";
       let stderr = "";
       const code = await runCli(
-        ["experiment", "multiplex", "--spec", specPath, "--out-dir", outDir, "--base-url", mock.baseUrl],
+        [
+          "experiment",
+          "multiplex",
+          "--spec",
+          specPath,
+          "--out-dir",
+          outDir,
+          "--base-url",
+          mock.baseUrl,
+          "--api-key-env",
+          "CUSTOM_KEY",
+        ],
         {
           stdout: (t) => {
             stdout += t;
@@ -1029,17 +1059,22 @@ describe("v0.6.1 Phase 1C research protocol alignment", () => {
           stderr: (t) => {
             stderr += t;
           },
-          env: { CHEEPINFRA_API_KEY: secretA },
+          env: { CUSTOM_KEY: customSecret },
         },
       );
       assert.equal(code, 0, `CLI multiplex failed: ${stderr}`);
+      assert.ok(
+        mock.captured.length >= 8 &&
+          mock.captured.every((req) => req.headers.authorization === `Bearer ${customSecret}`),
+        "Every CLI multiplex request must forward Authorization header from --api-key-env CUSTOM_KEY",
+      );
       const cliSummary = JSON.parse(stdout) as {
         cohortId: string;
         equalCapacityArm: string;
         customerCount: number;
         agentsPerCustomer: number;
         concurrencyBudgetScope: string;
-        exported: { manifestPath: string };
+        exported: { manifestPath: string; customers: Array<{ receiptPath: string; eventsPath: string }> };
       };
       assert.equal(cliSummary.cohortId, "cohort_4x2_cli");
       assert.equal(cliSummary.equalCapacityArm, "4x2");
@@ -1048,10 +1083,80 @@ describe("v0.6.1 Phase 1C research protocol alignment", () => {
       assert.equal(cliSummary.concurrencyBudgetScope, "plugin_instance_only");
 
       const manifestRaw = await readFile(cliSummary.exported.manifestPath, "utf8");
-      assert.equal(manifestRaw.includes(secretA), false, "Cohort manifest must never contain API keys");
+      assert.equal(manifestRaw.includes(customSecret), false, "Cohort manifest must never contain API keys");
+      for (const custExp of cliSummary.exported.customers) {
+        const rcRaw = await readFile(custExp.receiptPath, "utf8");
+        const evRaw = await readFile(custExp.eventsPath, "utf8");
+        assert.equal(rcRaw.includes(customSecret), false, "Customer receipt must never contain API keys");
+        assert.equal(evRaw.includes(customSecret), false, "Customer events must never contain API keys");
+      }
       const manifest = JSON.parse(manifestRaw) as { customers: Array<{ tenantId: string }> };
       assert.equal(manifest.customers.length, 4);
       assert.equal(new Set(manifest.customers.map((c) => c.tenantId)).size, 4);
+
+      // Pre-launch validation: missing experiment or invalid customer config fails BEFORE any HTTP call
+      mock.resetMetrics();
+      await assert.rejects(
+        () =>
+          runEqualCapacityMultiplex({
+            cohortId: "cohort_missing_exp",
+            equalCapacityArm: "2x4",
+            baseConfig: { baseUrl: mock.baseUrl, autoLoad: false },
+            baseSpec: {
+              model: "model-alpha",
+              tasks: [{ id: "m1", title: "M1", prompt: "x" }],
+            } as any,
+          }),
+        /missing a valid `experiment` object/,
+      );
+      assert.equal(mock.captured.length, 0, "Missing experiment must send zero HTTP requests");
+
+      await assert.rejects(
+        () =>
+          runEqualCapacityMultiplex({
+            cohortId: "cohort_invalid_c2",
+            equalCapacityArm: "2x4",
+            baseConfig: { baseUrl: mock.baseUrl, autoLoad: false },
+            customers: [
+              { tenantId: "good_c1" },
+              {
+                tenantId: "bad_c2",
+                experiment: { strictReasoningEffort: true, reasoningEffort: undefined },
+              },
+            ],
+            baseSpec: {
+              experiment: createTreatmentConfig("T2", {
+                fixedGlobalConcurrencyCap: 4,
+                reasoningEffort: "medium",
+              }),
+              model: "model-alpha",
+              tasks: [{ id: "m1", title: "M1", prompt: "x" }],
+            },
+          }),
+        /strictReasoningEffort/,
+      );
+      assert.equal(mock.captured.length, 0, "Invalid customer #2 must abort BEFORE launching customer #1");
+
+      // CLI missing experiment error
+      const badSpecPath = path.join(tmpDir, "bad-mux.json");
+      await writeFile(
+        badSpecPath,
+        JSON.stringify({
+          equalCapacityArm: "2x4",
+          baseSpec: { model: "model-alpha", tasks: [{ id: "x", title: "X", prompt: "x" }] },
+        }),
+        "utf8",
+      );
+      let badStderr = "";
+      const badCode = await runCli(["experiment", "multiplex", "--spec", badSpecPath], {
+        stdout: () => {},
+        stderr: (t) => {
+          badStderr += t;
+        },
+        env: {},
+      });
+      assert.equal(badCode, 1);
+      assert.match(badStderr, /experiment/);
     } finally {
       await mock.close();
       await rm(tmpDir, { recursive: true, force: true });
