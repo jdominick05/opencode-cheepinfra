@@ -268,6 +268,7 @@ function round2(value: number): number {
 }
 
 export type PrefixProvenance =
+  | "tokenized_lcp_page_aligned"
   | "measured_server_aligned"
   | "configured_tokens"
   | "estimated_byte_ratio"
@@ -280,6 +281,11 @@ export interface GeneralizedPrefixCeiling {
   totalCachedTokens: number;
   sharedPrefixTokens: number | null;
   sharedPrefixProvenance: PrefixProvenance;
+  lcpTokens: number | null;
+  pageSizeTokens: number;
+  slidingWindowTokens: number;
+  alignedReusableTokens: number | null;
+  unalignedTailTokens: number | null;
   actualCacheHitPct: number | null;
   theoreticalMaxCacheHitPct: number | null;
   identicalPromptCeilingPct: number | null;
@@ -289,6 +295,9 @@ export interface GeneralizedPrefixCeiling {
 export interface ComputeGeneralizedPrefixCeilingOptions {
   workerPromptTokens: number[];
   workerCachedTokens: number[];
+  lcpTokens?: number;
+  pageSizeTokens?: number;
+  slidingWindowTokens?: number;
   measuredAlignedTokens?: number[];
   configuredSharedPrefixTokens?: number;
   prefixByteRatios?: number[];
@@ -300,15 +309,29 @@ export interface ComputeGeneralizedPrefixCeilingOptions {
  *   H_max = ((N - 1) * S) / sum(P_i) * 100
  *
  * where `S` is determined with explicit provenance precedence:
- *   1. `measured_server_aligned` — backend-reported aligned prefix tokens
- *   2. `configured_tokens` — explicitly configured shared prefix token count
- *   3. `estimated_byte_ratio` — derived from prefix/total byte ratios
- *   4. `identical_prompt_assumed` — fallback `S = min(P_i)`, recovering `(N-1)/N`
+ *   1. `tokenized_lcp_page_aligned` — independent tokenized LCP floored to KV page boundaries
+ *   2. `measured_server_aligned` — backend-reported aligned prefix tokens
+ *   3. `configured_tokens` — explicitly configured shared prefix token count
+ *   4. `estimated_byte_ratio` — derived from prefix/total byte ratios
+ *   5. `identical_prompt_assumed` — fallback `S = min(P_i)`, recovering `(N-1)/N`
  *      identically when all workers share equal prompt lengths.
  */
 export function computeGeneralizedPrefixCeiling(
   opts: ComputeGeneralizedPrefixCeilingOptions,
 ): GeneralizedPrefixCeiling {
+  const pageSizeTokens =
+    typeof opts.pageSizeTokens === "number" &&
+    Number.isFinite(opts.pageSizeTokens) &&
+    opts.pageSizeTokens >= 1
+      ? Math.floor(opts.pageSizeTokens)
+      : 128;
+  const slidingWindowTokens =
+    typeof opts.slidingWindowTokens === "number" &&
+    Number.isFinite(opts.slidingWindowTokens) &&
+    opts.slidingWindowTokens >= 1
+      ? Math.floor(opts.slidingWindowTokens)
+      : 2048;
+
   const prompts = opts.workerPromptTokens
     .filter((v) => typeof v === "number" && Number.isFinite(v) && v >= 0)
     .map((v) => Math.floor(v));
@@ -333,6 +356,11 @@ export function computeGeneralizedPrefixCeiling(
       totalCachedTokens,
       sharedPrefixTokens: null,
       sharedPrefixProvenance: "unavailable",
+      lcpTokens: null,
+      pageSizeTokens,
+      slidingWindowTokens,
+      alignedReusableTokens: null,
+      unalignedTailTokens: null,
       actualCacheHitPct,
       theoreticalMaxCacheHitPct: null,
       identicalPromptCeilingPct: null,
@@ -345,13 +373,30 @@ export function computeGeneralizedPrefixCeiling(
 
   let sharedPrefixTokens: number | null = null;
   let sharedPrefixProvenance: PrefixProvenance = "unavailable";
+  let lcpTokens: number | null = null;
+  let alignedReusableTokens: number | null = null;
+  let unalignedTailTokens: number | null = null;
 
   const measured = (opts.measuredAlignedTokens ?? []).filter(
     (v) => typeof v === "number" && Number.isFinite(v) && v > 0,
   );
-  if (measured.length > 0) {
+
+  if (
+    typeof opts.lcpTokens === "number" &&
+    Number.isFinite(opts.lcpTokens) &&
+    opts.lcpTokens >= 0
+  ) {
+    const clampedLcp = Math.min(minPrompt, Math.floor(opts.lcpTokens));
+    lcpTokens = clampedLcp;
+    alignedReusableTokens = Math.floor(clampedLcp / pageSizeTokens) * pageSizeTokens;
+    unalignedTailTokens = Math.max(0, clampedLcp - alignedReusableTokens);
+    sharedPrefixTokens = alignedReusableTokens;
+    sharedPrefixProvenance = "tokenized_lcp_page_aligned";
+  } else if (measured.length > 0) {
     const meanAligned = measured.reduce((a, b) => a + b, 0) / measured.length;
     sharedPrefixTokens = Math.min(minPrompt, Math.round(meanAligned));
+    alignedReusableTokens = Math.floor(sharedPrefixTokens / pageSizeTokens) * pageSizeTokens;
+    unalignedTailTokens = Math.max(0, sharedPrefixTokens - alignedReusableTokens);
     sharedPrefixProvenance = "measured_server_aligned";
   } else if (
     typeof opts.configuredSharedPrefixTokens === "number" &&
@@ -395,6 +440,11 @@ export function computeGeneralizedPrefixCeiling(
     totalCachedTokens,
     sharedPrefixTokens,
     sharedPrefixProvenance,
+    lcpTokens,
+    pageSizeTokens,
+    slidingWindowTokens,
+    alignedReusableTokens,
+    unalignedTailTokens,
     actualCacheHitPct,
     theoreticalMaxCacheHitPct,
     identicalPromptCeilingPct,
@@ -417,6 +467,9 @@ export function computePrefixAmortization(input: {
   firstWaveWorkerCount: number;
   workerPromptTokens?: number[];
   workerCachedTokens?: number[];
+  lcpTokens?: number;
+  pageSizeTokens?: number;
+  slidingWindowTokens?: number;
   measuredAlignedTokens?: number[];
   configuredSharedPrefixTokens?: number;
   prefixByteRatios?: number[];
@@ -436,6 +489,9 @@ export function computePrefixAmortization(input: {
     const ceiling = computeGeneralizedPrefixCeiling({
       workerPromptTokens: input.workerPromptTokens!,
       workerCachedTokens: input.workerCachedTokens!,
+      lcpTokens: input.lcpTokens,
+      pageSizeTokens: input.pageSizeTokens,
+      slidingWindowTokens: input.slidingWindowTokens,
       measuredAlignedTokens: input.measuredAlignedTokens,
       configuredSharedPrefixTokens: input.configuredSharedPrefixTokens,
       prefixByteRatios: input.prefixByteRatios,

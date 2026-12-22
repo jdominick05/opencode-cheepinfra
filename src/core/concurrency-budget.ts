@@ -21,6 +21,12 @@ export interface BudgetTransitionEvent {
   tsMs: number;
   currentActive: number;
   currentQueued: number;
+  leaseId?: number;
+  agentId?: string;
+  parentAgentId?: string;
+  rootSessionId?: string;
+  depth?: number;
+  sessionId?: string;
   modelId?: string;
   role?: SwarmRole;
   priority?: number;
@@ -38,11 +44,16 @@ export interface ConcurrencyAcquireOptions {
   swarmRemaining?: number;
   sessionId?: string;
   swarmId?: string;
+  agentId?: string;
+  parentAgentId?: string;
+  rootSessionId?: string;
+  depth?: number;
   signal?: AbortSignal;
   leaseTimeoutMs?: number;
 }
 
 export interface ConcurrencyLease {
+  readonly leaseId: number;
   readonly priority: number;
   readonly modelId?: string;
   readonly acquiredAtMs: number;
@@ -71,6 +82,11 @@ interface WaiterEntry {
   priority: number;
   role?: SwarmRole;
   modelId?: string;
+  agentId?: string;
+  parentAgentId?: string;
+  rootSessionId?: string;
+  depth?: number;
+  sessionId?: string;
   seq: number;
   enqueuedAtMs: number;
   leaseTimeoutMs?: number;
@@ -157,6 +173,7 @@ export class GlobalConcurrencyBudget {
   private waitSamples = 0;
   private maxWaitMs = 0;
   private seqCounter = 0;
+  private leaseIdCounter = 0;
   private generation = 0;
   private readonly waiters: WaiterEntry[] = [];
   private readonly activeLeaseTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -267,13 +284,26 @@ export class GlobalConcurrencyBudget {
     opts?: {
       modelId?: string;
       role?: SwarmRole;
+      agentId?: string;
+      parentAgentId?: string;
+      rootSessionId?: string;
+      depth?: number;
+      sessionId?: string;
       leaseTimeoutMs?: number;
       fromRelease?: boolean;
     },
   ): ConcurrencyLease {
     const acquiredAtMs = Date.now();
+    const leaseId = ++this.leaseIdCounter;
     const modelId = opts?.modelId;
     const role = opts?.role;
+    const lineageFields = {
+      ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+      ...(opts?.parentAgentId ? { parentAgentId: opts.parentAgentId } : {}),
+      ...(opts?.rootSessionId ? { rootSessionId: opts.rootSessionId } : {}),
+      ...(opts?.depth !== undefined ? { depth: opts.depth } : {}),
+      ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+    };
     const leaseGen = this.generation;
 
     this.currentActive += 1;
@@ -295,6 +325,8 @@ export class GlobalConcurrencyBudget {
       tsMs: acquiredAtMs,
       currentActive: this.currentActive,
       currentQueued: this.waiters.length,
+      leaseId,
+      ...lineageFields,
       ...(modelId ? { modelId } : {}),
       ...(role ? { role } : {}),
       priority,
@@ -340,6 +372,8 @@ export class GlobalConcurrencyBudget {
         tsMs: Date.now(),
         currentActive: this.currentActive,
         currentQueued: this.waiters.length,
+        leaseId,
+        ...lineageFields,
         ...(modelId ? { modelId } : {}),
         ...(role ? { role } : {}),
         priority,
@@ -371,6 +405,7 @@ export class GlobalConcurrencyBudget {
     armSafetyTimer(defaultTimeoutMs);
 
     return {
+      leaseId,
       priority,
       ...(modelId ? { modelId } : {}),
       acquiredAtMs,
@@ -461,6 +496,11 @@ export class GlobalConcurrencyBudget {
         this.createLease(waiter.priority, waitedMs, {
           modelId: waiter.modelId,
           role: waiter.role,
+          agentId: waiter.agentId,
+          parentAgentId: waiter.parentAgentId,
+          rootSessionId: waiter.rootSessionId,
+          depth: waiter.depth,
+          sessionId: waiter.sessionId,
           leaseTimeoutMs: waiter.leaseTimeoutMs,
           fromRelease,
         }),
@@ -487,6 +527,11 @@ export class GlobalConcurrencyBudget {
         this.createLease(priority, 0, {
           modelId,
           role,
+          agentId: opts?.agentId,
+          parentAgentId: opts?.parentAgentId,
+          rootSessionId: opts?.rootSessionId,
+          depth: opts?.depth,
+          sessionId: opts?.sessionId,
           leaseTimeoutMs: opts?.leaseTimeoutMs,
           fromRelease: false,
         }),
@@ -498,6 +543,11 @@ export class GlobalConcurrencyBudget {
         priority,
         ...(role ? { role } : {}),
         ...(modelId ? { modelId } : {}),
+        ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+        ...(opts?.parentAgentId ? { parentAgentId: opts.parentAgentId } : {}),
+        ...(opts?.rootSessionId ? { rootSessionId: opts.rootSessionId } : {}),
+        ...(opts?.depth !== undefined ? { depth: opts.depth } : {}),
+        ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
         seq: ++this.seqCounter,
         enqueuedAtMs: Date.now(),
         ...(opts?.leaseTimeoutMs !== undefined ? { leaseTimeoutMs: opts.leaseTimeoutMs } : {}),
@@ -555,6 +605,7 @@ export class GlobalConcurrencyBudget {
     this.waitSamples = 0;
     this.maxWaitMs = 0;
     this.seqCounter = 0;
+    this.leaseIdCounter = 0;
     this.modelActive.clear();
     this.modelPeak.clear();
 

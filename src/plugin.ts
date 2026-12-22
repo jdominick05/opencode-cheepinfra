@@ -6,6 +6,7 @@ import {
   CheepInfraClient,
   PATCH_TOOL_NAMES,
   SHELL_TOOL_NAMES,
+  ResearchTelemetryRecorder,
   SWARM_PROTOCOL_VERSION,
   SwarmTopologyTracker,
   TelemetryTracker,
@@ -24,6 +25,7 @@ import {
   detectWorkingDirParam,
   formatTenantScopedProjectId,
   formatUsd,
+  isValidReasoningEffort,
   linkAbortSignals,
   partitionSystemParts,
   resolveConfig,
@@ -37,6 +39,7 @@ import {
   type ConcurrencyLease,
   type LiveSwarmSnapshot,
   type NormalizedModel,
+  type PluginHookAudit,
   type SwarmEscalation,
   type SwarmRunResult,
   type SwarmTaskInput,
@@ -822,14 +825,40 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       const telemetry = new TelemetryTracker();
       const topology = new SwarmTopologyTracker();
       const client = new CheepInfraClient(config, telemetry);
+      const researchTelemetry = experimentSnapshot
+        ? new ResearchTelemetryRecorder({
+            experimentId: experimentSnapshot.experimentId,
+            pluginVersion: "0.6.1",
+            configSnapshot: experimentSnapshot,
+            budgetSnapshotProvider: () => client.getConcurrencyBudget().snapshot(),
+          })
+        : undefined;
       if (experimentSnapshot) {
         client.setExperimentSnapshot(experimentSnapshot);
+        researchTelemetry?.setParentSuspensionMode("native_stream_end_release");
+        researchTelemetry?.startExperiment(experimentSnapshot);
+        client.attachResearchTelemetry(researchTelemetry!);
       }
       telemetry.attachConcurrencyBudget(client.getConcurrencyBudget());
       const registrations: Registration[] = [];
       const requestStartTimes = new WeakMap<Request, number>();
+      const requestKindsByReq = new WeakMap<Request, SessionRequestKind | string>();
       const requestTokensByReq = new WeakMap<Request, { sessionId: string; token: string }>();
       const requestLeasesByReq = new WeakMap<Request, ConcurrencyLease>();
+      const pluginHookAudit: PluginHookAudit = {
+        providerIdMatched: false,
+        systemGuidanceInjected: false,
+        registeredTools: [],
+        delegationToolsStripped: false,
+        firstTurnPromptTokens: null,
+        reasoningEffortSent: null,
+      };
+      const syncHookAudit = (): void => {
+        researchTelemetry?.recordPluginHookAudit({
+          ...pluginHookAudit,
+          registeredTools: [...pluginHookAudit.registeredTools],
+        });
+      };
       const activeLeasesByToken = new Map<string, ConcurrencyLease>();
       const pendingReqTokensBySession = new Map<string, string[]>();
       const toolStartTimes = new Map<string, number>();
@@ -955,6 +984,9 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       const expCachePinning = experimentSnapshot?.config.cacheControls.cachePinning !== false;
       const expPrefixInheritance =
         experimentSnapshot?.config.cacheControls.prefixInheritance !== false;
+      const titleHelperPolicy = experimentSnapshot?.config.titleHelperPolicy ?? "default";
+      const titleHelperMaxTokens =
+        experimentSnapshot?.config.titleHelperMaxTokens ?? (titleHelperPolicy === "cap" ? 16 : undefined);
       const delegationDisabled =
         experimentSnapshot?.config.assignedTreatment === "single_agent" ||
         experimentSnapshot?.config.delegationEnabled === false;
@@ -1136,6 +1168,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 models: serializeModelsForRpc(models),
                 ...(autoBatch ? { autoBatch } : {}),
                 telemetry: telemetry.snapshot(models) as unknown as Record<string, unknown>,
+                pluginHookAudit: {
+                  ...pluginHookAudit,
+                  registeredTools: [...pluginHookAudit.registeredTools],
+                },
                 activeSwarms: [...activeSwarms.values()],
                 recentSwarms: [...recentSwarms],
               };
@@ -1266,10 +1302,11 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           async (input) => {
             const sessionId = String(input.sessionID);
             const agent = input.agent ? String(input.agent) : undefined;
+            pluginHookAudit.providerIdMatched = true;
             await ensureSessionRegistered(sessionId, agent);
             const modelMeta = client.getCachedModel(String(input.model.id));
 
-            if (config.injectSystemGuidance) {
+            if (config.injectSystemGuidance && !delegationDisabled) {
               const alreadyInjected = input.system.some(
                 (part) =>
                   (part.metadata as Record<string, unknown> | undefined)?.source === SWARM_GUIDANCE_META_KEY,
@@ -1288,8 +1325,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   text: guidance,
                   metadata: { source: SWARM_GUIDANCE_META_KEY },
                 });
+                pluginHookAudit.systemGuidanceInjected = true;
               }
             }
+            syncHookAudit();
 
             let staticSystemParts = input.system;
             if (config.stabilizePrompt) {
@@ -1486,17 +1525,22 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         await ctx.session.hook(
           "http.request",
           async (input) => {
+            pluginHookAudit.providerIdMatched = true;
             const startedAt = Date.now();
             const sessionId = String(input.sessionID);
             const isPrimary = input.kind === "primary";
             const matchedToken = isPrimary ? shiftPendingReqToken(sessionId) : undefined;
             requestStartTimes.set(input.request, startedAt);
+            if (input.kind !== undefined) {
+              requestKindsByReq.set(input.request, input.kind);
+            }
             if (matchedToken) {
               requestTokensByReq.set(input.request, { sessionId, token: matchedToken });
             }
             let acquiredLease: ConcurrencyLease | undefined;
             if (isPrimary) {
               const topoForLease = topology.getSessionContext(sessionId, { projectId });
+              const nodeForLease = topology.getNode(sessionId);
               if (topoForLease.depth >= 1 && telemetry.hasFrontierUsage()) {
                 telemetry.recordFrontierChildDelegation();
               }
@@ -1508,6 +1552,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   swarmRemaining: topoForLease.swarmRemaining,
                   sessionId,
                   swarmId: topoForLease.swarmId,
+                  agentId: sessionId,
+                  ...(nodeForLease?.parentId ? { parentAgentId: nodeForLease.parentId } : {}),
+                  rootSessionId: topoForLease.rootSessionId,
+                  depth: topoForLease.depth,
                   signal: input.request.signal,
                   leaseTimeoutMs: nativeLeaseTimeoutMs,
                 });
@@ -1520,6 +1568,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 // Leave request unleased if aborted while waiting for slot.
               }
             }
+            let strictEffortError: Error | undefined;
             try {
               const req = input.request;
               let nextHeaders: Headers | undefined;
@@ -1578,6 +1627,70 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                       body.prompt_cache_key = cacheKey;
                       mutated = true;
                     }
+                    // Explicit reasoning_effort pinning
+                    const pinnedEffort = experimentSnapshot?.config.reasoningEffort;
+                    const targetEffort = (
+                      pinnedEffort ??
+                      config.defaultEffort ??
+                      modelMeta?.defaultEffort
+                    )?.toLowerCase();
+                    if (
+                      experimentSnapshot?.config.strictReasoningEffort === true &&
+                      !isValidReasoningEffort(targetEffort)
+                    ) {
+                      strictEffortError = new Error(
+                        `strictReasoningEffort=true requires a valid pinned reasoning_effort (low|medium|high|xhigh) on every /chat/completions dispatch (resolved: ${targetEffort ?? "undefined"}).`,
+                      );
+                      throw strictEffortError;
+                    }
+                    if (pinnedEffort) {
+                      if (body.reasoning_effort !== pinnedEffort) {
+                        body.reasoning_effort = pinnedEffort;
+                        mutated = true;
+                      }
+                      pluginHookAudit.reasoningEffortSent = pinnedEffort;
+                    } else if (targetEffort && body.reasoning_effort === undefined) {
+                      body.reasoning_effort = targetEffort;
+                      mutated = true;
+                      pluginHookAudit.reasoningEffortSent = targetEffort;
+                    } else if (typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()) {
+                      pluginHookAudit.reasoningEffortSent = body.reasoning_effort.trim().toLowerCase();
+                    }
+                    syncHookAudit();
+
+                    // Title-helper controls (cap / suppress)
+                    if (input.kind === "title") {
+                      if (titleHelperPolicy === "cap") {
+                        const cap = titleHelperMaxTokens ?? 16;
+                        const existingMax =
+                          typeof body.max_tokens === "number" && Number.isFinite(body.max_tokens)
+                            ? Math.floor(body.max_tokens)
+                            : undefined;
+                        body.max_tokens = existingMax !== undefined ? Math.min(existingMax, cap) : cap;
+                        if (
+                          typeof body.max_completion_tokens === "number" &&
+                          Number.isFinite(body.max_completion_tokens)
+                        ) {
+                          body.max_completion_tokens = Math.min(
+                            Math.floor(body.max_completion_tokens),
+                            cap,
+                          );
+                        }
+                        mutated = true;
+                      } else if (titleHelperPolicy === "suppress") {
+                        client.recordFallback({
+                          kind: "title_helper_host_emitted_under_suppress",
+                          detail:
+                            'Host emitted a kind="title" request while titleHelperPolicy="suppress"; capping max_tokens=1 and isolating from primary aggregates.',
+                        });
+                        body.max_tokens = 1;
+                        if (body.max_completion_tokens !== undefined) {
+                          body.max_completion_tokens = 1;
+                        }
+                        mutated = true;
+                      }
+                    }
+
                     if (body.stream === true) {
                       const streamOpts =
                         body.stream_options && typeof body.stream_options === "object"
@@ -1742,6 +1855,9 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   });
                 }
                 requestStartTimes.set(input.request, startedAt);
+                if (input.kind !== undefined) {
+                  requestKindsByReq.set(input.request, input.kind);
+                }
                 if (matchedToken) {
                   requestTokensByReq.set(input.request, { sessionId, token: matchedToken });
                 }
@@ -1749,7 +1865,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   requestLeasesByReq.set(input.request, acquiredLease);
                 }
               }
-            } catch {
+            } catch (err) {
+              if (strictEffortError) {
+                throw err;
+              }
               // Leave non-JSON or unreadable requests untouched.
             }
           },
@@ -1764,11 +1883,17 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             const sessionId = input.sessionID ? String(input.sessionID) : undefined;
             const trackedReq = input.request ? requestTokensByReq.get(input.request) : undefined;
             const trackedLease = input.request ? requestLeasesByReq.get(input.request) : undefined;
+            const trackedKind =
+              input.kind ?? (input.request ? requestKindsByReq.get(input.request) : undefined);
             if (input.request) {
               requestTokensByReq.delete(input.request);
               requestLeasesByReq.delete(input.request);
+              requestKindsByReq.delete(input.request);
             }
-            const isPrimary = input.kind === undefined || input.kind === "primary";
+            const isPrimary = trackedKind === undefined || trackedKind === "primary";
+            const isIsolatedTitleHelper =
+              trackedKind === "title" &&
+              (titleHelperPolicy === "cap" || titleHelperPolicy === "suppress");
             const endSessionId = trackedReq?.sessionId ?? (isPrimary ? sessionId : undefined);
             const endToken = trackedReq?.token ?? (isPrimary && sessionId ? shiftPendingReqToken(sessionId) : undefined);
             let endedInflight = false;
@@ -1789,6 +1914,29 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 topology.endRequest(endSessionId, endToken);
               }
             };
+
+            if (isIsolatedTitleHelper) {
+              telemetry.recordBackgroundTitleRequest();
+              if (!input.response.ok || !input.response.body) {
+                endInflightOnce(input.response.ok ? "completed" : "error");
+                return;
+              }
+              const originalResponse = input.response;
+              const tappedResponse = tapResponseStream(originalResponse, {
+                startMs:
+                  (input.request ? requestStartTimes.get(input.request) : undefined) ?? Date.now(),
+                onComplete: ({ usage, hasUsage }) => {
+                  endInflightOnce();
+                  if (!hasUsage) return;
+                  telemetry.recordBackgroundTitleUsage(usage);
+                },
+              });
+              input.response = tappedResponse;
+              if (tappedResponse === originalResponse) {
+                endInflightOnce();
+              }
+              return;
+            }
 
             const headerInfo = telemetry.recordHttpResponse(input.response.headers);
             const modelId = input.model?.id ? String(input.model.id) : undefined;
@@ -1826,6 +1974,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 const pricing = modelId ? client.getCachedModel(modelId)?.pricing : undefined;
                 const recordTtft = !headerInfo.hasTtftHeader && ttftMs !== null ? ttftMs : null;
                 if (!hasUsage && recordTtft === null) return;
+                if (
+                  isPrimary &&
+                  pluginHookAudit.firstTurnPromptTokens === null &&
+                  typeof usage.promptTokens === "number" &&
+                  usage.promptTokens > 0
+                ) {
+                  pluginHookAudit.firstTurnPromptTokens = Math.floor(usage.promptTokens);
+                  syncHookAudit();
+                }
                 telemetry.recordUsage({
                   ...(modelId ? { modelId } : {}),
                   ...(pricing ? { pricing } : {}),
@@ -1911,7 +2068,13 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       // 3. Register custom tools: cheepinfra_swarm & cheepinfra_models
       registrations.push(
         await ctx.tool.transform((editor) => {
-          editor.add({
+          pluginHookAudit.registeredTools = [];
+          if (delegationDisabled) {
+            pluginHookAudit.delegationToolsStripped = true;
+          } else {
+            pluginHookAudit.delegationToolsStripped = false;
+            pluginHookAudit.registeredTools.push("cheepinfra_swarm");
+            editor.add({
             name: "cheepinfra_swarm",
             description:
               "Execute multiple independent coding/exploration/review subtasks concurrently as a batched parallel inference request with shared prefix KV-caching.",
@@ -2672,7 +2835,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               }
             },
           });
+          }
 
+          pluginHookAudit.registeredTools.push("cheepinfra_models");
+          syncHookAudit();
           editor.add({
             name: "cheepinfra_models",
             description:
@@ -2815,6 +2981,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         }
         activeSessions.clear();
         activeSwarms.clear();
+        client.detachResearchTelemetry();
         rpcEmit = undefined;
         for (const reg of registrations.reverse()) {
           await reg.dispose().catch(() => undefined);

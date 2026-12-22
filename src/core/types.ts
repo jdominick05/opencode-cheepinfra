@@ -109,6 +109,9 @@ export interface CheepInfraStreamMeta {
   batchSize?: number;
   physicalBatchOccupancy?: number;
   compiledBatchBucket?: number;
+  physicalKvSharedPages?: number;
+  acceleratorWideOccupancy?: number;
+  fanoutBudget?: number;
 }
 
 export interface ModelPrefixCacheInfo {
@@ -244,6 +247,9 @@ export interface SwarmTaskResult {
   queueDepth?: number;
   physicalBatchOccupancy?: number;
   compiledBatchBucket?: number;
+  physicalKvSharedPages?: number;
+  acceleratorWideOccupancy?: number;
+  fanoutBudget?: number;
   backendRequestId?: string;
   responseId?: string;
 }
@@ -277,6 +283,11 @@ export interface SwarmRunOptions {
   pinTtlS?: number;
   ephemeral?: boolean;
   hierarchyDepth?: number;
+  parentAgentId?: string;
+  rootSessionId?: string;
+  lcpTokens?: number;
+  pageSizeTokens?: number;
+  slidingWindowTokens?: number;
   runState?: ExperimentRunState;
   signal?: AbortSignal;
   onProgress?: (progress: SwarmProgressUpdate) => void;
@@ -392,6 +403,11 @@ export interface SwarmWaveRunOptions {
   ephemeral?: boolean;
   cacheKey?: string;
   hierarchyDepth?: number;
+  parentAgentId?: string;
+  rootSessionId?: string;
+  lcpTokens?: number;
+  pageSizeTokens?: number;
+  slidingWindowTokens?: number;
   runState?: ExperimentRunState;
   workerWorkspaces?: Map<string, string>;
   getWorkerWorktreePath?: (workerId: string) => string | undefined;
@@ -494,6 +510,13 @@ export interface SessionTelemetrySnapshot {
   prefixAlignmentPct: number | null;
   lastQueueDepth: number | null;
   peakQueueDepth: number | null;
+  lastFanoutBudget: number | null;
+  backgroundTitleRequests: number;
+  backgroundTitleTokens: {
+    promptTokens: number;
+    cachedPromptTokens: number;
+    completionTokens: number;
+  };
   cacheStatusCounts: {
     hit: number;
     partial: number;

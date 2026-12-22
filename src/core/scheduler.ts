@@ -13,6 +13,7 @@ import type {
 } from "./concurrency-budget.js";
 import {
   formatTenantScopedProjectId,
+  isValidReasoningEffort,
   type ExperimentConfigSnapshot,
   type ExperimentFallbackEvent,
   type UnsupportedControlNotice,
@@ -296,6 +297,9 @@ export interface SwarmWaveSchedulerRequestMeta {
   queueDepth?: number;
   physicalBatchOccupancy?: number;
   compiledBatchBucket?: number;
+  physicalKvSharedPages?: number;
+  acceleratorWideOccupancy?: number;
+  fanoutBudget?: number;
   backendRequestId?: string;
   responseId?: string;
 }
@@ -385,6 +389,9 @@ interface WorkerState {
   queueDepth?: number;
   physicalBatchOccupancy?: number;
   compiledBatchBucket?: number;
+  physicalKvSharedPages?: number;
+  acceleratorWideOccupancy?: number;
+  fanoutBudget?: number;
 }
 
 interface PendingTurnWorker {
@@ -420,6 +427,9 @@ type TurnWorkerOutcome =
       queueDepth?: number;
       physicalBatchOccupancy?: number;
       compiledBatchBucket?: number;
+      physicalKvSharedPages?: number;
+      acceleratorWideOccupancy?: number;
+      fanoutBudget?: number;
       backendRequestId?: string;
       responseId?: string;
     }
@@ -510,11 +520,19 @@ export async function runMultiTurnSwarmWaves(
     deps.researchTelemetry?.recordSwarmRunObserved(resolvedDepth);
   }
   const effort = (
-    opts.effort ??
     expCfg?.reasoningEffort ??
+    opts.effort ??
     deps.config.defaultEffort ??
     modelMeta?.defaultEffort
   )?.toLowerCase();
+  if (expCfg?.strictReasoningEffort === true && !isValidReasoningEffort(effort)) {
+    throw new Error(
+      `strictReasoningEffort=true requires a valid pinned reasoning_effort (low|medium|high|xhigh) on every /chat/completions dispatch (resolved: ${effort ?? "undefined"}).`,
+    );
+  }
+  const effectiveLcpTokens = opts.lcpTokens ?? expCfg?.lcpTokens;
+  const effectivePageSizeTokens = opts.pageSizeTokens ?? expCfg?.pageSizeTokens;
+  const effectiveSlidingWindowTokens = opts.slidingWindowTokens ?? expCfg?.slidingWindowTokens;
   const sessionId = opts.sessionId ?? runId;
   const swarmId = opts.swarmId ?? createSwarmId();
 
@@ -1134,6 +1152,9 @@ export async function runMultiTurnSwarmWaves(
               let queueDepth: number | undefined;
               let physicalBatchOccupancy: number | undefined;
               let compiledBatchBucket: number | undefined;
+              let physicalKvSharedPages: number | undefined;
+              let acceleratorWideOccupancy: number | undefined;
+              let fanoutBudget: number | undefined;
               let backendRequestId: string | undefined;
               let responseId: string | undefined;
               let responseSystemFingerprint: string | undefined;
@@ -1184,6 +1205,10 @@ export async function runMultiTurnSwarmWaves(
                     swarmRemaining: activeCount,
                     sessionId,
                     swarmId,
+                    agentId: worker.id,
+                    parentAgentId: opts.parentAgentId ?? sessionId,
+                    rootSessionId: opts.rootSessionId ?? opts.sessionId ?? sessionId,
+                    depth: resolvedDepth,
                     signal: masterController.signal,
                     leaseTimeoutMs: Math.max(deps.config.requestTimeoutMs, 60_000),
                   });
@@ -1210,6 +1235,7 @@ export async function runMultiTurnSwarmWaves(
                   swarmId,
                   waveId,
                   ...(useSeed ? { seed: configuredSeed } : {}),
+                  ...(effort ? { reasoningEffort: effort } : { reasoningEffort: null }),
                 });
                 tracker.state = "warming";
                 tracker.activeTool = undefined;
@@ -1512,6 +1538,9 @@ export async function runMultiTurnSwarmWaves(
                 queueDepth = mergedMeta.queueDepth;
                 physicalBatchOccupancy = mergedMeta.physicalBatchOccupancy;
                 compiledBatchBucket = mergedMeta.compiledBatchBucket;
+                physicalKvSharedPages = mergedMeta.physicalKvSharedPages;
+                acceleratorWideOccupancy = mergedMeta.acceleratorWideOccupancy;
+                fanoutBudget = mergedMeta.fanoutBudget;
                 const finalBackendRequestId = backendRequestId ?? responseId;
 
                 if (useSeed && !responseSystemFingerprint && seedAppliedHeader !== true && !isSeedUnconfirmed()) {
@@ -1544,6 +1573,10 @@ export async function runMultiTurnSwarmWaves(
                   serverBatchSize: reportedBatchSize,
                   physicalBatchOccupancy,
                   compiledBatchBucket,
+                  physicalKvSharedPages,
+                  acceleratorWideOccupancy,
+                  fanoutBudget,
+                  ...(effort ? { reasoningEffort: effort } : { reasoningEffort: null }),
                 });
 
                 return {
@@ -1572,6 +1605,11 @@ export async function runMultiTurnSwarmWaves(
                   ...(queueDepth !== undefined ? { queueDepth } : {}),
                   ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
                   ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+                  ...(physicalKvSharedPages !== undefined ? { physicalKvSharedPages } : {}),
+                  ...(acceleratorWideOccupancy !== undefined
+                    ? { acceleratorWideOccupancy }
+                    : {}),
+                  ...(fanoutBudget !== undefined ? { fanoutBudget } : {}),
                   ...(finalBackendRequestId ? { backendRequestId: finalBackendRequestId } : {}),
                   ...(responseId ? { responseId } : {}),
                 };
@@ -1597,6 +1635,10 @@ export async function runMultiTurnSwarmWaves(
                   serverBatchSize: reportedBatchSize,
                   physicalBatchOccupancy,
                   compiledBatchBucket,
+                  physicalKvSharedPages,
+                  acceleratorWideOccupancy,
+                  fanoutBudget,
+                  ...(effort ? { reasoningEffort: effort } : { reasoningEffort: null }),
                   error: err instanceof Error ? err.message : String(err),
                 });
                 return {
@@ -1724,6 +1766,15 @@ export async function runMultiTurnSwarmWaves(
           if (outcome.compiledBatchBucket !== undefined) {
             w.compiledBatchBucket = outcome.compiledBatchBucket;
           }
+          if (outcome.physicalKvSharedPages !== undefined) {
+            w.physicalKvSharedPages = outcome.physicalKvSharedPages;
+          }
+          if (outcome.acceleratorWideOccupancy !== undefined) {
+            w.acceleratorWideOccupancy = outcome.acceleratorWideOccupancy;
+          }
+          if (outcome.fanoutBudget !== undefined) {
+            w.fanoutBudget = outcome.fanoutBudget;
+          }
           if (outcome.backendRequestId !== undefined) {
             (w as { backendRequestId?: string }).backendRequestId = outcome.backendRequestId;
           }
@@ -1760,6 +1811,7 @@ export async function runMultiTurnSwarmWaves(
             ...(outcome.compiledBatchBucket !== undefined
               ? { compiledBatchBucket: outcome.compiledBatchBucket }
               : {}),
+            ...(outcome.fanoutBudget !== undefined ? { fanoutBudget: outcome.fanoutBudget } : {}),
             ...(outcome.backendRequestId !== undefined
               ? { backendRequestId: outcome.backendRequestId }
               : {}),
@@ -2099,6 +2151,13 @@ export async function runMultiTurnSwarmWaves(
         ...(w.compiledBatchBucket !== undefined
           ? { compiledBatchBucket: w.compiledBatchBucket }
           : {}),
+        ...(w.physicalKvSharedPages !== undefined
+          ? { physicalKvSharedPages: w.physicalKvSharedPages }
+          : {}),
+        ...(w.acceleratorWideOccupancy !== undefined
+          ? { acceleratorWideOccupancy: w.acceleratorWideOccupancy }
+          : {}),
+        ...(w.fanoutBudget !== undefined ? { fanoutBudget: w.fanoutBudget } : {}),
         ...((w as { backendRequestId?: string }).backendRequestId !== undefined
           ? { backendRequestId: (w as { backendRequestId?: string }).backendRequestId }
           : {}),
@@ -2176,6 +2235,13 @@ export async function runMultiTurnSwarmWaves(
         ? {
             workerPromptTokens: firstWaveWorkerPrompts,
             workerCachedTokens: firstWaveWorkerCached,
+            ...(effectiveLcpTokens !== undefined ? { lcpTokens: effectiveLcpTokens } : {}),
+            ...(effectivePageSizeTokens !== undefined
+              ? { pageSizeTokens: effectivePageSizeTokens }
+              : {}),
+            ...(effectiveSlidingWindowTokens !== undefined
+              ? { slidingWindowTokens: effectiveSlidingWindowTokens }
+              : {}),
             ...(firstWaveAlignedTokens.length > 0
               ? { measuredAlignedTokens: firstWaveAlignedTokens }
               : {}),

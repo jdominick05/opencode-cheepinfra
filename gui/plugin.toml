@@ -1,6 +1,6 @@
 id = "cheepinfra"
 name = "cheepinfra"
-version = "0.6.0"
+version = "0.6.1"
 contract = "1.22"
 description = "Live parallel Swarming banner, worker strip, Swarm Inspector panel, model badges, cache savings chip, and experimental Auto-Batch toggle for cheepinfra."
 entry = "init.js"

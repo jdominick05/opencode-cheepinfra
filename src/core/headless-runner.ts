@@ -4,6 +4,7 @@ import { computeIsolatedCacheKey, createRunId, deduplicateTasks } from "./cache-
 import { CheepInfraClient } from "./client.js";
 import {
   applyExperimentControlsToConfig,
+  computeSubmittedWorkloadHash,
   createExperimentRunState,
   createExperimentSnapshot,
   type ExperimentConfigSnapshot,
@@ -15,6 +16,7 @@ import {
 } from "./hierarchy.js";
 import {
   ResearchTelemetryRecorder,
+  type MultiplexCohortTags,
   type ResearchEvent,
   type ResearchExperimentReceipt,
 } from "./research-telemetry.js";
@@ -75,6 +77,10 @@ export interface HeadlessExperimentSpec {
     worktreeRootDir?: string;
     applyToTarget?: boolean;
   };
+  lcpTokens?: number;
+  pageSizeTokens?: number;
+  slidingWindowTokens?: number;
+  multiplexTags?: MultiplexCohortTags;
   signal?: AbortSignal;
 }
 
@@ -123,7 +129,7 @@ export class HeadlessExperimentRunner {
     this.fetchImpl = opts.fetchImpl;
     this.executeTool = opts.executeTool;
     this.executeVerificationCommand = opts.executeVerificationCommand;
-    this.pluginVersion = opts.pluginVersion ?? "0.6.0";
+    this.pluginVersion = opts.pluginVersion ?? "0.6.1";
     this.telemetry = new TelemetryTracker();
     this.topology = new SwarmTopologyTracker();
     this.client = new CheepInfraClient(this.baseConfig, this.telemetry, this.fetchImpl);
@@ -237,10 +243,19 @@ export class HeadlessExperimentRunner {
         await worktreeManager.verifyGitRepo();
       }
 
+      const submittedWorkloadHash = computeSubmittedWorkloadHash({
+        sharedContext: spec.sharedContext,
+        tasks: spec.tasks,
+        branches: spec.branches,
+      });
+
       runRecorder.startExperiment(snapshot, {
         requestedConcurrency:
           snapshot.config.fixedGlobalConcurrencyCap ??
           (snapshot.config.assignedTreatment === "single_agent" ? 1 : totalSubmitted),
+        submittedWorkloadHash,
+        multiplexTags: spec.multiplexTags ?? null,
+        parentSuspensionMode: "headless_zero_lease",
       });
 
       const rootSessionId = `root_${createRunId()}`;
@@ -320,6 +335,33 @@ export class HeadlessExperimentRunner {
       let verification: SwarmVerificationReport | undefined;
       let workspaceIntegration: WorkspaceIntegrationReport | undefined;
       const treatment = snapshot.config.assignedTreatment;
+      const effectiveLcpTokens = spec.lcpTokens ?? snapshot.config.lcpTokens;
+      const effectivePageSizeTokens = spec.pageSizeTokens ?? snapshot.config.pageSizeTokens;
+      const effectiveSlidingWindowTokens =
+        spec.slidingWindowTokens ?? snapshot.config.slidingWindowTokens;
+      const prefixOpts = {
+        ...(effectiveLcpTokens !== undefined ? { lcpTokens: effectiveLcpTokens } : {}),
+        ...(effectivePageSizeTokens !== undefined
+          ? { pageSizeTokens: effectivePageSizeTokens }
+          : {}),
+        ...(effectiveSlidingWindowTokens !== undefined
+          ? { slidingWindowTokens: effectiveSlidingWindowTokens }
+          : {}),
+      };
+      const bridgedToolNames = [
+        ...new Set([
+          ...(spec.tools ?? []).map((t) => t.function.name),
+          ...(spec.branches ?? []).flatMap((b) => (b.tools ?? []).map((t) => t.function.name)),
+        ]),
+      ].filter((name) => name && !/^cheepinfra_/i.test(name));
+      const delegationStripped =
+        treatment === "single_agent" || snapshot.config.delegationEnabled === false;
+      runRecorder.recordPluginHookAudit({
+        providerIdMatched: false,
+        systemGuidanceInjected: false,
+        registeredTools: bridgedToolNames,
+        delegationToolsStripped: delegationStripped,
+      });
 
       if (treatment === "single_agent") {
         // Hard-enforce single-sequence sequential execution without delegation fan-out.
@@ -360,13 +402,16 @@ export class HeadlessExperimentRunner {
             model: targetModel,
             tasks: [task],
             sharedContext: spec.sharedContext,
-            effort: spec.effort ?? snapshot.config.reasoningEffort,
+            effort: snapshot.config.reasoningEffort ?? spec.effort,
             maxTokens: snapshot.config.maxOutputTokens,
             temperature: snapshot.config.temperature,
             seed: snapshot.config.seed,
             sessionId: rootSessionId,
+            parentAgentId: rootSessionId,
+            rootSessionId,
             role: "solo",
             hierarchyDepth: 0,
+            ...prefixOpts,
             runState,
             ...(expCacheSharing
               ? {}
@@ -460,13 +505,16 @@ export class HeadlessExperimentRunner {
                 sharedContext: inherited.sharedContext,
                 maxTurns: branch.maxTurns ?? spec.maxTurns,
                 toolTimeoutMs: spec.toolTimeoutMs,
-                effort: branch.effort ?? spec.effort ?? snapshot.config.reasoningEffort,
+                effort: snapshot.config.reasoningEffort ?? branch.effort ?? spec.effort,
                 maxTokens: snapshot.config.maxOutputTokens,
                 temperature: snapshot.config.temperature,
                 seed: snapshot.config.seed,
                 sessionId: branchSessionId,
                 swarmId: rootSessionId,
+                parentAgentId: branchSessionId,
+                rootSessionId,
                 hierarchyDepth: 2,
+                ...prefixOpts,
                 runState,
                 signal: runController.signal,
               });
@@ -477,13 +525,16 @@ export class HeadlessExperimentRunner {
               model: branchModel,
               tasks: resolvedTasks,
               sharedContext: inherited.sharedContext,
-              effort: branch.effort ?? spec.effort ?? snapshot.config.reasoningEffort,
+              effort: snapshot.config.reasoningEffort ?? branch.effort ?? spec.effort,
               maxTokens: snapshot.config.maxOutputTokens,
               temperature: snapshot.config.temperature,
               seed: snapshot.config.seed,
               sessionId: branchSessionId,
               swarmId: rootSessionId,
+              parentAgentId: branchSessionId,
+              rootSessionId,
               hierarchyDepth: 2,
+              ...prefixOpts,
               runState,
               signal: runController.signal,
             });
@@ -522,12 +573,15 @@ export class HeadlessExperimentRunner {
             sharedContext: spec.sharedContext,
             maxTurns: spec.maxTurns,
             toolTimeoutMs: spec.toolTimeoutMs,
-            effort: spec.effort ?? snapshot.config.reasoningEffort,
+            effort: snapshot.config.reasoningEffort ?? spec.effort,
             maxTokens: snapshot.config.maxOutputTokens,
             temperature: snapshot.config.temperature,
             seed: snapshot.config.seed,
             sessionId: rootSessionId,
+            parentAgentId: rootSessionId,
+            rootSessionId,
             hierarchyDepth: 1,
+            ...prefixOpts,
             runState,
             signal: runController.signal,
           });
@@ -537,12 +591,15 @@ export class HeadlessExperimentRunner {
             model: targetModel,
             tasks,
             sharedContext: spec.sharedContext,
-            effort: spec.effort ?? snapshot.config.reasoningEffort,
+            effort: snapshot.config.reasoningEffort ?? spec.effort,
             maxTokens: snapshot.config.maxOutputTokens,
             temperature: snapshot.config.temperature,
             seed: snapshot.config.seed,
             sessionId: rootSessionId,
+            parentAgentId: rootSessionId,
+            rootSessionId,
             hierarchyDepth: 1,
+            ...prefixOpts,
             runState,
             signal: runController.signal,
           });
@@ -658,4 +715,253 @@ export function createHeadlessExperimentRunner(
   opts?: HeadlessExperimentRunnerOptions,
 ): HeadlessExperimentRunner {
   return new HeadlessExperimentRunner(opts);
+}
+
+export type EqualCapacityArm = "1x1" | "1x8" | "2x4" | "4x2" | "8x1";
+
+const EQUAL_CAPACITY_ARMS: Readonly<
+  Record<EqualCapacityArm, { customerCount: number; agentsPerCustomer: number }>
+> = Object.freeze({
+  "1x1": { customerCount: 1, agentsPerCustomer: 1 },
+  "1x8": { customerCount: 1, agentsPerCustomer: 8 },
+  "2x4": { customerCount: 2, agentsPerCustomer: 4 },
+  "4x2": { customerCount: 4, agentsPerCustomer: 2 },
+  "8x1": { customerCount: 8, agentsPerCustomer: 1 },
+});
+
+export function parseEqualCapacityArm(arm: string): {
+  customerCount: number;
+  agentsPerCustomer: number;
+} {
+  const normalized = (arm ?? "").trim().toLowerCase() as EqualCapacityArm;
+  const spec = EQUAL_CAPACITY_ARMS[normalized];
+  if (!spec) {
+    throw new Error(
+      `Invalid equalCapacityArm "${String(arm)}": expected one of ${Object.keys(EQUAL_CAPACITY_ARMS).join(", ")}.`,
+    );
+  }
+  return { ...spec };
+}
+
+export interface MultiplexCustomerSpec {
+  tenantId?: string;
+  apiKeyEnv?: string;
+  spec?: HeadlessExperimentSpec;
+  experiment?: Partial<ResearchExperimentConfig>;
+}
+
+export interface MultiplexExperimentSpec {
+  cohortId?: string;
+  equalCapacityArm: EqualCapacityArm;
+  baseSpec?: HeadlessExperimentSpec;
+  customers?: MultiplexCustomerSpec[];
+  baseConfig?: Partial<CheepInfraPluginConfig>;
+  apiKeyEnv?: string;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+  executeTool?: SwarmToolExecutor;
+  executeVerificationCommand?: VerificationCommandExecutor;
+  pluginVersion?: string;
+}
+
+export interface MultiplexExperimentOutput {
+  cohortId: string;
+  equalCapacityArm: EqualCapacityArm;
+  customerCount: number;
+  agentsPerCustomer: number;
+  customers: HeadlessExperimentOutput[];
+  wallClockDurationMs: number;
+}
+
+/**
+ * Executes an equal-capacity multi-customer experiment (`N = C × A`) across
+ * `C` completely isolated `HeadlessExperimentRunner` instances running
+ * concurrently, each pinned to `fixedGlobalConcurrencyCap: A` and
+ * `adaptiveBatching: false` with distinct `tenantId`s and env-only API keys.
+ */
+export async function runEqualCapacityMultiplex(
+  spec: MultiplexExperimentSpec,
+): Promise<MultiplexExperimentOutput> {
+  const { customerCount, agentsPerCustomer } = parseEqualCapacityArm(spec.equalCapacityArm);
+  const cohortId =
+    spec.cohortId && spec.cohortId.trim() ? spec.cohortId.trim() : `cohort_${createRunId()}`;
+
+  if (spec.customers && spec.customers.length !== customerCount) {
+    throw new Error(
+      `equalCapacityArm "${spec.equalCapacityArm}" requires exactly ${customerCount} customer specs (received ${spec.customers.length}).`,
+    );
+  }
+  const customerList: MultiplexCustomerSpec[] =
+    spec.customers ?? Array.from({ length: customerCount }, () => ({}));
+
+  const seenTenants = new Set<string>();
+  const resolvedSpecs = customerList.map((customer, i) => {
+    const baseSpec = customer.spec ?? spec.baseSpec;
+    if (!baseSpec) {
+      throw new Error(
+        `Multiplex customer ${i + 1} is missing a run spec (provide customer.spec or baseSpec).`,
+      );
+    }
+    if (!baseSpec.experiment || typeof baseSpec.experiment !== "object" || Array.isArray(baseSpec.experiment)) {
+      throw new Error(
+        `Multiplex customer ${i + 1} is missing a valid \`experiment\` object in its run spec.`,
+      );
+    }
+    const tenantId = (customer.tenantId ?? `${cohortId}_c${i + 1}`).trim();
+    if (!tenantId) {
+      throw new Error(`Multiplex customer ${i + 1} resolved to an empty tenantId.`);
+    }
+    if (seenTenants.has(tenantId)) {
+      throw new Error(
+        `Duplicate tenantId "${tenantId}" detected in multiplex cohort "${cohortId}"; every customer must have a distinct tenantId.`,
+      );
+    }
+    seenTenants.add(tenantId);
+
+    const envName = (
+      customer.apiKeyEnv ??
+      spec.apiKeyEnv ??
+      spec.baseConfig?.apiKeyEnv ??
+      "CHEEPINFRA_API_KEY"
+    ).trim();
+    const envSource = spec.env ?? process.env;
+    const apiKey = envSource[envName];
+
+    const customerWorktreeIsolation = baseSpec.worktreeIsolation?.enabled
+      ? {
+          ...baseSpec.worktreeIsolation,
+          worktreeRootDir: path.join(
+            baseSpec.worktreeIsolation.worktreeRootDir ??
+              path.join(baseSpec.worktreeIsolation.repoDir, ".cheepinfra-worktrees", cohortId),
+            `c${i + 1}`,
+          ),
+        }
+      : baseSpec.worktreeIsolation;
+
+    const mergedExperiment: ResearchExperimentConfig = {
+      ...baseSpec.experiment,
+      ...customer.experiment,
+      experimentId:
+        customer.experiment?.experimentId ??
+        `${cohortId}_c${i + 1}_${baseSpec.experiment.experimentId ?? "exp"}`,
+      tenantId,
+      fixedGlobalConcurrencyCap: agentsPerCustomer,
+      adaptiveBatching: false,
+    };
+
+    // Pre-validate every customer's experiment config before launching any runner.
+    createExperimentSnapshot(mergedExperiment);
+
+    const runner = new HeadlessExperimentRunner({
+      config: {
+        ...spec.baseConfig,
+        apiKeyEnv: envName,
+        ...(apiKey ? { apiKey } : {}),
+        globalMaxActiveSequences: agentsPerCustomer,
+      },
+      fetchImpl: spec.fetchImpl,
+      executeTool: spec.executeTool,
+      executeVerificationCommand: spec.executeVerificationCommand,
+      pluginVersion: spec.pluginVersion ?? "0.6.1",
+    });
+
+    const multiplexTags: MultiplexCohortTags = {
+      cohortId,
+      equalCapacityArm: spec.equalCapacityArm,
+      customerCount,
+      agentsPerCustomer,
+      customerIndex: i + 1,
+    };
+
+    const runSpec: HeadlessExperimentSpec = {
+      ...baseSpec,
+      experiment: mergedExperiment,
+      ...(customerWorktreeIsolation ? { worktreeIsolation: customerWorktreeIsolation } : {}),
+      multiplexTags,
+    };
+
+    return { runner, runSpec };
+  });
+
+  const startedAtMs = Date.now();
+  const customers = await Promise.all(
+    resolvedSpecs.map(({ runner, runSpec }) => runner.run(runSpec)),
+  );
+  const wallClockDurationMs = Math.max(1, Date.now() - startedAtMs);
+
+  return {
+    cohortId,
+    equalCapacityArm: spec.equalCapacityArm,
+    customerCount,
+    agentsPerCustomer,
+    customers,
+    wallClockDurationMs,
+  };
+}
+
+/**
+ * Exports all customer configs, JSONL event streams, receipts, and a secret-free
+ * cohort manifest JSON for an equal-capacity multiplex experiment.
+ */
+export async function exportMultiplexResults(
+  output: MultiplexExperimentOutput,
+  outDir: string,
+): Promise<{
+  manifestPath: string;
+  customers: Array<{
+    customerIndex: number;
+    tenantId: string | null;
+    experimentId: string;
+    configPath: string;
+    eventsPath: string;
+    receiptPath: string;
+  }>;
+}> {
+  const resolvedDir = path.resolve(outDir);
+  await mkdir(resolvedDir, { recursive: true });
+  const helperRunner = new HeadlessExperimentRunner();
+  const customerExports: Array<{
+    customerIndex: number;
+    tenantId: string | null;
+    experimentId: string;
+    configPath: string;
+    eventsPath: string;
+    receiptPath: string;
+  }> = [];
+
+  for (let i = 0; i < output.customers.length; i += 1) {
+    const cust = output.customers[i];
+    const paths = await helperRunner.exportResults(cust, resolvedDir, `c${i + 1}`);
+    customerExports.push({
+      customerIndex: i + 1,
+      tenantId: cust.configSnapshot.config.tenantId ?? null,
+      experimentId: cust.experimentId,
+      ...paths,
+    });
+  }
+
+  const manifestPath = path.join(resolvedDir, "cohort-manifest.json");
+  const manifest = {
+    cohortId: output.cohortId,
+    equalCapacityArm: output.equalCapacityArm,
+    customerCount: output.customerCount,
+    agentsPerCustomer: output.agentsPerCustomer,
+    wallClockDurationMs: output.wallClockDurationMs,
+    concurrencyBudgetScope: "plugin_instance_only",
+    customers: customerExports.map((c, idx) => ({
+      customerIndex: c.customerIndex,
+      tenantId: c.tenantId,
+      experimentId: c.experimentId,
+      configHash: output.customers[idx].configHash,
+      submittedWorkloadHash: output.customers[idx].receipt.submittedWorkloadHash,
+      assignedTreatment: output.customers[idx].receipt.assignedTreatment,
+      observedTreatment: output.customers[idx].receipt.observedTreatment,
+      completedCount: output.customers[idx].completedCount,
+      failedCount: output.customers[idx].failedCount,
+      cancelledCount: output.customers[idx].cancelledCount,
+    })),
+  };
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+
+  return { manifestPath, customers: customerExports };
 }
