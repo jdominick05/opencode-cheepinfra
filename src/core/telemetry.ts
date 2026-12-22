@@ -65,6 +65,15 @@ interface ModelUsageBucket {
   pricing?: ModelPricing;
 }
 
+const MAX_BARRIER_SAMPLES = 200;
+
+function computeNearestRankPercentile(values: number[], pct: number): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.max(0, Math.min(sorted.length - 1, Math.ceil((pct / 100) * sorted.length) - 1));
+  return Math.round(sorted[idx] * 10) / 10;
+}
+
 export class TelemetryTracker {
   private totalRequests = 0;
   private swarmRuns = 0;
@@ -77,6 +86,8 @@ export class TelemetryTracker {
   private completionTokens = 0;
   private ttftSumMs = 0;
   private ttftSamples = 0;
+  private readonly barrierSamplesMs: number[] = [];
+  private readonly stragglerRatioSamples: number[] = [];
   private cacheStatusCounts: Record<CacheStatus, number> = {
     hit: 0,
     partial: 0,
@@ -227,6 +238,22 @@ export class TelemetryTracker {
     this.lastUpdatedAt = new Date().toISOString();
   }
 
+  recordWaveBarrier(barrierMs: number, stragglerRatio?: number): void {
+    if (Number.isFinite(barrierMs) && barrierMs >= 0) {
+      this.barrierSamplesMs.push(barrierMs);
+      if (this.barrierSamplesMs.length > MAX_BARRIER_SAMPLES) {
+        this.barrierSamplesMs.shift();
+      }
+    }
+    if (typeof stragglerRatio === "number" && Number.isFinite(stragglerRatio) && stragglerRatio > 0) {
+      this.stragglerRatioSamples.push(stragglerRatio);
+      if (this.stragglerRatioSamples.length > MAX_BARRIER_SAMPLES) {
+        this.stragglerRatioSamples.shift();
+      }
+    }
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
   recordSwarmRun(run: SwarmRunResult, pricing?: ModelPricing): void {
     this.swarmRuns += 1;
     this.totalSubagents += run.results.length;
@@ -270,6 +297,9 @@ export class TelemetryTracker {
     this.completionTokens += runCompletion;
     if (runPrompt > 0 || runCached > 0 || runCompletion > 0) {
       this.accumulateModelUsage(run.model, runPrompt, runCached, runCompletion, pricing);
+    }
+    if (typeof run.barrierMs === "number" && Number.isFinite(run.barrierMs) && run.barrierMs >= 0) {
+      this.recordWaveBarrier(run.barrierMs, run.stragglerRatio);
     }
 
     this.lastUpdatedAt = new Date().toISOString();
@@ -330,6 +360,15 @@ export class TelemetryTracker {
       completionTokens: this.completionTokens,
       cacheHitPct,
       avgTtftMs,
+      barrierP95Ms: computeNearestRankPercentile(this.barrierSamplesMs, 95),
+      avgStragglerRatio:
+        this.stragglerRatioSamples.length > 0
+          ? Math.round(
+              (this.stragglerRatioSamples.reduce((a, b) => a + b, 0) /
+                this.stragglerRatioSamples.length) *
+                100,
+            ) / 100
+          : null,
       cacheStatusCounts: { ...this.cacheStatusCounts },
       avgCoalescedWaitMs:
         this.coalescedWaitSamples > 0
@@ -362,6 +401,16 @@ export class TelemetryTracker {
       `- **tokens:** prompt ${snap.promptTokens.toLocaleString("en-US")} (cached ${snap.cachedPromptTokens.toLocaleString("en-US")}, **${snap.cacheHitPct}%** hit) · completion ${snap.completionTokens.toLocaleString("en-US")}`,
       `- **avg ttft:** ${snap.avgTtftMs !== null ? `${snap.avgTtftMs} ms` : "—"}`,
     );
+    if (snap.barrierP95Ms !== null || snap.avgStragglerRatio !== null) {
+      const barrierParts: string[] = [];
+      if (snap.barrierP95Ms !== null) {
+        barrierParts.push(`p95 ${snap.barrierP95Ms} ms`);
+      }
+      if (snap.avgStragglerRatio !== null) {
+        barrierParts.push(`avg straggler ${snap.avgStragglerRatio.toFixed(2)}x`);
+      }
+      lines.push(`- **barrier:** ${barrierParts.join(" · ")}`);
+    }
     const totalCacheStatuses =
       snap.cacheStatusCounts.hit +
       snap.cacheStatusCounts.partial +

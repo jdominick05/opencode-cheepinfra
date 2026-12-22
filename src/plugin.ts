@@ -4,14 +4,18 @@ import type { Registration } from "@opencode/plugin/promise/registration";
 import type { Types } from "effect";
 import {
   CheepInfraClient,
+  SwarmTopologyTracker,
   TelemetryTracker,
   buildSwarmRequestHeaders,
   buildSwarmSystemGuidance,
-  clampPinTtlS,
+  canonicalizeToolMap,
+  computeHierarchicalCacheKey,
   computePrefixCacheKey,
-  createSwarmId,
+  computePrefixFingerprint,
   formatUsd,
+  partitionSystemParts,
   resolveConfig,
+  stabilizeChatCompletionsPayload,
   tapResponseStream,
   type CheepInfraPluginConfig,
   type NormalizedModel,
@@ -20,6 +24,31 @@ import {
 } from "./core/index.js";
 
 const SWARM_GUIDANCE_META_KEY = "cheepinfra-swarm-guidance";
+const MAX_TRACKED_SESSION_CACHE = 500;
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function addBoundedSet<K>(set: Set<K>, key: K, maxSize: number): void {
+  if (set.has(key)) {
+    set.delete(key);
+  }
+  set.add(key);
+  while (set.size > maxSize) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
 
 function stripExtensionHeaderKeys(headers: Record<string, string>): void {
   for (const key of Object.keys(headers)) {
@@ -149,11 +178,15 @@ function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker
     result.estimatedInputSavingsUsd !== undefined && result.estimatedInputSavingsUsd > 0
       ? ` · **cache savings (est.):** ${formatUsd(result.estimatedInputSavingsUsd)}`
       : "";
+  const barrierPart =
+    result.barrierMs !== undefined
+      ? ` · **barrier:** ${(result.barrierMs / 1000).toFixed(2)}s${result.stragglerRatio !== undefined ? ` (${result.stragglerRatio.toFixed(2)}x straggler)` : ""}`
+      : "";
 
   const lines: string[] = [
     `### cheepinfra swarm receipt`,
     `- **run:** \`${result.runId}\` · **model:** \`${result.model}\`${result.effort ? ` · **effort:** \`${result.effort}\`` : ""}`,
-    `- **batch:** \`B=${result.batchSize}\`${waveInfo} · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart} · **duration:** ${durS}s`,
+    `- **batch:** \`B=${result.batchSize}\`${waveInfo} · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart}${barrierPart} · **duration:** ${durS}s`,
     `- **session peak:** \`B=${snap.peakBatchSize}\` · **total subagents:** ${snap.totalSubagents}`,
     "",
   ];
@@ -259,13 +292,165 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         overrides,
       );
       const telemetry = new TelemetryTracker();
+      const topology = new SwarmTopologyTracker();
       const client = new CheepInfraClient(config, telemetry);
       const registrations: Registration[] = [];
       const requestStartTimes = new WeakMap<Request, number>();
+      const requestTokensByReq = new WeakMap<Request, { sessionId: string; token: string }>();
+      const pendingReqTokensBySession = new Map<string, string[]>();
+      const toolStartTimes = new Map<string, number>();
+      const sessionPrefixes = new Map<
+        string,
+        { prefixHash: string; prefixBytes: number; cacheKey: string }
+      >();
+      const completedSessionLookups = new Set<string>();
+      const pendingSessionLookups = new Map<string, Promise<void>>();
       const activeSessions = new Map<
         string,
         { swarmId: string; modelId: string; cacheKey: string }
       >();
+      const projectId = ctx.location.project.id;
+      let reqTokenSeq = 0;
+      let disposed = false;
+      const eventController = new AbortController();
+      let eventIterator: AsyncIterator<unknown> | undefined;
+
+      const pushPendingReqToken = (sessionId: string, token: string): void => {
+        let list = pendingReqTokensBySession.get(sessionId);
+        if (!list) {
+          list = [];
+          pendingReqTokensBySession.set(sessionId, list);
+        }
+        list.push(token);
+      };
+
+      const shiftPendingReqToken = (sessionId: string): string | undefined => {
+        const list = pendingReqTokensBySession.get(sessionId);
+        if (!list || list.length === 0) return undefined;
+        const token = list.shift();
+        if (list.length === 0) {
+          pendingReqTokensBySession.delete(sessionId);
+        }
+        return token;
+      };
+
+      const ensureSessionRegistered = async (sessionId: string, agent?: string): Promise<void> => {
+        if (!sessionId) return;
+        const inflight = pendingSessionLookups.get(sessionId);
+        if (inflight) {
+          await inflight;
+          if (agent) topology.registerSession(sessionId, { agent });
+          return;
+        }
+        const hasKnownNode = topology.hasSession(sessionId);
+        if (hasKnownNode) {
+          if (agent) topology.registerSession(sessionId, { agent });
+          return;
+        }
+        if (
+          !completedSessionLookups.has(sessionId) &&
+          typeof ctx.session?.get === "function"
+        ) {
+          const lookup = (async () => {
+            let currentId: string | undefined = sessionId;
+            const seen = new Set<string>();
+            let depth = 0;
+            while (currentId && depth < 4 && !seen.has(currentId)) {
+              seen.add(currentId);
+              depth += 1;
+              const info: { parentID?: unknown; agent?: unknown } | undefined = await ctx.session
+                .get({ sessionID: currentId as Parameters<typeof ctx.session.get>[0]["sessionID"] })
+                .catch(() => undefined);
+              if (!info) break;
+              const parentId: string | undefined = info.parentID ? String(info.parentID) : undefined;
+              const infoAgent: string | undefined = info.agent
+                ? String(info.agent)
+                : currentId === sessionId
+                  ? agent
+                  : undefined;
+              topology.registerSession(currentId, {
+                ...(parentId ? { parentId } : {}),
+                ...(infoAgent ? { agent: infoAgent } : {}),
+              });
+              addBoundedSet(completedSessionLookups, currentId, MAX_TRACKED_SESSION_CACHE);
+              if (!parentId || topology.getNode(parentId)?.parentId || completedSessionLookups.has(parentId)) {
+                break;
+              }
+              currentId = parentId;
+            }
+          })().finally(() => {
+            addBoundedSet(completedSessionLookups, sessionId, MAX_TRACKED_SESSION_CACHE);
+            pendingSessionLookups.delete(sessionId);
+          });
+          pendingSessionLookups.set(sessionId, lookup);
+          await lookup;
+        }
+        topology.registerSession(sessionId, agent ? { agent } : undefined);
+      };
+
+      const handleSessionEvent = (rawEvent: unknown): void => {
+        if (!rawEvent || typeof rawEvent !== "object") return;
+        const evt = rawEvent as { type?: unknown; data?: Record<string, unknown> };
+        const data = evt.data;
+        if (!data || typeof data !== "object") return;
+        const sessionId = typeof data.sessionID === "string" ? data.sessionID : undefined;
+        if (!sessionId) return;
+
+        switch (evt.type) {
+          case "session.created": {
+            const parentId = typeof data.parentID === "string" ? data.parentID : undefined;
+            const agent = typeof data.agent === "string" ? data.agent : undefined;
+            topology.registerSession(sessionId, {
+              ...(parentId ? { parentId } : {}),
+              ...(agent ? { agent } : {}),
+            });
+            addBoundedSet(completedSessionLookups, sessionId, MAX_TRACKED_SESSION_CACHE);
+            break;
+          }
+          case "session.status": {
+            const statusObj = data.status as { type?: unknown } | undefined;
+            const statusType = statusObj?.type;
+            if (statusType === "busy" || statusType === "idle" || statusType === "retry") {
+              topology.setSessionStatus(sessionId, statusType);
+            }
+            break;
+          }
+          case "session.idle": {
+            topology.setSessionStatus(sessionId, "idle");
+            break;
+          }
+          case "session.deleted": {
+            topology.removeSession(sessionId);
+            sessionPrefixes.delete(sessionId);
+            completedSessionLookups.delete(sessionId);
+            pendingSessionLookups.delete(sessionId);
+            pendingReqTokensBySession.delete(sessionId);
+            activeSessions.delete(sessionId);
+            break;
+          }
+          default:
+            break;
+        }
+      };
+
+      if (typeof ctx.event?.subscribe === "function") {
+        void (async () => {
+          try {
+            const stream = ctx.event.subscribe({
+              types: ["session.created", "session.status", "session.idle", "session.deleted"],
+              signal: eventController.signal,
+            });
+            eventIterator = stream[Symbol.asyncIterator]();
+            while (!disposed) {
+              const step = await eventIterator.next();
+              if (step.done || disposed) break;
+              handleSessionEvent(step.value);
+            }
+          } catch {
+            // Event stream aborted or closed during shutdown.
+          }
+        })().catch(() => undefined);
+      }
 
       // Best-effort startup discovery — never block/crash OpenCode startup when offline.
       await client.discoverModels().catch(() => []);
@@ -322,23 +507,76 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         await ctx.session.hook(
           "context",
           async (input) => {
-            const cacheKey = computePrefixCacheKey(ctx.location.project.id, String(input.sessionID));
-            if (input.options.prompt_cache_key === undefined) {
-              input.options.prompt_cache_key = cacheKey;
-            }
+            const sessionId = String(input.sessionID);
+            const agent = input.agent ? String(input.agent) : undefined;
+            await ensureSessionRegistered(sessionId, agent);
+            const modelMeta = client.getCachedModel(String(input.model.id));
+
             if (config.injectSystemGuidance) {
               const alreadyInjected = input.system.some(
                 (part) =>
                   (part.metadata as Record<string, unknown> | undefined)?.source === SWARM_GUIDANCE_META_KEY,
               );
               if (!alreadyInjected) {
-                const guidance = buildSwarmSystemGuidance(client.getCachedModel(String(input.model.id)));
+                const guidance = buildSwarmSystemGuidance(modelMeta);
                 input.system.push({
                   type: "text",
                   text: guidance,
                   metadata: { source: SWARM_GUIDANCE_META_KEY },
                 });
               }
+            }
+
+            let staticSystemParts = input.system;
+            if (config.stabilizePrompt) {
+              const { ordered, staticCount } = partitionSystemParts(input.system);
+              input.system.splice(0, input.system.length, ...ordered);
+              staticSystemParts = ordered.slice(0, staticCount);
+              if (input.tools && typeof input.tools === "object") {
+                input.tools = canonicalizeToolMap(input.tools);
+              }
+            }
+
+            const prefixSegments: string[] = [];
+            for (const part of staticSystemParts) {
+              if (part && typeof part === "object" && "text" in part && typeof part.text === "string") {
+                prefixSegments.push(part.text);
+              }
+            }
+            if (input.tools && typeof input.tools === "object" && Object.keys(input.tools).length > 0) {
+              prefixSegments.push(`tools:${JSON.stringify(input.tools)}`);
+            }
+            const prefixText = prefixSegments.join("\n\0\n");
+
+            const fp = prefixText ? computePrefixFingerprint(prefixText) : undefined;
+            const topo = topology.getSessionContext(sessionId, {
+              projectId,
+              defaultToolLoopPinTtlS: config.defaultToolLoopPinTtlS,
+              maxPinTtlS: modelMeta?.prefixCache?.maxPinTtlS,
+            });
+            const { cacheKey } = computeHierarchicalCacheKey({
+              projectId,
+              rootSessionId: topo.rootSessionId,
+              sessionId,
+              ...(fp ? { canonicalPrefix: fp.prefixHash } : {}),
+              isSwarmCohort: topo.isSwarmCohort,
+            });
+
+            if (fp) {
+              setBoundedMap(
+                sessionPrefixes,
+                sessionId,
+                {
+                  prefixHash: fp.prefixHash,
+                  prefixBytes: fp.prefixBytes,
+                  cacheKey,
+                },
+                MAX_TRACKED_SESSION_CACHE,
+              );
+            }
+
+            if (input.options.prompt_cache_key === undefined) {
+              input.options.prompt_cache_key = cacheKey;
             }
           },
           { providerID: config.providerId },
@@ -358,31 +596,67 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             }
             const sessionId = String(input.sessionID);
             const modelId = String(input.model.id);
-            const cacheKey = computePrefixCacheKey(ctx.location.project.id, sessionId);
+            const agent = input.agent ? String(input.agent) : undefined;
+            await ensureSessionRegistered(sessionId, agent);
             const modelMeta = client.getCachedModel(modelId);
             const isPrimary = input.kind === "primary";
-            let active = activeSessions.get(sessionId);
+
+            if (isPrimary) {
+              const reqToken = `req_${++reqTokenSeq}`;
+              topology.beginRequest(sessionId, reqToken, config.requestTimeoutMs);
+              pushPendingReqToken(sessionId, reqToken);
+            }
+
+            const topo = topology.getSessionContext(sessionId, {
+              projectId,
+              defaultToolLoopPinTtlS: config.defaultToolLoopPinTtlS,
+              maxPinTtlS: modelMeta?.prefixCache?.maxPinTtlS,
+            });
+            const cachedPrefix = sessionPrefixes.get(sessionId);
+            const { cacheKey } = computeHierarchicalCacheKey({
+              projectId,
+              rootSessionId: topo.rootSessionId,
+              sessionId,
+              ...(cachedPrefix?.prefixHash ? { canonicalPrefix: cachedPrefix.prefixHash } : {}),
+              isSwarmCohort: topo.isSwarmCohort,
+            });
+
+            let active = activeSessions.get(topo.rootSessionId);
             if (isPrimary) {
               if (!active) {
-                active = { swarmId: createSwarmId(), modelId, cacheKey };
-                activeSessions.set(sessionId, active);
+                active = { swarmId: topo.swarmId, modelId, cacheKey };
+                activeSessions.set(topo.rootSessionId, active);
               } else {
                 active.modelId = modelId;
                 active.cacheKey = cacheKey;
               }
             }
-            const pinTtlS = isPrimary
-              ? clampPinTtlS(config.defaultToolLoopPinTtlS, modelMeta?.prefixCache?.maxPinTtlS)
-              : 0;
-            const affinityToken = client.getAffinityToken(`${modelId}\0${sessionId}`);
+
+            const pinTtlS = isPrimary ? topo.adaptivePinTtlS : 0;
+            const affinityToken = client.getAffinityToken(`${modelId}\0${topo.rootSessionId}`);
             const extHeaders = buildSwarmRequestHeaders({
               sendExtensionHeaders: config.sendExtensionHeaders,
               phase: mapRequestKindToPhase(input.kind),
               sessionId,
               cacheKey,
-              batchHint: 1,
-              swarmId: active?.swarmId,
-              role: "solo",
+              batchHint: topo.batchHint,
+              swarmId: topo.isSwarmCohort ? topo.swarmId : (active?.swarmId ?? topo.swarmId),
+              ...(topo.isSwarmCohort
+                ? {
+                    rootSessionId: topo.rootSessionId,
+                    branchKey: topo.branchKey,
+                    waveId: topo.waveId,
+                    swarmSize: topo.swarmSize,
+                    swarmRemaining: topo.swarmRemaining,
+                  }
+                : {}),
+              role: topo.role,
+              ...(cachedPrefix
+                ? {
+                    prefixHash: cachedPrefix.prefixHash,
+                    prefixBytes: cachedPrefix.prefixBytes,
+                  }
+                : {}),
               affinityToken,
               pinTtlS,
               cacheRelease: input.kind === "title" || input.kind === "compaction",
@@ -402,7 +676,13 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           "http.request",
           async (input) => {
             const startedAt = Date.now();
+            const sessionId = String(input.sessionID);
+            const isPrimary = input.kind === "primary";
+            const matchedToken = isPrimary ? shiftPendingReqToken(sessionId) : undefined;
             requestStartTimes.set(input.request, startedAt);
+            if (matchedToken) {
+              requestTokensByReq.set(input.request, { sessionId, token: matchedToken });
+            }
             try {
               const req = input.request;
               let nextHeaders: Headers | undefined;
@@ -424,14 +704,32 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               if (isChatPost) {
                 const rawText = await req.clone().text();
                 if (rawText) {
-                  const body = JSON.parse(rawText) as Record<string, unknown>;
-                  if (body && typeof body === "object" && !Array.isArray(body)) {
-                    let mutated = false;
+                  const parsed = JSON.parse(rawText) as Record<string, unknown>;
+                  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                    const stabilized = stabilizeChatCompletionsPayload(parsed, {
+                      stabilizePrompt: config.stabilizePrompt,
+                    });
+                    const body = stabilized.body;
+                    let mutated = stabilized.mutated;
+
                     if (body.prompt_cache_key === undefined) {
-                      body.prompt_cache_key = computePrefixCacheKey(
-                        ctx.location.project.id,
-                        String(input.sessionID),
-                      );
+                      const topo = topology.getSessionContext(sessionId, {
+                        projectId,
+                        defaultToolLoopPinTtlS: config.defaultToolLoopPinTtlS,
+                      });
+                      const fp = stabilized.prefixText
+                        ? computePrefixFingerprint(stabilized.prefixText)
+                        : undefined;
+                      const canonicalPrefix =
+                        fp?.prefixHash ?? sessionPrefixes.get(sessionId)?.prefixHash;
+                      const { cacheKey } = computeHierarchicalCacheKey({
+                        projectId,
+                        rootSessionId: topo.rootSessionId,
+                        sessionId,
+                        ...(canonicalPrefix ? { canonicalPrefix } : {}),
+                        isSwarmCohort: topo.isSwarmCohort,
+                      });
+                      body.prompt_cache_key = cacheKey;
                       mutated = true;
                     }
                     if (body.stream === true) {
@@ -447,6 +745,21 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                     }
                     if (mutated) {
                       mutatedBody = JSON.stringify(body);
+                    }
+
+                    if (config.sendExtensionHeaders && stabilized.prefixText) {
+                      const fp = computePrefixFingerprint(stabilized.prefixText);
+                      const targetHeaders = nextHeaders ?? new Headers(req.headers);
+                      targetHeaders.set("x-cheepinfra-prefix-hash", fp.prefixHash);
+                      targetHeaders.set("x-cheepinfra-prefix-bytes", String(fp.prefixBytes));
+                      if (stabilized.prefixBoundaryMsg !== undefined) {
+                        targetHeaders.set(
+                          "x-cheepinfra-prefix-boundary-msg",
+                          String(stabilized.prefixBoundaryMsg),
+                        );
+                      }
+                      nextHeaders = targetHeaders;
+                      headersChanged = true;
                     }
                   }
                 }
@@ -475,6 +788,9 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   });
                 }
                 requestStartTimes.set(input.request, startedAt);
+                if (matchedToken) {
+                  requestTokensByReq.set(input.request, { sessionId, token: matchedToken });
+                }
               }
             } catch {
               // Leave non-JSON or unreadable requests untouched.
@@ -488,24 +804,45 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         await ctx.session.hook(
           "http.response",
           async (input) => {
+            const sessionId = input.sessionID ? String(input.sessionID) : undefined;
+            const trackedReq = input.request ? requestTokensByReq.get(input.request) : undefined;
+            if (input.request) {
+              requestTokensByReq.delete(input.request);
+            }
+            const isPrimary = input.kind === undefined || input.kind === "primary";
+            const endSessionId = trackedReq?.sessionId ?? (isPrimary ? sessionId : undefined);
+            const endToken = trackedReq?.token ?? (isPrimary && sessionId ? shiftPendingReqToken(sessionId) : undefined);
+            let endedInflight = false;
+            const endInflightOnce = () => {
+              if (endedInflight || !endSessionId || !endToken) return;
+              endedInflight = true;
+              topology.endRequest(endSessionId, endToken);
+            };
+
             const headerInfo = telemetry.recordHttpResponse(input.response.headers);
             const modelId = input.model?.id ? String(input.model.id) : undefined;
             if (headerInfo.recommendedBatchSize !== undefined && modelId) {
               client.observeRecommendedBatch(modelId, headerInfo.recommendedBatchSize);
             }
-            if (headerInfo.affinityToken && modelId && input.sessionID) {
+            if (headerInfo.affinityToken && modelId && sessionId) {
+              const topo = topology.getSessionContext(sessionId, { projectId });
               client.observeAffinityToken(
-                `${modelId}\0${String(input.sessionID)}`,
+                `${modelId}\0${topo.rootSessionId}`,
                 headerInfo.affinityToken,
               );
             }
-            if (!input.response.ok || !input.response.body) return;
+            if (!input.response.ok || !input.response.body) {
+              endInflightOnce();
+              return;
+            }
 
             const startMs =
               (input.request ? requestStartTimes.get(input.request) : undefined) ?? Date.now();
-            input.response = tapResponseStream(input.response, {
+            const originalResponse = input.response;
+            const tappedResponse = tapResponseStream(originalResponse, {
               startMs,
               onComplete: ({ ttftMs, usage, hasUsage }) => {
+                endInflightOnce();
                 const pricing = modelId ? client.getCachedModel(modelId)?.pricing : undefined;
                 const recordTtft = !headerInfo.hasTtftHeader && ttftMs !== null ? ttftMs : null;
                 if (!hasUsage && recordTtft === null) return;
@@ -521,6 +858,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 });
               },
             });
+            input.response = tappedResponse;
+            if (tappedResponse === originalResponse) {
+              endInflightOnce();
+            }
           },
           { providerID: config.providerId },
         ),
@@ -528,19 +869,41 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
 
       registrations.push(
         await ctx.session.hook("experimental.idle", async (input) => {
-          if (input.background.length > 0) return;
           const sessionId = String(input.sessionID);
-          const active = activeSessions.get(sessionId);
+          topology.setSessionStatus(sessionId, "idle");
+          if (input.background.length > 0) return;
+          const topo = topology.getSessionContext(sessionId, { projectId });
+          if (topology.hasActiveChildren(topo.rootSessionId)) return;
+          const activeKey = activeSessions.has(topo.rootSessionId) ? topo.rootSessionId : sessionId;
+          const active = activeSessions.get(activeKey);
           if (!active) return;
-          activeSessions.delete(sessionId);
+          activeSessions.delete(activeKey);
           void client.completeSwarm(active.swarmId, {
             reason: "idle",
             cacheKeys: [active.cacheKey],
             model: active.modelId,
-            sessionId,
+            sessionId: topo.rootSessionId,
           });
         }),
       );
+
+      if (typeof ctx.tool?.hook === "function") {
+        registrations.push(
+          await ctx.tool.hook("execute.before", (input) => {
+            toolStartTimes.set(String(input.id), Date.now());
+          }),
+        );
+        registrations.push(
+          await ctx.tool.hook("execute.after", (input) => {
+            const callId = String(input.id);
+            const startMs = toolStartTimes.get(callId);
+            if (startMs !== undefined) {
+              toolStartTimes.delete(callId);
+              topology.recordToolDuration(String(input.sessionID), Math.max(1, Date.now() - startMs));
+            }
+          }),
+        );
+      }
 
       // 3. Register custom tools: cheepinfra_swarm & cheepinfra_models
       registrations.push(
@@ -742,6 +1105,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
 
       // 5. Return deterministic cleanup
       return async () => {
+        disposed = true;
+        eventController.abort();
+        void eventIterator?.return?.().catch(() => undefined);
+        eventIterator = undefined;
+        toolStartTimes.clear();
+        sessionPrefixes.clear();
+        completedSessionLookups.clear();
+        pendingSessionLookups.clear();
+        pendingReqTokensBySession.clear();
         for (const [sessionId, active] of activeSessions.entries()) {
           void client.completeSwarm(active.swarmId, {
             reason: "cleanup",

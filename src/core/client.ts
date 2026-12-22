@@ -1147,7 +1147,9 @@ export class CheepInfraClient {
         batchSize >= 2 &&
         !masterController.signal.aborted
       ) {
-        const supportsSingleFlight = modelMeta?.prefixCache?.supportsSingleFlight === true;
+        const supportsSingleFlight =
+          this.config.sendExtensionHeaders &&
+          modelMeta?.prefixCache?.supportsSingleFlight === true;
         const supportsWarm =
           this.config.sendExtensionHeaders &&
           modelMeta?.prefixCache?.supportsPrefixWarm === true &&
@@ -1527,7 +1529,6 @@ export class CheepInfraClient {
                 };
               } catch (err) {
                 const durationMs = Math.max(1, Date.now() - workerStart);
-                prefixKnownWarm = true;
                 const cancelled = isAbortError(err, opts.signal);
                 completedCount += 1;
                 opts.onProgress?.({
@@ -1681,6 +1682,24 @@ export class CheepInfraClient {
           ? Math.round((totalCompletionTokens / (totalDurationMs / 1000)) * 10) / 10
           : null;
 
+      const succeededDurations = results
+        .filter((r) => r.status === "ok" && Number.isFinite(r.durationMs) && r.durationMs > 0)
+        .map((r) => r.durationMs)
+        .sort((a, b) => a - b);
+      let barrierMs: number | undefined;
+      let stragglerRatio: number | undefined;
+      if (succeededDurations.length >= 2) {
+        barrierMs = succeededDurations[succeededDurations.length - 1];
+        const mid = Math.floor(succeededDurations.length / 2);
+        const medianMs =
+          succeededDurations.length % 2 === 1
+            ? succeededDurations[mid]
+            : (succeededDurations[mid - 1] + succeededDurations[mid]) / 2;
+        if (medianMs > 0) {
+          stragglerRatio = Math.round((barrierMs / medianMs) * 100) / 100;
+        }
+      }
+
       const estimatedInputSavingsUsd =
         modelMeta?.pricing && totalPromptTokens > 0
           ? computeUsageCostBreakdown(
@@ -1711,6 +1730,8 @@ export class CheepInfraClient {
         totalCachedTokens,
         totalCompletionTokens,
         aggTokPerSec,
+        ...(barrierMs !== undefined ? { barrierMs } : {}),
+        ...(stragglerRatio !== undefined ? { stragglerRatio } : {}),
         ...(estimatedInputSavingsUsd !== undefined ? { estimatedInputSavingsUsd } : {}),
         results,
       };

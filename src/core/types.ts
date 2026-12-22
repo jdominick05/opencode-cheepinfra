@@ -84,6 +84,7 @@ export interface CheepInfraPluginConfig {
   retryBaseDelayMs: number;
   retryMaxDelayMs: number;
   sendExtensionHeaders: boolean;
+  stabilizePrompt: boolean;
   warmThresholdBytes: number;
   warmTimeoutMs: number;
   leaderStaggerCapMs: number;
@@ -163,6 +164,8 @@ export interface SwarmRunResult {
   totalCachedTokens: number;
   totalCompletionTokens: number;
   aggTokPerSec: number | null;
+  barrierMs?: number;
+  stragglerRatio?: number;
   estimatedInputSavingsUsd?: number;
   results: SwarmTaskResult[];
 }
@@ -179,6 +182,8 @@ export interface SessionTelemetrySnapshot {
   completionTokens: number;
   cacheHitPct: number;
   avgTtftMs: number | null;
+  barrierP95Ms: number | null;
+  avgStragglerRatio: number | null;
   cacheStatusCounts: {
     hit: number;
     partial: number;
@@ -251,6 +256,7 @@ export function resolveConfig(
     retryBaseDelayMs: readPosInt(raw.retryBaseDelayMs, 250, 10),
     retryMaxDelayMs: readPosInt(raw.retryMaxDelayMs, 30_000, 50),
     sendExtensionHeaders: readBool(raw.sendExtensionHeaders, true),
+    stabilizePrompt: readBool(raw.stabilizePrompt, true),
     warmThresholdBytes: readPosInt(raw.warmThresholdBytes, 16_384, 0),
     warmTimeoutMs: readPosInt(raw.warmTimeoutMs, 10_000, 100),
     leaderStaggerCapMs: readPosInt(raw.leaderStaggerCapMs, 2_500, 10),
