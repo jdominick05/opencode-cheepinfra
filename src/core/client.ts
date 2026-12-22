@@ -18,6 +18,7 @@ import {
 import {
   createExperimentSnapshot,
   formatTenantScopedProjectId,
+  isValidReasoningEffort,
   type ExperimentConfigSnapshot,
   type ExperimentFallbackEvent,
   type UnsupportedControlNotice,
@@ -1217,11 +1218,19 @@ export class CheepInfraClient {
       this.researchTelemetry?.recordSwarmRunObserved(resolvedDepth);
     }
     const effort = (
-      opts.effort ??
       expCfg?.reasoningEffort ??
+      opts.effort ??
       this.config.defaultEffort ??
       modelMeta?.defaultEffort
     )?.toLowerCase();
+    if (expCfg?.strictReasoningEffort === true && !isValidReasoningEffort(effort)) {
+      throw new Error(
+        `strictReasoningEffort=true requires a valid pinned reasoning_effort (low|medium|high|xhigh) on every /chat/completions dispatch (resolved: ${effort ?? "undefined"}).`,
+      );
+    }
+    const effectiveLcpTokens = opts.lcpTokens ?? expCfg?.lcpTokens;
+    const effectivePageSizeTokens = opts.pageSizeTokens ?? expCfg?.pageSizeTokens;
+    const effectiveSlidingWindowTokens = opts.slidingWindowTokens ?? expCfg?.slidingWindowTokens;
     const sessionId = opts.sessionId ?? runId;
     const swarmId = opts.swarmId ?? createSwarmId();
     const cacheKey = cacheSharing
@@ -1764,6 +1773,9 @@ export class CheepInfraClient {
               let queueDepth: number | undefined;
               let physicalBatchOccupancy: number | undefined;
               let compiledBatchBucket: number | undefined;
+              let physicalKvSharedPages: number | undefined;
+              let acceleratorWideOccupancy: number | undefined;
+              let fanoutBudget: number | undefined;
               let backendRequestId: string | undefined;
               let responseId: string | undefined;
               let responseSystemFingerprint: string | undefined;
@@ -1812,6 +1824,10 @@ export class CheepInfraClient {
                   swarmRemaining: waveRemaining,
                   sessionId,
                   swarmId,
+                  agentId: task.id,
+                  parentAgentId: opts.parentAgentId ?? sessionId,
+                  rootSessionId: opts.rootSessionId ?? opts.sessionId ?? sessionId,
+                  depth: resolvedDepth,
                   signal: masterController.signal,
                   leaseTimeoutMs: Math.max(this.config.requestTimeoutMs, 60_000),
                 });
@@ -1834,6 +1850,7 @@ export class CheepInfraClient {
                   swarmId,
                   waveId,
                   ...(useSeed ? { seed: configuredSeed } : {}),
+                  ...(effort ? { reasoningEffort: effort } : { reasoningEffort: null }),
                 });
                 tracker.state = "warming";
                 tracker.startedAtMs = workerStart;
@@ -2100,6 +2117,9 @@ export class CheepInfraClient {
                 queueDepth = mergedMeta.queueDepth;
                 physicalBatchOccupancy = mergedMeta.physicalBatchOccupancy;
                 compiledBatchBucket = mergedMeta.compiledBatchBucket;
+                physicalKvSharedPages = mergedMeta.physicalKvSharedPages;
+                acceleratorWideOccupancy = mergedMeta.acceleratorWideOccupancy;
+                fanoutBudget = mergedMeta.fanoutBudget;
                 const finalBackendRequestId = backendRequestId ?? responseId;
 
                 if (useSeed && !responseSystemFingerprint && seedAppliedHeader !== true && !isSeedUnconfirmed()) {
@@ -2143,6 +2163,10 @@ export class CheepInfraClient {
                   serverBatchSize: reportedBatchSize,
                   physicalBatchOccupancy,
                   compiledBatchBucket,
+                  physicalKvSharedPages,
+                  acceleratorWideOccupancy,
+                  fanoutBudget,
+                  ...(effort ? { reasoningEffort: effort } : { reasoningEffort: null }),
                 });
                 this.researchTelemetry?.setAgentState(task.id, "done");
                 emitLiveProgress(
@@ -2181,6 +2205,11 @@ export class CheepInfraClient {
                     ...(queueDepth !== undefined ? { queueDepth } : {}),
                     ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
                     ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+                    ...(physicalKvSharedPages !== undefined ? { physicalKvSharedPages } : {}),
+                    ...(acceleratorWideOccupancy !== undefined
+                      ? { acceleratorWideOccupancy }
+                      : {}),
+                    ...(fanoutBudget !== undefined ? { fanoutBudget } : {}),
                     ...(finalBackendRequestId ? { backendRequestId: finalBackendRequestId } : {}),
                     ...(responseId ? { responseId } : {}),
                     ...(attempts > 0 ? { retries: attempts } : {}),
@@ -2217,6 +2246,10 @@ export class CheepInfraClient {
                   serverBatchSize: reportedBatchSize,
                   physicalBatchOccupancy,
                   compiledBatchBucket,
+                  physicalKvSharedPages,
+                  acceleratorWideOccupancy,
+                  fanoutBudget,
+                  ...(effort ? { reasoningEffort: effort } : { reasoningEffort: null }),
                   error: tracker.error,
                 });
                 this.researchTelemetry?.setAgentState(task.id, cancelled ? "cancelled" : "error", {
@@ -2518,6 +2551,13 @@ export class CheepInfraClient {
           ? {
               workerPromptTokens: firstWaveWorkerPrompts,
               workerCachedTokens: firstWaveWorkerCached,
+              ...(effectiveLcpTokens !== undefined ? { lcpTokens: effectiveLcpTokens } : {}),
+              ...(effectivePageSizeTokens !== undefined
+                ? { pageSizeTokens: effectivePageSizeTokens }
+                : {}),
+              ...(effectiveSlidingWindowTokens !== undefined
+                ? { slidingWindowTokens: effectiveSlidingWindowTokens }
+                : {}),
               ...(firstWaveAlignedTokens.length > 0
                 ? { measuredAlignedTokens: firstWaveAlignedTokens }
                 : {}),

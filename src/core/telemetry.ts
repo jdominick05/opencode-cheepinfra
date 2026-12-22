@@ -23,6 +23,7 @@ export interface HttpResponseHeaderFlags {
   hasStragglerBoostedTrue?: boolean;
   hasPhysicalBatchOccupancy?: boolean;
   hasCompiledBatchBucket?: boolean;
+  hasFanoutBudget?: boolean;
 }
 
 function roundUsd(value: number): number {
@@ -120,6 +121,11 @@ export class TelemetryTracker {
   private prefixUnalignedTokens = 0;
   private lastQueueDepth: number | null = null;
   private peakQueueDepth: number | null = null;
+  private lastFanoutBudget: number | null = null;
+  private backgroundTitleRequests = 0;
+  private backgroundTitlePromptTokens = 0;
+  private backgroundTitleCachedPromptTokens = 0;
+  private backgroundTitleCompletionTokens = 0;
   private cacheStatusCounts: Record<CacheStatus, number> = {
     hit: 0,
     partial: 0,
@@ -322,6 +328,48 @@ export class TelemetryTracker {
     }
   }
 
+  private recordFanoutBudget(fanoutBudget: number | undefined): void {
+    if (typeof fanoutBudget !== "number" || !Number.isFinite(fanoutBudget) || fanoutBudget < 1) {
+      return;
+    }
+    this.lastFanoutBudget = Math.floor(fanoutBudget);
+  }
+
+  recordBackgroundTitleRequest(): void {
+    this.backgroundTitleRequests += 1;
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
+  recordBackgroundTitleUsage(usage: {
+    promptTokens?: number;
+    cachedTokens?: number;
+    completionTokens?: number;
+  }): void {
+    const p =
+      typeof usage.promptTokens === "number" &&
+      Number.isFinite(usage.promptTokens) &&
+      usage.promptTokens > 0
+        ? Math.floor(usage.promptTokens)
+        : 0;
+    const rawCached =
+      typeof usage.cachedTokens === "number" &&
+      Number.isFinite(usage.cachedTokens) &&
+      usage.cachedTokens > 0
+        ? Math.floor(usage.cachedTokens)
+        : 0;
+    const cached = p > 0 ? Math.min(p, rawCached) : rawCached;
+    const c =
+      typeof usage.completionTokens === "number" &&
+      Number.isFinite(usage.completionTokens) &&
+      usage.completionTokens > 0
+        ? Math.floor(usage.completionTokens)
+        : 0;
+    this.backgroundTitlePromptTokens += p;
+    this.backgroundTitleCachedPromptTokens += cached;
+    this.backgroundTitleCompletionTokens += c;
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
   recordClientConcurrency(input: { requested?: number; actualSimultaneous?: number }): void {
     if (
       typeof input.requested === "number" &&
@@ -383,6 +431,7 @@ export class TelemetryTracker {
     stragglerBoosted?: boolean;
     physicalBatchOccupancy?: number;
     compiledBatchBucket?: number;
+    fanoutBudget?: number;
   }): void {
     this.recordCacheMeta(meta);
     this.recordPrefixAlignment(meta.prefixAlignedTokens, meta.prefixUnalignedTokens);
@@ -391,6 +440,7 @@ export class TelemetryTracker {
       this.stragglerBoostCount += 1;
     }
     this.recordOccupancy(meta.physicalBatchOccupancy, meta.compiledBatchBucket);
+    this.recordFanoutBudget(meta.fanoutBudget);
   }
 
   private accumulateModelUsage(
@@ -428,6 +478,7 @@ export class TelemetryTracker {
     stragglerBoosted?: boolean;
     physicalBatchOccupancy?: number;
     compiledBatchBucket?: number;
+    fanoutBudget?: number;
     recorded: HttpResponseHeaderFlags;
   } {
     const parsed = parseSwarmResponseHeaders(headers);
@@ -456,6 +507,7 @@ export class TelemetryTracker {
       hasStragglerBoostedTrue: parsed.stragglerBoosted === true,
       hasPhysicalBatchOccupancy: parsed.physicalBatchOccupancy !== undefined,
       hasCompiledBatchBucket: parsed.compiledBatchBucket !== undefined,
+      hasFanoutBudget: parsed.fanoutBudget !== undefined,
     };
 
     return {
@@ -486,6 +538,7 @@ export class TelemetryTracker {
       ...(parsed.compiledBatchBucket !== undefined
         ? { compiledBatchBucket: parsed.compiledBatchBucket }
         : {}),
+      ...(parsed.fanoutBudget !== undefined ? { fanoutBudget: parsed.fanoutBudget } : {}),
       recorded,
     };
   }
@@ -534,6 +587,9 @@ export class TelemetryTracker {
       : undefined;
     if (occToRecord !== undefined || bucketToRecord !== undefined) {
       this.recordOccupancy(occToRecord, bucketToRecord);
+    }
+    if (!recordedHeaders?.hasFanoutBudget && meta.fanoutBudget !== undefined) {
+      this.recordFanoutBudget(meta.fanoutBudget);
     }
     this.lastUpdatedAt = new Date().toISOString();
   }
@@ -715,6 +771,7 @@ export class TelemetryTracker {
         stragglerBoosted?: boolean;
         physicalBatchOccupancy?: number;
         compiledBatchBucket?: number;
+        fanoutBudget?: number;
       }>;
     },
   ): void {
@@ -836,6 +893,11 @@ export class TelemetryTracker {
     this.prefixUnalignedTokens = 0;
     this.lastQueueDepth = null;
     this.peakQueueDepth = null;
+    this.lastFanoutBudget = null;
+    this.backgroundTitleRequests = 0;
+    this.backgroundTitlePromptTokens = 0;
+    this.backgroundTitleCachedPromptTokens = 0;
+    this.backgroundTitleCompletionTokens = 0;
     this.cacheStatusCounts = { hit: 0, partial: 0, miss: 0, coalesced: 0 };
     this.coalescedWaitSumMs = 0;
     this.coalescedWaitSamples = 0;
@@ -986,6 +1048,13 @@ export class TelemetryTracker {
       prefixAlignmentPct,
       lastQueueDepth: this.lastQueueDepth,
       peakQueueDepth: this.peakQueueDepth,
+      lastFanoutBudget: this.lastFanoutBudget,
+      backgroundTitleRequests: this.backgroundTitleRequests,
+      backgroundTitleTokens: {
+        promptTokens: this.backgroundTitlePromptTokens,
+        cachedPromptTokens: this.backgroundTitleCachedPromptTokens,
+        completionTokens: this.backgroundTitleCompletionTokens,
+      },
       cacheStatusCounts: { ...this.cacheStatusCounts },
       avgCoalescedWaitMs:
         this.coalescedWaitSamples > 0

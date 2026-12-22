@@ -1,8 +1,10 @@
 import type { BudgetTransitionEvent, ConcurrencyBudgetSnapshot } from "./concurrency-budget.js";
 import {
+  VALID_TREATMENT_IDS,
   computeConfigHash,
   type ExperimentConfigSnapshot,
   type ExperimentFallbackEvent,
+  type TreatmentId,
   type UnsupportedControlNotice,
 } from "./experiment.js";
 import type { GeneralizedPrefixCeiling } from "./hierarchy.js";
@@ -24,6 +26,7 @@ export type AgentLifecycleState =
 
 export type ResearchEventType =
   | "experiment.start"
+  | "run_start"
   | "experiment.end"
   | "agent.spawn"
   | "agent.state"
@@ -42,6 +45,51 @@ export type ResearchEventType =
   | "verification.check"
   | "verification.complete"
   | "workspace.integrate";
+
+export const VALID_EVENT_TYPES: readonly ResearchEventType[] = Object.freeze([
+  "experiment.start",
+  "run_start",
+  "experiment.end",
+  "agent.spawn",
+  "agent.state",
+  "request.start",
+  "request.ttft",
+  "request.complete",
+  "request.retry",
+  "request.error",
+  "request.cancel",
+  "budget.transition",
+  "tool.start",
+  "tool.end",
+  "control.unsupported",
+  "control.fallback",
+  "escalation.raised",
+  "verification.check",
+  "verification.complete",
+  "workspace.integrate",
+]);
+
+export interface PluginHookAudit {
+  providerIdMatched: boolean;
+  systemGuidanceInjected: boolean;
+  registeredTools: string[];
+  delegationToolsStripped: boolean;
+  firstTurnPromptTokens: number | null;
+  reasoningEffortSent: string | null;
+}
+
+export type ParentSuspensionMode =
+  | "headless_zero_lease"
+  | "native_stream_end_release"
+  | "host_suspend_unavailable";
+
+export interface MultiplexCohortTags {
+  cohortId: string;
+  equalCapacityArm: string;
+  customerCount: number;
+  agentsPerCustomer: number;
+  customerIndex: number;
+}
 
 export interface ResearchEvent {
   schemaVersion: typeof RESEARCH_SCHEMA_VERSION;
@@ -86,6 +134,15 @@ export interface UnavailableMetricEntry {
 export interface ResearchExperimentReceipt {
   schemaVersion: typeof RESEARCH_SCHEMA_VERSION;
   experimentId: string;
+  treatmentId: TreatmentId | null;
+  submittedWorkloadHash: string | null;
+  parentSuspensionMode: ParentSuspensionMode;
+  concurrencyBudgetScope: "plugin_instance_only";
+  cohortId?: string;
+  equalCapacityArm?: string;
+  customerCount?: number;
+  agentsPerCustomer?: number;
+  customerIndex?: number;
   startedAt: string;
   endedAt: string;
   softwareVersions: {
@@ -105,6 +162,14 @@ export interface ResearchExperimentReceipt {
     cancelledRequests: number;
     totalRetries: number;
     backendRequestIds: string[];
+    pluginHookAudit: PluginHookAudit | null;
+    parentChildConcurrentLeaseOverlapMs: number;
+    acceleratorWideOccupancy: number | null;
+    lastFanoutBudget: number | null;
+    prefixEfficiency: {
+      logicalCachedTokens: number;
+      physicalKvSharedPages: number | null;
+    };
     concurrency: {
       requestedPeak: number;
       actualSimultaneousPeak: number;
@@ -152,10 +217,16 @@ export interface ResearchExperimentReceipt {
     timeWeightedQueuedDepth: number;
     timeWeightedPhysicalOccupancy: number | null;
     effectivePromptTokPerSec: number | null;
+    physicalPrefillTokPerSec: number | null;
     aggDecodeTokPerSec: number | null;
     cacheHitPct: number | null;
     delegatedTokenSharePct: number | null;
     prefixCeiling: GeneralizedPrefixCeiling | null;
+    prefixEfficiency: {
+      avoidedPrefillTokens: number | null;
+      effectivePromptTokPerSec: number | null;
+      physicalPrefillTokPerSec: number | null;
+    };
     estimatedInputSavingsUsd: number | null;
   };
   unavailable: UnavailableMetricEntry[];
@@ -172,6 +243,10 @@ const FORBIDDEN_TELEMETRY_KEYS = new Set([
   "raw_tool_output",
   "toolOutput",
   "tool_output",
+  "apiKey",
+  "api_key",
+  "authorization",
+  "secret",
 ]);
 
 function stripForbiddenKeys(data: Record<string, unknown>): Record<string, unknown> {
@@ -288,6 +363,29 @@ export class ResearchTelemetryRecorder {
   private activeIntegralMs = 0;
   private queuedIntegralMs = 0;
 
+  private readonly activeLeaseLineage = new Map<
+    number,
+    {
+      agentId?: string;
+      parentAgentId?: string;
+      rootSessionId?: string;
+      depth: number;
+      sessionId?: string;
+    }
+  >();
+  private lastOverlapCheckMs: number;
+  private parentChildConcurrentLeaseOverlapMs = 0;
+  private parentSuspensionMode: ParentSuspensionMode = "host_suspend_unavailable";
+  private submittedWorkloadHash: string | null = null;
+  private multiplexTags: MultiplexCohortTags | null = null;
+  private pluginHookAudit: PluginHookAudit | null = null;
+  private physicalKvSharedPages: number | null = null;
+  private acceleratorWideOccupancySum = 0;
+  private acceleratorWideOccupancySamples = 0;
+  private lastFanoutBudget: number | null = null;
+  private firstTurnPromptTokens: number | null = null;
+  private lastReasoningEffortSent: string | null = null;
+
   private lastOccupancyTsMs: number | null = null;
   private lastOccupancyVal: number | null = null;
   private occupancyIntegralMs = 0;
@@ -340,7 +438,7 @@ export class ResearchTelemetryRecorder {
     configSnapshot?: ExperimentConfigSnapshot;
     budgetSnapshotProvider?: () => ConcurrencyBudgetSnapshot;
   }) {
-    this.pluginVersion = opts?.pluginVersion ?? "0.6.0";
+    this.pluginVersion = opts?.pluginVersion ?? "0.6.1";
     this.configSnapshot = opts?.configSnapshot ?? null;
     this.experimentId = opts?.experimentId ?? opts?.configSnapshot?.experimentId ?? "exp_default";
     this.budgetSnapshotProvider = opts?.budgetSnapshotProvider;
@@ -348,13 +446,59 @@ export class ResearchTelemetryRecorder {
     this.startedAtMs = now;
     this.startedAtIso = new Date(now).toISOString();
     this.lastBudgetTsMs = now;
+    this.lastOverlapCheckMs = now;
   }
 
   setBudgetSnapshotProvider(provider?: () => ConcurrencyBudgetSnapshot): void {
     this.budgetSnapshotProvider = provider;
   }
 
-  startExperiment(snapshot: ExperimentConfigSnapshot, opts?: { requestedConcurrency?: number }): void {
+  setParentSuspensionMode(mode: ParentSuspensionMode): void {
+    this.parentSuspensionMode = mode;
+  }
+
+  setSubmittedWorkloadHash(hash: string | null): void {
+    this.submittedWorkloadHash = hash && hash.trim() ? hash.trim() : null;
+  }
+
+  setMultiplexTags(tags: MultiplexCohortTags | null): void {
+    this.multiplexTags = tags ? { ...tags } : null;
+  }
+
+  recordPluginHookAudit(audit: Partial<PluginHookAudit>): void {
+    const prev: PluginHookAudit = this.pluginHookAudit ?? {
+      providerIdMatched: false,
+      systemGuidanceInjected: false,
+      registeredTools: [],
+      delegationToolsStripped: false,
+      firstTurnPromptTokens: this.firstTurnPromptTokens,
+      reasoningEffortSent: this.lastReasoningEffortSent,
+    };
+    this.pluginHookAudit = {
+      providerIdMatched: audit.providerIdMatched ?? prev.providerIdMatched,
+      systemGuidanceInjected: audit.systemGuidanceInjected ?? prev.systemGuidanceInjected,
+      registeredTools: audit.registeredTools ? [...audit.registeredTools] : [...prev.registeredTools],
+      delegationToolsStripped: audit.delegationToolsStripped ?? prev.delegationToolsStripped,
+      firstTurnPromptTokens:
+        audit.firstTurnPromptTokens !== undefined
+          ? audit.firstTurnPromptTokens
+          : (prev.firstTurnPromptTokens ?? this.firstTurnPromptTokens),
+      reasoningEffortSent:
+        audit.reasoningEffortSent !== undefined
+          ? audit.reasoningEffortSent
+          : (prev.reasoningEffortSent ?? this.lastReasoningEffortSent),
+    };
+  }
+
+  startExperiment(
+    snapshot: ExperimentConfigSnapshot,
+    opts?: {
+      requestedConcurrency?: number;
+      submittedWorkloadHash?: string | null;
+      multiplexTags?: MultiplexCohortTags | null;
+      parentSuspensionMode?: ParentSuspensionMode;
+    },
+  ): void {
     const now = Date.now();
     this.configSnapshot = snapshot;
     this.experimentId = snapshot.experimentId;
@@ -363,18 +507,41 @@ export class ResearchTelemetryRecorder {
     this.endedAtMs = null;
     this.endedAtIso = null;
     this.lastBudgetTsMs = now;
+    this.lastOverlapCheckMs = now;
+    if (opts?.submittedWorkloadHash !== undefined) {
+      this.setSubmittedWorkloadHash(opts.submittedWorkloadHash);
+    }
+    if (opts?.multiplexTags !== undefined) {
+      this.setMultiplexTags(opts.multiplexTags);
+    }
+    if (opts?.parentSuspensionMode !== undefined) {
+      this.setParentSuspensionMode(opts.parentSuspensionMode);
+    }
     if (opts?.requestedConcurrency && opts.requestedConcurrency > this.requestedConcurrencyPeak) {
       this.requestedConcurrencyPeak = Math.floor(opts.requestedConcurrency);
     }
     this.recordEvent("experiment.start", {
       configHash: snapshot.configHash,
+      treatmentId: snapshot.treatmentId,
+      submittedWorkloadHash: this.submittedWorkloadHash,
       assignedTreatment: snapshot.config.assignedTreatment,
       delegationEnabled: snapshot.config.delegationEnabled,
       fixedGlobalConcurrencyCap: snapshot.config.fixedGlobalConcurrencyCap ?? null,
       adaptiveBatching: snapshot.config.adaptiveBatching,
+      reasoningEffort: snapshot.reasoningEffort,
+      titleHelperPolicy: snapshot.titleHelperPolicy,
+      titleHelperMaxTokens: snapshot.titleHelperMaxTokens,
       cacheControls: { ...snapshot.config.cacheControls },
       toolPermissions: snapshot.config.toolPermissions,
       tenantId: snapshot.config.tenantId ?? null,
+    });
+    this.recordEvent("run_start", {
+      submittedWorkloadHash: this.submittedWorkloadHash,
+      treatmentId: snapshot.treatmentId,
+      assignedTreatment: snapshot.config.assignedTreatment,
+      configHash: snapshot.configHash,
+      reasoningEffort: snapshot.reasoningEffort,
+      ...(this.multiplexTags ? { ...this.multiplexTags } : {}),
     });
     for (const fb of snapshot.initialFallbacks) {
       this.recordFallback(fb);
@@ -385,6 +552,7 @@ export class ResearchTelemetryRecorder {
     const now = Date.now();
     this.integrateBudgetTo(now);
     this.integrateOccupancyTo(now);
+    this.integrateOverlapTo(now);
     this.endedAtMs = now;
     this.endedAtIso = new Date(now).toISOString();
     this.recordEvent("experiment.end", {
@@ -399,7 +567,8 @@ export class ResearchTelemetryRecorder {
   }
 
   recordEvent(type: ResearchEventType, data: Record<string, unknown>, tsMs: number = Date.now()): ResearchEvent {
-    const sanitized = stripForbiddenKeys(data);
+    const withCohort = this.multiplexTags ? { ...this.multiplexTags, ...data } : data;
+    const sanitized = stripForbiddenKeys(withCohort);
     const evt: ResearchEvent = {
       schemaVersion: RESEARCH_SCHEMA_VERSION,
       experimentId: this.experimentId,
@@ -435,9 +604,80 @@ export class ResearchTelemetryRecorder {
     }
   }
 
+  private isAncestorOf(potentialAncestorId: string, candidateId: string): boolean {
+    if (!potentialAncestorId || !candidateId || potentialAncestorId === candidateId) return false;
+    let cur = this.agents.get(candidateId)?.parentAgentId;
+    let steps = 0;
+    while (cur && steps < 16) {
+      if (cur === potentialAncestorId) return true;
+      cur = this.agents.get(cur)?.parentAgentId;
+      steps += 1;
+    }
+    return false;
+  }
+
+  private hasActiveParentChildOverlap(): boolean {
+    if (this.activeLeaseLineage.size < 2) return false;
+    const leases = [...this.activeLeaseLineage.values()];
+    for (let i = 0; i < leases.length; i += 1) {
+      const a = leases[i];
+      for (let j = i + 1; j < leases.length; j += 1) {
+        const b = leases[j];
+        if (a.agentId && b.parentAgentId && a.agentId === b.parentAgentId) return true;
+        if (b.agentId && a.parentAgentId && b.agentId === a.parentAgentId) return true;
+        if (a.agentId && b.agentId) {
+          if (this.isAncestorOf(a.agentId, b.agentId) || this.isAncestorOf(b.agentId, a.agentId)) {
+            return true;
+          }
+        }
+        if (
+          a.rootSessionId &&
+          b.rootSessionId &&
+          a.rootSessionId === b.rootSessionId &&
+          a.depth !== b.depth
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private integrateOverlapTo(tsMs: number): void {
+    if (this.activeLeaseLineage.size === 0) {
+      if (tsMs > this.lastOverlapCheckMs) {
+        this.lastOverlapCheckMs = tsMs;
+      }
+      return;
+    }
+    const clampedTs = Math.max(this.lastOverlapCheckMs, tsMs);
+    const dt = clampedTs - this.lastOverlapCheckMs;
+    if (dt > 0 && this.hasActiveParentChildOverlap()) {
+      this.parentChildConcurrentLeaseOverlapMs += dt;
+    }
+    this.lastOverlapCheckMs = clampedTs;
+  }
+
   recordBudgetTransition(event: BudgetTransitionEvent): void {
     const tsMs = event.tsMs;
     this.integrateBudgetTo(tsMs);
+    this.integrateOverlapTo(tsMs);
+    if (event.leaseId !== undefined) {
+      if (event.type === "acquire" || event.type === "reclaim") {
+        this.activeLeaseLineage.set(event.leaseId, {
+          ...(event.agentId ? { agentId: event.agentId } : {}),
+          ...(event.parentAgentId ? { parentAgentId: event.parentAgentId } : {}),
+          ...(event.rootSessionId ? { rootSessionId: event.rootSessionId } : {}),
+          depth:
+            typeof event.depth === "number" && Number.isFinite(event.depth)
+              ? Math.max(0, Math.floor(event.depth))
+              : 0,
+          ...(event.sessionId ? { sessionId: event.sessionId } : {}),
+        });
+      } else if (event.type === "release") {
+        this.activeLeaseLineage.delete(event.leaseId);
+      }
+    }
     this.lastBudgetActive = Math.max(0, event.currentActive);
     this.lastBudgetQueued = Math.max(0, event.currentQueued);
     if (this.lastBudgetActive > this.actualSimultaneousPeak) {
@@ -449,6 +689,11 @@ export class ResearchTelemetryRecorder {
         transition: event.type,
         currentActive: event.currentActive,
         currentQueued: event.currentQueued,
+        ...(event.leaseId !== undefined ? { leaseId: event.leaseId } : {}),
+        ...(event.agentId ? { agentId: event.agentId } : {}),
+        ...(event.parentAgentId ? { parentAgentId: event.parentAgentId } : {}),
+        ...(event.rootSessionId ? { rootSessionId: event.rootSessionId } : {}),
+        ...(event.depth !== undefined ? { depth: event.depth } : {}),
         ...(event.modelId ? { modelId: event.modelId } : {}),
         ...(event.role ? { role: event.role } : {}),
         ...(event.priority !== undefined ? { priority: event.priority } : {}),
@@ -615,10 +860,14 @@ export class ResearchTelemetryRecorder {
     swarmId?: string;
     waveId?: string;
     seed?: number;
+    reasoningEffort?: string | null;
     tsMs?: number;
   }): void {
     const tsMs = opts.tsMs ?? Date.now();
     this.totalRequests += 1;
+    if (opts.reasoningEffort && opts.reasoningEffort.trim()) {
+      this.lastReasoningEffortSent = opts.reasoningEffort.trim().toLowerCase();
+    }
     this.recordEvent(
       "request.start",
       {
@@ -632,6 +881,7 @@ export class ResearchTelemetryRecorder {
         ...(opts.swarmId ? { swarmId: opts.swarmId } : {}),
         ...(opts.waveId ? { waveId: opts.waveId } : {}),
         ...(opts.seed !== undefined ? { seed: opts.seed } : {}),
+        ...(opts.reasoningEffort !== undefined ? { reasoningEffort: opts.reasoningEffort } : {}),
       },
       tsMs,
     );
@@ -678,6 +928,10 @@ export class ResearchTelemetryRecorder {
     serverBatchSize?: number;
     physicalBatchOccupancy?: number;
     compiledBatchBucket?: number;
+    physicalKvSharedPages?: number;
+    acceleratorWideOccupancy?: number;
+    fanoutBudget?: number;
+    reasoningEffort?: string | null;
     error?: string;
     tsMs?: number;
   }): void {
@@ -731,9 +985,43 @@ export class ResearchTelemetryRecorder {
       this.lastCompiledBatchBucket = Math.floor(opts.compiledBatchBucket);
     }
 
+    if (
+      typeof opts.physicalKvSharedPages === "number" &&
+      Number.isFinite(opts.physicalKvSharedPages) &&
+      opts.physicalKvSharedPages >= 0
+    ) {
+      const pages = Math.floor(opts.physicalKvSharedPages);
+      this.physicalKvSharedPages = (this.physicalKvSharedPages ?? 0) + pages;
+    }
+
+    if (
+      typeof opts.acceleratorWideOccupancy === "number" &&
+      Number.isFinite(opts.acceleratorWideOccupancy) &&
+      opts.acceleratorWideOccupancy >= 0 &&
+      opts.acceleratorWideOccupancy <= 1
+    ) {
+      this.acceleratorWideOccupancySum += opts.acceleratorWideOccupancy;
+      this.acceleratorWideOccupancySamples += 1;
+    }
+
+    if (
+      typeof opts.fanoutBudget === "number" &&
+      Number.isFinite(opts.fanoutBudget) &&
+      opts.fanoutBudget >= 1
+    ) {
+      this.lastFanoutBudget = Math.floor(opts.fanoutBudget);
+    }
+
+    if (opts.reasoningEffort && opts.reasoningEffort.trim()) {
+      this.lastReasoningEffortSent = opts.reasoningEffort.trim().toLowerCase();
+    }
+
     const p = opts.promptTokens ?? 0;
     const cached = opts.cachedTokens ?? 0;
     const c = opts.completionTokens ?? 0;
+    if (this.firstTurnPromptTokens === null && opts.status === "ok" && p > 0) {
+      this.firstTurnPromptTokens = Math.floor(p);
+    }
     const shouldCountTokenReq = opts.status === "ok" || p > 0 || c > 0;
     if (shouldCountTokenReq) {
       this.totalPromptTokens += Math.max(0, Math.floor(p));
@@ -800,6 +1088,14 @@ export class ResearchTelemetryRecorder {
         ...(opts.compiledBatchBucket !== undefined
           ? { compiledBatchBucket: opts.compiledBatchBucket }
           : {}),
+        ...(opts.physicalKvSharedPages !== undefined
+          ? { physicalKvSharedPages: opts.physicalKvSharedPages }
+          : {}),
+        ...(opts.acceleratorWideOccupancy !== undefined
+          ? { acceleratorWideOccupancy: opts.acceleratorWideOccupancy }
+          : {}),
+        ...(opts.fanoutBudget !== undefined ? { fanoutBudget: opts.fanoutBudget } : {}),
+        ...(opts.reasoningEffort !== undefined ? { reasoningEffort: opts.reasoningEffort } : {}),
         ...(opts.error ? { error: opts.error } : {}),
       },
       tsMs,
@@ -984,6 +1280,7 @@ export class ResearchTelemetryRecorder {
     const endMs = this.endedAtMs ?? Date.now();
     this.integrateBudgetTo(endMs);
     this.integrateOccupancyTo(endMs);
+    this.integrateOverlapTo(endMs);
     const wallClockMs = Math.max(1, endMs - this.startedAtMs);
 
     const budgetSnapshot =
@@ -1072,6 +1369,41 @@ export class ResearchTelemetryRecorder {
       this.totalPromptTokens > 0
         ? round2(this.totalPromptTokens / (wallClockMs / 1000))
         : null;
+    const avoidedPrefillTokens: number | null =
+      this.prefixCeiling &&
+      this.prefixCeiling.alignedReusableTokens !== null &&
+      this.prefixCeiling.workerCount >= 2
+        ? this.totalCachedPromptTokens === 0
+          ? 0
+          : Math.min(
+              this.totalCachedPromptTokens,
+              (this.prefixCeiling.workerCount - 1) * this.prefixCeiling.alignedReusableTokens,
+            )
+        : null;
+    const physicalPrefillTokPerSec =
+      this.totalPromptTokens > 0
+        ? round2(
+            Math.max(
+              0,
+              this.totalPromptTokens - (avoidedPrefillTokens ?? this.totalCachedPromptTokens),
+            ) /
+              (wallClockMs / 1000),
+          )
+        : null;
+    const acceleratorWideOccupancy =
+      this.acceleratorWideOccupancySamples > 0
+        ? round4(this.acceleratorWideOccupancySum / this.acceleratorWideOccupancySamples)
+        : null;
+    const resolvedHookAudit: PluginHookAudit | null = this.pluginHookAudit
+      ? {
+          ...this.pluginHookAudit,
+          registeredTools: [...this.pluginHookAudit.registeredTools],
+          firstTurnPromptTokens:
+            this.pluginHookAudit.firstTurnPromptTokens ?? this.firstTurnPromptTokens,
+          reasoningEffortSent:
+            this.pluginHookAudit.reasoningEffortSent ?? this.lastReasoningEffortSent,
+        }
+      : null;
     const aggDecodeTokPerSec =
       this.totalCompletionTokens > 0
         ? round2(this.totalCompletionTokens / (wallClockMs / 1000))
@@ -1116,6 +1448,18 @@ export class ResearchTelemetryRecorder {
         reason: "insufficient_multi_worker_wave_data",
       });
     }
+    if (this.physicalKvSharedPages === null) {
+      unavailable.push({
+        metric: "physicalKvSharedPages",
+        reason: "backend_cow_page_telemetry_absent",
+      });
+    }
+    if (acceleratorWideOccupancy === null) {
+      unavailable.push({
+        metric: "acceleratorWideOccupancy",
+        reason: "not_reported_by_backend",
+      });
+    }
 
     const verificationPassRate =
       this.verificationRuns > 0
@@ -1125,6 +1469,11 @@ export class ResearchTelemetryRecorder {
     return {
       schemaVersion: RESEARCH_SCHEMA_VERSION,
       experimentId: this.experimentId,
+      treatmentId: this.configSnapshot?.treatmentId ?? null,
+      submittedWorkloadHash: this.submittedWorkloadHash,
+      parentSuspensionMode: this.parentSuspensionMode,
+      concurrencyBudgetScope: "plugin_instance_only",
+      ...(this.multiplexTags ? { ...this.multiplexTags } : {}),
       startedAt: this.startedAtIso,
       endedAt: this.endedAtIso ?? new Date(endMs).toISOString(),
       softwareVersions: {
@@ -1144,6 +1493,16 @@ export class ResearchTelemetryRecorder {
         cancelledRequests: this.cancelledRequests,
         totalRetries: this.totalRetries,
         backendRequestIds: [...this.backendRequestIds],
+        pluginHookAudit: resolvedHookAudit,
+        parentChildConcurrentLeaseOverlapMs: round2(
+          Math.max(0, this.parentChildConcurrentLeaseOverlapMs),
+        ),
+        acceleratorWideOccupancy,
+        lastFanoutBudget: this.lastFanoutBudget,
+        prefixEfficiency: {
+          logicalCachedTokens: this.totalCachedPromptTokens,
+          physicalKvSharedPages: this.physicalKvSharedPages,
+        },
         concurrency: {
           requestedPeak: this.requestedConcurrencyPeak,
           actualSimultaneousPeak: this.actualSimultaneousPeak,
@@ -1185,10 +1544,16 @@ export class ResearchTelemetryRecorder {
         timeWeightedQueuedDepth,
         timeWeightedPhysicalOccupancy,
         effectivePromptTokPerSec,
+        physicalPrefillTokPerSec,
         aggDecodeTokPerSec,
         cacheHitPct,
         delegatedTokenSharePct,
         prefixCeiling: this.prefixCeiling,
+        prefixEfficiency: {
+          avoidedPrefillTokens,
+          effectivePromptTokPerSec,
+          physicalPrefillTokPerSec,
+        },
         estimatedInputSavingsUsd: this.estimatedInputSavingsUsd,
       },
       unavailable,
@@ -1213,6 +1578,20 @@ export class ResearchTelemetryRecorder {
     this.lastBudgetQueued = 0;
     this.activeIntegralMs = 0;
     this.queuedIntegralMs = 0;
+
+    this.activeLeaseLineage.clear();
+    this.lastOverlapCheckMs = now;
+    this.parentChildConcurrentLeaseOverlapMs = 0;
+    this.parentSuspensionMode = "host_suspend_unavailable";
+    this.submittedWorkloadHash = null;
+    this.multiplexTags = null;
+    this.pluginHookAudit = null;
+    this.physicalKvSharedPages = null;
+    this.acceleratorWideOccupancySum = 0;
+    this.acceleratorWideOccupancySamples = 0;
+    this.lastFanoutBudget = null;
+    this.firstTurnPromptTokens = null;
+    this.lastReasoningEffortSent = null;
 
     this.lastOccupancyTsMs = null;
     this.lastOccupancyVal = null;
@@ -1328,6 +1707,12 @@ export function validateResearchEventLine(lineOrObj: string | unknown): {
 }
 
 const VALID_TREATMENTS = new Set<string>(["single_agent", "flat_swarm", "hierarchical_delegation"]);
+const VALID_TREATMENT_ID_SET = new Set<string>(VALID_TREATMENT_IDS);
+const VALID_SUSPENSION_MODES = new Set<string>([
+  "headless_zero_lease",
+  "native_stream_end_release",
+  "host_suspend_unavailable",
+]);
 
 export function validateResearchReceipt(receipt: unknown): {
   valid: boolean;
@@ -1343,6 +1728,28 @@ export function validateResearchReceipt(receipt: unknown): {
   }
   if (typeof rec.experimentId !== "string" || !rec.experimentId.trim()) {
     errors.push("experimentId must be a non-empty string");
+  }
+  if (
+    rec.treatmentId !== null &&
+    rec.treatmentId !== undefined &&
+    (typeof rec.treatmentId !== "string" || !VALID_TREATMENT_ID_SET.has(rec.treatmentId))
+  ) {
+    errors.push(`treatmentId must be null or one of ${VALID_TREATMENT_IDS.join("|")}`);
+  }
+  if (
+    rec.parentSuspensionMode !== undefined &&
+    (typeof rec.parentSuspensionMode !== "string" ||
+      !VALID_SUSPENSION_MODES.has(rec.parentSuspensionMode))
+  ) {
+    errors.push(
+      "parentSuspensionMode must be one of headless_zero_lease|native_stream_end_release|host_suspend_unavailable",
+    );
+  }
+  if (
+    rec.concurrencyBudgetScope !== undefined &&
+    rec.concurrencyBudgetScope !== "plugin_instance_only"
+  ) {
+    errors.push('concurrencyBudgetScope must equal "plugin_instance_only"');
   }
   if (typeof rec.startedAt !== "string" || typeof rec.endedAt !== "string") {
     errors.push("startedAt and endedAt must be ISO strings");
@@ -1376,6 +1783,8 @@ export function validateResearchReceipt(receipt: unknown): {
   }
   let occupancyIsNull: boolean | undefined;
   let serverBatchIsNull: boolean | undefined;
+  let physicalKvPagesIsNull: boolean | undefined;
+  let acceleratorOccIsNull: boolean | undefined;
   if (!rec.measured || typeof rec.measured !== "object" || Array.isArray(rec.measured)) {
     errors.push("measured section must be an object");
   } else {
@@ -1399,6 +1808,15 @@ export function validateResearchReceipt(receipt: unknown): {
       errors.push("measured.tokens object is required");
     }
     occupancyIsNull = m.physicalBatchOccupancy === null || m.physicalBatchOccupancy === undefined;
+    if (m.prefixEfficiency && typeof m.prefixEfficiency === "object") {
+      const pe = m.prefixEfficiency as Record<string, unknown>;
+      physicalKvPagesIsNull =
+        pe.physicalKvSharedPages === null || pe.physicalKvSharedPages === undefined;
+    }
+    if ("acceleratorWideOccupancy" in m) {
+      acceleratorOccIsNull =
+        m.acceleratorWideOccupancy === null || m.acceleratorWideOccupancy === undefined;
+    }
   }
   if (!rec.derived || typeof rec.derived !== "object" || Array.isArray(rec.derived)) {
     errors.push("derived section must be an object");
@@ -1438,6 +1856,18 @@ export function validateResearchReceipt(receipt: unknown): {
       unavailMetrics.has("measured.concurrency.serverReportedBatchPeak")
     ) {
       errors.push("unavailable must not include measured.concurrency.serverReportedBatchPeak when batch size was measured");
+    }
+    if (physicalKvPagesIsNull === true && !unavailMetrics.has("physicalKvSharedPages")) {
+      errors.push("unavailable must include physicalKvSharedPages when physicalKvSharedPages is null");
+    }
+    if (physicalKvPagesIsNull === false && unavailMetrics.has("physicalKvSharedPages")) {
+      errors.push("unavailable must not include physicalKvSharedPages when backend reported COW page telemetry");
+    }
+    if (acceleratorOccIsNull === true && !unavailMetrics.has("acceleratorWideOccupancy")) {
+      errors.push("unavailable must include acceleratorWideOccupancy when acceleratorWideOccupancy is null");
+    }
+    if (acceleratorOccIsNull === false && unavailMetrics.has("acceleratorWideOccupancy")) {
+      errors.push("unavailable must not include acceleratorWideOccupancy when backend reported accelerator-wide occupancy");
     }
   }
 

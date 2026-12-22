@@ -135,6 +135,25 @@ export const cheepinfraRpc = Rpc.define({
             type: "object",
             additionalProperties: true,
           },
+          pluginHookAudit: {
+            type: "object",
+            properties: {
+              providerIdMatched: { type: "boolean" },
+              systemGuidanceInjected: { type: "boolean" },
+              registeredTools: { type: "array", items: { type: "string" } },
+              delegationToolsStripped: { type: "boolean" },
+              firstTurnPromptTokens: { type: ["number", "null"] },
+              reasoningEffortSent: { type: ["string", "null"] },
+            },
+            required: [
+              "providerIdMatched",
+              "systemGuidanceInjected",
+              "registeredTools",
+              "delegationToolsStripped",
+              "firstTurnPromptTokens",
+              "reasoningEffortSent",
+            ],
+          },
           activeSwarms: {
             type: "array",
             items: liveSwarmSnapshotSchema,

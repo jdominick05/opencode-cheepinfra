@@ -1,7 +1,45 @@
 import { createHash } from "node:crypto";
-import type { CheepInfraPluginConfig, PrefixBarrierMode, TopologyTreatment } from "./types.js";
+import type {
+  CheepInfraPluginConfig,
+  PrefixBarrierMode,
+  SwarmTaskInput,
+  TopologyTreatment,
+} from "./types.js";
 
 export type ToolPermissionProfile = "read_only" | "edit_isolated" | "full";
+
+export type TreatmentId = "T0" | "T1" | "T2" | "T3" | "T4" | "T5";
+
+export const VALID_TREATMENT_IDS: readonly TreatmentId[] = Object.freeze([
+  "T0",
+  "T1",
+  "T2",
+  "T3",
+  "T4",
+  "T5",
+]);
+
+export type ReasoningEffortLevel = "low" | "medium" | "high" | "xhigh";
+
+export const VALID_REASONING_EFFORT_LEVELS: readonly ReasoningEffortLevel[] = Object.freeze([
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+]);
+
+export type TitleHelperPolicy = "default" | "suppress" | "cap";
+
+export const VALID_TITLE_HELPER_POLICIES: readonly TitleHelperPolicy[] = Object.freeze([
+  "default",
+  "suppress",
+  "cap",
+]);
+
+const VALID_T2_CAPS = new Set<number>([2, 4, 8]);
+const VALID_TREATMENT_ID_SET = new Set<string>(VALID_TREATMENT_IDS);
+const VALID_EFFORT_SET = new Set<string>(VALID_REASONING_EFFORT_LEVELS);
+const VALID_TITLE_POLICY_SET = new Set<string>(VALID_TITLE_HELPER_POLICIES);
 
 export interface ExperimentCacheControls {
   cacheSharing: boolean;
@@ -13,6 +51,7 @@ export interface ExperimentCacheControls {
 export interface ResearchExperimentConfig {
   experimentId?: string;
   tenantId?: string;
+  treatmentId?: TreatmentId;
   assignedTreatment: TopologyTreatment;
   delegationEnabled?: boolean;
   fixedGlobalConcurrencyCap?: number;
@@ -21,7 +60,13 @@ export interface ResearchExperimentConfig {
   adaptiveBatching?: boolean;
   cacheControls?: Partial<ExperimentCacheControls>;
   fixedModel?: string;
-  reasoningEffort?: string;
+  reasoningEffort?: ReasoningEffortLevel;
+  strictReasoningEffort?: boolean;
+  titleHelperPolicy?: TitleHelperPolicy;
+  titleHelperMaxTokens?: number;
+  lcpTokens?: number;
+  pageSizeTokens?: number;
+  slidingWindowTokens?: number;
   temperature?: number;
   seed?: number;
   maxOutputTokens?: number;
@@ -89,6 +134,7 @@ export function createExperimentRunState(
 export interface NormalizedExperimentConfig {
   readonly experimentId: string;
   readonly tenantId?: string;
+  readonly treatmentId?: TreatmentId;
   readonly assignedTreatment: TopologyTreatment;
   readonly delegationEnabled: boolean;
   readonly fixedGlobalConcurrencyCap?: number;
@@ -97,7 +143,13 @@ export interface NormalizedExperimentConfig {
   readonly adaptiveBatching: boolean;
   readonly cacheControls: Readonly<ExperimentCacheControls>;
   readonly fixedModel?: string;
-  readonly reasoningEffort?: string;
+  readonly reasoningEffort?: ReasoningEffortLevel;
+  readonly strictReasoningEffort?: boolean;
+  readonly titleHelperPolicy: TitleHelperPolicy;
+  readonly titleHelperMaxTokens?: number;
+  readonly lcpTokens?: number;
+  readonly pageSizeTokens?: number;
+  readonly slidingWindowTokens?: number;
   readonly temperature?: number;
   readonly seed?: number;
   readonly maxOutputTokens?: number;
@@ -114,6 +166,10 @@ export interface NormalizedExperimentConfig {
 
 export interface ExperimentConfigSnapshot {
   readonly experimentId: string;
+  readonly treatmentId: TreatmentId | null;
+  readonly reasoningEffort: ReasoningEffortLevel | null;
+  readonly titleHelperPolicy: TitleHelperPolicy;
+  readonly titleHelperMaxTokens: number | null;
   readonly config: NormalizedExperimentConfig;
   readonly configHash: string;
   readonly createdAt: string;
@@ -173,6 +229,157 @@ function cleanPositiveInt(val: unknown): number | undefined {
   return Math.floor(val);
 }
 
+function cleanNonNegativeInt(val: unknown): number | undefined {
+  if (typeof val !== "number" || !Number.isFinite(val) || val < 0) return undefined;
+  return Math.floor(val);
+}
+
+export function isValidReasoningEffort(value: unknown): value is ReasoningEffortLevel {
+  return typeof value === "string" && VALID_EFFORT_SET.has(value.trim().toLowerCase());
+}
+
+/**
+ * Produces a canonical Phase 1C treatment configuration enforcing the four
+ * separated experimental variables (topology, active concurrency, prefix
+ * coordination, and scheduling).
+ */
+export function createTreatmentConfig(
+  treatmentId: TreatmentId,
+  overrides: Partial<Omit<ResearchExperimentConfig, "treatmentId">> = {},
+): ResearchExperimentConfig {
+  if (!VALID_TREATMENT_ID_SET.has(treatmentId)) {
+    throw new Error(
+      `Invalid treatmentId "${String(treatmentId)}": expected one of ${VALID_TREATMENT_IDS.join(", ")}.`,
+    );
+  }
+
+  switch (treatmentId) {
+    case "T0":
+      return {
+        ...overrides,
+        treatmentId: "T0",
+        assignedTreatment: "single_agent",
+        delegationEnabled: false,
+        fixedGlobalConcurrencyCap: 1,
+        adaptiveBatching: false,
+      };
+    case "T1":
+      return {
+        ...overrides,
+        treatmentId: "T1",
+        assignedTreatment: "flat_swarm",
+        delegationEnabled: true,
+        fixedGlobalConcurrencyCap: 1,
+        adaptiveBatching: false,
+      };
+    case "T2": {
+      const requestedCap = overrides.fixedGlobalConcurrencyCap ?? 8;
+      if (
+        typeof requestedCap !== "number" ||
+        !Number.isInteger(requestedCap) ||
+        !VALID_T2_CAPS.has(requestedCap)
+      ) {
+        throw new Error(
+          `Invalid fixedGlobalConcurrencyCap (${String(requestedCap)}) for T2: expected one of 2, 4, 8.`,
+        );
+      }
+      return {
+        ...overrides,
+        treatmentId: "T2",
+        assignedTreatment: "flat_swarm",
+        delegationEnabled: true,
+        fixedGlobalConcurrencyCap: requestedCap,
+        adaptiveBatching: false,
+      };
+    }
+    case "T3": {
+      const requestedCap = overrides.fixedGlobalConcurrencyCap ?? 8;
+      if (
+        typeof requestedCap !== "number" ||
+        !Number.isInteger(requestedCap) ||
+        requestedCap < 1
+      ) {
+        throw new Error(
+          `Invalid fixedGlobalConcurrencyCap (${String(requestedCap)}) for T3: expected a positive integer.`,
+        );
+      }
+      return {
+        ...overrides,
+        treatmentId: "T3",
+        assignedTreatment: "hierarchical_delegation",
+        delegationEnabled: true,
+        maxHierarchyDepth: overrides.maxHierarchyDepth ?? 2,
+        fixedGlobalConcurrencyCap: requestedCap,
+        adaptiveBatching: false,
+        requireVerification: overrides.requireVerification ?? true,
+        toolPermissions: overrides.toolPermissions ?? "edit_isolated",
+        cacheControls: {
+          ...overrides.cacheControls,
+          prefixInheritance: overrides.cacheControls?.prefixInheritance ?? true,
+        },
+      };
+    }
+    case "T4":
+      return {
+        ...overrides,
+        treatmentId: "T4",
+        assignedTreatment: "hierarchical_delegation",
+        delegationEnabled: true,
+        adaptiveBatching: true,
+      };
+    case "T5":
+      return {
+        ...overrides,
+        treatmentId: "T5",
+        assignedTreatment: "hierarchical_delegation",
+        delegationEnabled: true,
+        maxHierarchyDepth: overrides.maxHierarchyDepth ?? 2,
+        cacheControls: {
+          ...overrides.cacheControls,
+          prefixInheritance: overrides.cacheControls?.prefixInheritance ?? true,
+        },
+      };
+  }
+}
+
+/**
+ * Computes a deterministic SHA-256 workload-equivalence digest over the
+ * canonicalized submitted `sharedContext`, `tasks`, and `branches` (strictly
+ * zero raw prompt/title/context strings leave this function).
+ */
+export function computeSubmittedWorkloadHash(input: {
+  sharedContext?: string;
+  tasks?: SwarmTaskInput[];
+  branches?: Array<{
+    id: string;
+    title: string;
+    sharedContext?: string;
+    tasks: SwarmTaskInput[];
+  }>;
+}): string {
+  const orderedTasks = (input.tasks ?? []).map((t, i) => ({
+    id: (t.id ?? "").trim() || `t${i + 1}`,
+    title: (t.title ?? "").trim(),
+    prompt: (t.prompt ?? "").trim(),
+  }));
+  const orderedBranches = (input.branches ?? []).map((b, bi) => ({
+    id: (b.id ?? "").trim() || `b${bi + 1}`,
+    title: (b.title ?? "").trim(),
+    sharedContext: (b.sharedContext ?? "").trim(),
+    tasks: (b.tasks ?? []).map((t, ti) => ({
+      id: (t.id ?? "").trim() || `t${ti + 1}`,
+      title: (t.title ?? "").trim(),
+      prompt: (t.prompt ?? "").trim(),
+    })),
+  }));
+  const canonicalPayload = canonicalJsonStringify({
+    sharedContext: (input.sharedContext ?? "").trim(),
+    tasks: orderedTasks,
+    branches: orderedBranches,
+  });
+  return createHash("sha256").update(canonicalPayload, "utf8").digest("hex");
+}
+
 function cleanStringList(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const unique = new Set<string>();
@@ -207,6 +414,16 @@ export function createExperimentSnapshot(
 ): ExperimentConfigSnapshot {
   const createdAt = new Date().toISOString();
   const initialFallbacks: ExperimentFallbackEvent[] = [];
+
+  let treatmentId: TreatmentId | undefined;
+  if (raw.treatmentId !== undefined) {
+    if (typeof raw.treatmentId !== "string" || !VALID_TREATMENT_ID_SET.has(raw.treatmentId)) {
+      throw new Error(
+        `Invalid treatmentId "${String(raw.treatmentId)}": expected one of ${VALID_TREATMENT_IDS.join(", ")}.`,
+      );
+    }
+    treatmentId = raw.treatmentId as TreatmentId;
+  }
 
   const assignedTreatment: TopologyTreatment =
     raw.assignedTreatment === "single_agent" ||
@@ -254,7 +471,47 @@ export function createExperimentSnapshot(
   const fixedGlobalConcurrencyCap = cleanPositiveInt(raw.fixedGlobalConcurrencyCap);
   const tenantId = cleanString(raw.tenantId);
   const fixedModel = cleanString(raw.fixedModel);
-  const reasoningEffort = cleanString(raw.reasoningEffort)?.toLowerCase();
+  const strictReasoningEffort = raw.strictReasoningEffort === true;
+  const rawEffortStr = cleanString(raw.reasoningEffort)?.toLowerCase();
+  let reasoningEffort: ReasoningEffortLevel | undefined;
+  if (strictReasoningEffort) {
+    if (!rawEffortStr || !VALID_EFFORT_SET.has(rawEffortStr)) {
+      throw new Error(
+        `strictReasoningEffort=true requires reasoningEffort to be one of ${VALID_REASONING_EFFORT_LEVELS.join(", ")} (received: ${raw.reasoningEffort === undefined ? "undefined" : JSON.stringify(raw.reasoningEffort)}).`,
+      );
+    }
+    reasoningEffort = rawEffortStr as ReasoningEffortLevel;
+  } else if (rawEffortStr !== undefined) {
+    if (!VALID_EFFORT_SET.has(rawEffortStr)) {
+      throw new Error(
+        `Invalid reasoningEffort "${rawEffortStr}": expected one of ${VALID_REASONING_EFFORT_LEVELS.join(", ")}.`,
+      );
+    }
+    reasoningEffort = rawEffortStr as ReasoningEffortLevel;
+  }
+
+  let titleHelperPolicy: TitleHelperPolicy = "default";
+  if (raw.titleHelperPolicy !== undefined) {
+    if (
+      typeof raw.titleHelperPolicy !== "string" ||
+      !VALID_TITLE_POLICY_SET.has(raw.titleHelperPolicy)
+    ) {
+      throw new Error(
+        `Invalid titleHelperPolicy "${String(raw.titleHelperPolicy)}": expected one of ${VALID_TITLE_HELPER_POLICIES.join(", ")}.`,
+      );
+    }
+    titleHelperPolicy = raw.titleHelperPolicy as TitleHelperPolicy;
+  }
+  const titleHelperMaxTokens =
+    raw.titleHelperMaxTokens !== undefined
+      ? cleanPositiveInt(raw.titleHelperMaxTokens)
+      : titleHelperPolicy === "cap"
+        ? 16
+        : undefined;
+  const lcpTokens = cleanNonNegativeInt(raw.lcpTokens);
+  const pageSizeTokens = cleanPositiveInt(raw.pageSizeTokens);
+  const slidingWindowTokens = cleanPositiveInt(raw.slidingWindowTokens);
+
   const temperature =
     typeof raw.temperature === "number" && Number.isFinite(raw.temperature)
       ? raw.temperature
@@ -277,6 +534,7 @@ export function createExperimentSnapshot(
   const baseForId: NormalizedExperimentConfig = {
     experimentId: providedExpId ?? "auto",
     ...(tenantId ? { tenantId } : {}),
+    ...(treatmentId ? { treatmentId } : {}),
     assignedTreatment,
     delegationEnabled,
     ...(fixedGlobalConcurrencyCap !== undefined ? { fixedGlobalConcurrencyCap } : {}),
@@ -288,6 +546,12 @@ export function createExperimentSnapshot(
     cacheControls,
     ...(fixedModel ? { fixedModel } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(strictReasoningEffort ? { strictReasoningEffort: true } : {}),
+    titleHelperPolicy,
+    ...(titleHelperMaxTokens !== undefined ? { titleHelperMaxTokens } : {}),
+    ...(lcpTokens !== undefined ? { lcpTokens } : {}),
+    ...(pageSizeTokens !== undefined ? { pageSizeTokens } : {}),
+    ...(slidingWindowTokens !== undefined ? { slidingWindowTokens } : {}),
     ...(temperature !== undefined ? { temperature } : {}),
     ...(seed !== undefined ? { seed } : {}),
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
@@ -314,6 +578,10 @@ export function createExperimentSnapshot(
 
   return deepFreeze({
     experimentId,
+    treatmentId: treatmentId ?? null,
+    reasoningEffort: reasoningEffort ?? null,
+    titleHelperPolicy,
+    titleHelperMaxTokens: titleHelperMaxTokens ?? null,
     config,
     configHash,
     createdAt,
@@ -379,6 +647,7 @@ export function applyExperimentControlsToConfig(
     experiment: {
       experimentId: c.experimentId,
       ...(c.tenantId ? { tenantId: c.tenantId } : {}),
+      ...(c.treatmentId ? { treatmentId: c.treatmentId } : {}),
       assignedTreatment: c.assignedTreatment,
       delegationEnabled: c.delegationEnabled,
       ...(c.fixedGlobalConcurrencyCap !== undefined
@@ -394,6 +663,18 @@ export function applyExperimentControlsToConfig(
       cacheControls: { ...c.cacheControls },
       ...(c.fixedModel ? { fixedModel: c.fixedModel } : {}),
       ...(c.reasoningEffort ? { reasoningEffort: c.reasoningEffort } : {}),
+      ...(c.strictReasoningEffort !== undefined
+        ? { strictReasoningEffort: c.strictReasoningEffort }
+        : {}),
+      titleHelperPolicy: c.titleHelperPolicy,
+      ...(c.titleHelperMaxTokens !== undefined
+        ? { titleHelperMaxTokens: c.titleHelperMaxTokens }
+        : {}),
+      ...(c.lcpTokens !== undefined ? { lcpTokens: c.lcpTokens } : {}),
+      ...(c.pageSizeTokens !== undefined ? { pageSizeTokens: c.pageSizeTokens } : {}),
+      ...(c.slidingWindowTokens !== undefined
+        ? { slidingWindowTokens: c.slidingWindowTokens }
+        : {}),
       ...(c.temperature !== undefined ? { temperature: c.temperature } : {}),
       ...(c.seed !== undefined ? { seed: c.seed } : {}),
       ...(c.maxOutputTokens !== undefined ? { maxOutputTokens: c.maxOutputTokens } : {}),

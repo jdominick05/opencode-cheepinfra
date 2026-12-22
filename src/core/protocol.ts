@@ -50,6 +50,9 @@ export interface ParsedSwarmResponseHeaders {
   stragglerBoosted?: boolean;
   physicalBatchOccupancy?: number;
   compiledBatchBucket?: number;
+  physicalKvSharedPages?: number;
+  acceleratorWideOccupancy?: number;
+  fanoutBudget?: number;
   requestId?: string;
   seedApplied?: boolean;
 }
@@ -276,6 +279,15 @@ export function parseSwarmResponseHeaders(
     getHeaderValue(headers, "x-cheepinfra-batch-bucket") ??
       getHeaderValue(headers, "x-cheepinfra-compiled-batch-bucket"),
   );
+  const physicalKvSharedPages = parseNonNegativeInt(
+    getHeaderValue(headers, "x-cheepinfra-kv-shared-pages"),
+  );
+  const acceleratorWideOccupancy = parseOccupancyRatio(
+    getHeaderValue(headers, "x-cheepinfra-accelerator-occupancy"),
+  );
+  const fanoutBudget = parsePositiveInt(
+    getHeaderValue(headers, "x-cheepinfra-fanout-budget"),
+  );
   const rawRequestId =
     getHeaderValue(headers, "x-cheepinfra-request-id")?.trim() ??
     getHeaderValue(headers, "x-request-id")?.trim();
@@ -296,6 +308,9 @@ export function parseSwarmResponseHeaders(
     ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
     ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
     ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+    ...(physicalKvSharedPages !== undefined ? { physicalKvSharedPages } : {}),
+    ...(acceleratorWideOccupancy !== undefined ? { acceleratorWideOccupancy } : {}),
+    ...(fanoutBudget !== undefined ? { fanoutBudget } : {}),
     ...(requestId !== undefined ? { requestId } : {}),
     ...(seedApplied !== undefined ? { seedApplied } : {}),
   };
@@ -335,6 +350,15 @@ export function parseCheepInfraStreamMeta(raw: unknown): CheepInfraStreamMeta | 
       obj.compiledBatchBucket ??
       obj.batchBucket,
   );
+  const physicalKvSharedPages = parseValueNonNegativeInt(
+    obj.physical_kv_shared_pages ?? obj.physicalKvSharedPages,
+  );
+  const acceleratorWideOccupancy = parseOccupancyRatio(
+    obj.accelerator_wide_occupancy ?? obj.acceleratorWideOccupancy,
+  );
+  const fanoutBudget = parseValuePositiveInt(
+    obj.fanout_budget ?? obj.fanoutBudget,
+  );
 
   const meta: CheepInfraStreamMeta = {
     ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
@@ -346,6 +370,9 @@ export function parseCheepInfraStreamMeta(raw: unknown): CheepInfraStreamMeta | 
     ...(batchSize !== undefined ? { batchSize } : {}),
     ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
     ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+    ...(physicalKvSharedPages !== undefined ? { physicalKvSharedPages } : {}),
+    ...(acceleratorWideOccupancy !== undefined ? { acceleratorWideOccupancy } : {}),
+    ...(fanoutBudget !== undefined ? { fanoutBudget } : {}),
   };
 
   return Object.keys(meta).length > 0 ? meta : undefined;
@@ -384,5 +411,12 @@ export function mergeSwarmStreamMeta(
     ...(streamMeta.compiledBatchBucket !== undefined
       ? { compiledBatchBucket: streamMeta.compiledBatchBucket }
       : {}),
+    ...(streamMeta.physicalKvSharedPages !== undefined
+      ? { physicalKvSharedPages: streamMeta.physicalKvSharedPages }
+      : {}),
+    ...(streamMeta.acceleratorWideOccupancy !== undefined
+      ? { acceleratorWideOccupancy: streamMeta.acceleratorWideOccupancy }
+      : {}),
+    ...(streamMeta.fanoutBudget !== undefined ? { fanoutBudget: streamMeta.fanoutBudget } : {}),
   };
 }

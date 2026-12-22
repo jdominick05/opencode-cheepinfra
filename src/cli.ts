@@ -8,16 +8,19 @@ import {
   CheepInfraClient,
   SWARM_PROTOCOL_VERSION,
   createHeadlessExperimentRunner,
+  exportMultiplexResults,
   resolveConfig,
+  runEqualCapacityMultiplex,
   validateResearchEventLine,
   validateResearchReceipt,
   type HeadlessExperimentSpec,
+  type MultiplexExperimentSpec,
 } from "./core/index.js";
 
 const PLUGIN_PACKAGE = "opencode-cheepinfra";
 const DEFAULT_BASE_URL = "https://api.cheepinfra.com/v1";
 const DEFAULT_API_KEY_ENV = "CHEEPINFRA_API_KEY";
-const VERSION = "0.6.0";
+const VERSION = "0.6.1";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -32,6 +35,7 @@ interface ParsedArgs {
   apiKey?: string;
   apiKeyEnv?: string;
   configPath?: string;
+  specPath?: string;
   outDir?: string;
   receiptPath?: string;
   eventsPath?: string;
@@ -78,6 +82,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       out.configPath = argv[++i];
     } else if (arg.startsWith("--config=")) {
       out.configPath = arg.slice("--config=".length);
+    } else if (arg === "--spec" && i + 1 < argv.length) {
+      out.specPath = argv[++i];
+    } else if (arg.startsWith("--spec=")) {
+      out.specPath = arg.slice("--spec=".length);
     } else if (arg === "--out-dir" && i + 1 < argv.length) {
       out.outDir = argv[++i];
     } else if (arg.startsWith("--out-dir=")) {
@@ -109,6 +117,7 @@ function helpText(): string {
     "  opencode-cheepinfra init [--base-url <url>] [--api-key-env <ENV>] [--experimental-auto-batch-tps] [--config <path> | --global] [--dry-run]",
     "  opencode-cheepinfra doctor [--base-url <url>] [--api-key-env <ENV>]",
     "  opencode-cheepinfra experiment run --config <path> [--out-dir <dir>] [--base-url <url>] [--api-key <key>]",
+    "  opencode-cheepinfra experiment multiplex --spec <file> [--out-dir <dir>] [--base-url <url>]",
     "  opencode-cheepinfra experiment validate --receipt <path> [--events <path>]",
     "  opencode-cheepinfra --help | --version",
     "",
@@ -394,6 +403,60 @@ async function runExperimentRun(args: ParsedArgs, io: CliIo): Promise<number> {
   return output.failedCount > 0 || output.verification?.passed === false ? 1 : 0;
 }
 
+async function runExperimentMultiplex(args: ParsedArgs, io: CliIo): Promise<number> {
+  if (!args.specPath) {
+    io.stderr("Error: experiment multiplex requires --spec <file>\n");
+    return 1;
+  }
+  const specRaw = await readFile(path.resolve(args.specPath), "utf8");
+  const spec = JSON.parse(specRaw) as MultiplexExperimentSpec;
+  if (!spec || typeof spec !== "object" || !spec.equalCapacityArm) {
+    io.stderr("Error: multiplex spec JSON must contain an `equalCapacityArm` field.\n");
+    return 1;
+  }
+  const baseConfig: Record<string, unknown> = {
+    ...(spec.baseConfig ?? {}),
+    ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
+    ...(args.apiKeyEnv ? { apiKeyEnv: args.apiKeyEnv } : {}),
+  };
+  const output = await runEqualCapacityMultiplex({
+    ...spec,
+    baseConfig,
+    env: io.env,
+    pluginVersion: VERSION,
+  });
+  let exported: Awaited<ReturnType<typeof exportMultiplexResults>> | undefined;
+  if (args.outDir) {
+    exported = await exportMultiplexResults(output, args.outDir);
+  }
+  io.stdout(
+    `${JSON.stringify(
+      {
+        cohortId: output.cohortId,
+        equalCapacityArm: output.equalCapacityArm,
+        customerCount: output.customerCount,
+        agentsPerCustomer: output.agentsPerCustomer,
+        wallClockDurationMs: output.wallClockDurationMs,
+        concurrencyBudgetScope: "plugin_instance_only",
+        customers: output.customers.map((c, idx) => ({
+          customerIndex: idx + 1,
+          tenantId: c.configSnapshot.config.tenantId ?? null,
+          experimentId: c.experimentId,
+          configHash: c.configHash,
+          submittedWorkloadHash: c.receipt.submittedWorkloadHash,
+          completedCount: c.completedCount,
+          failedCount: c.failedCount,
+          cancelledCount: c.cancelledCount,
+        })),
+        ...(exported ? { exported } : {}),
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  return output.customers.some((c) => c.failedCount > 0) ? 1 : 0;
+}
+
 async function runExperimentValidate(args: ParsedArgs, io: CliIo): Promise<number> {
   if (!args.receiptPath) {
     io.stderr("Error: experiment validate requires --receipt <path>\n");
@@ -486,6 +549,9 @@ export async function runCli(
     if (args.command === "experiment") {
       if (args.subcommand === "run") {
         return await runExperimentRun(args, io);
+      }
+      if (args.subcommand === "multiplex") {
+        return await runExperimentMultiplex(args, io);
       }
       if (args.subcommand === "validate") {
         return await runExperimentValidate(args, io);
