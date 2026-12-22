@@ -1,12 +1,25 @@
 import { parseSwarmResponseHeaders } from "./protocol.js";
 import type {
   CacheStatus,
+  CheepInfraStreamMeta,
   ModelPricing,
   NormalizedModel,
   SessionTelemetrySnapshot,
   SwarmRunResult,
   SwarmWaveRunResult,
 } from "./types.js";
+
+export interface HttpResponseHeaderFlags {
+  hasBatchSize?: boolean;
+  hasCacheStatus?: boolean;
+  hasCoalescedWaitMs?: boolean;
+  hasPrefixAlignedTokens?: boolean;
+  hasPrefixUnalignedTokens?: boolean;
+  hasQueueDepth?: boolean;
+  hasStragglerBoostedTrue?: boolean;
+  hasPhysicalBatchOccupancy?: boolean;
+  hasCompiledBatchBucket?: boolean;
+}
 
 function roundUsd(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
@@ -79,8 +92,17 @@ export class TelemetryTracker {
   private totalRequests = 0;
   private swarmRuns = 0;
   private totalSubagents = 0;
-  private peakBatchSize = 0;
-  private lastBatchSize = 0;
+  private requestedConcurrencyPeak = 0;
+  private requestedConcurrencyLast = 0;
+  private actualSimultaneousPeak = 0;
+  private actualSimultaneousLast = 0;
+  private serverBatchPeak: number | null = null;
+  private serverBatchLast: number | null = null;
+  private occupancyPeak: number | null = null;
+  private occupancyLast: number | null = null;
+  private occupancySum = 0;
+  private occupancySamples = 0;
+  private lastCompiledBatchBucket: number | null = null;
   private recommendedBatchSize: number | null = null;
   private promptTokens = 0;
   private cachedPromptTokens = 0;
@@ -89,6 +111,11 @@ export class TelemetryTracker {
   private ttftSamples = 0;
   private readonly barrierSamplesMs: number[] = [];
   private readonly stragglerRatioSamples: number[] = [];
+  private stragglerBoostCount = 0;
+  private prefixAlignedTokens = 0;
+  private prefixUnalignedTokens = 0;
+  private lastQueueDepth: number | null = null;
+  private peakQueueDepth: number | null = null;
   private cacheStatusCounts: Record<CacheStatus, number> = {
     hit: 0,
     partial: 0,
@@ -100,6 +127,78 @@ export class TelemetryTracker {
   private lastPinGrantedS: number | null = null;
   private lastUpdatedAt: string | null = null;
   private readonly usageByModel = new Map<string, ModelUsageBucket>();
+
+  private recordServerBatchSize(batchSize: number | undefined): void {
+    if (typeof batchSize !== "number" || !Number.isFinite(batchSize) || batchSize < 1) return;
+    const b = Math.floor(batchSize);
+    this.serverBatchLast = b;
+    if (this.serverBatchPeak === null || b > this.serverBatchPeak) {
+      this.serverBatchPeak = b;
+    }
+  }
+
+  private recordOccupancy(occupancy: number | undefined, bucket?: number): void {
+    if (
+      typeof occupancy === "number" &&
+      Number.isFinite(occupancy) &&
+      occupancy >= 0 &&
+      occupancy <= 1
+    ) {
+      this.occupancyLast = occupancy;
+      if (this.occupancyPeak === null || occupancy > this.occupancyPeak) {
+        this.occupancyPeak = occupancy;
+      }
+      this.occupancySum += occupancy;
+      this.occupancySamples += 1;
+    }
+    if (typeof bucket === "number" && Number.isFinite(bucket) && bucket >= 1) {
+      this.lastCompiledBatchBucket = Math.floor(bucket);
+    }
+  }
+
+  private recordPrefixAlignment(aligned: number | undefined, unaligned: number | undefined): void {
+    if (typeof aligned === "number" && Number.isFinite(aligned) && aligned >= 0) {
+      this.prefixAlignedTokens += Math.floor(aligned);
+    }
+    if (typeof unaligned === "number" && Number.isFinite(unaligned) && unaligned >= 0) {
+      this.prefixUnalignedTokens += Math.floor(unaligned);
+    }
+  }
+
+  private recordQueueDepth(queueDepth: number | undefined): void {
+    if (typeof queueDepth !== "number" || !Number.isFinite(queueDepth) || queueDepth < 0) return;
+    const q = Math.floor(queueDepth);
+    this.lastQueueDepth = q;
+    if (this.peakQueueDepth === null || q > this.peakQueueDepth) {
+      this.peakQueueDepth = q;
+    }
+  }
+
+  recordClientConcurrency(input: { requested?: number; actualSimultaneous?: number }): void {
+    if (
+      typeof input.requested === "number" &&
+      Number.isFinite(input.requested) &&
+      input.requested >= 1
+    ) {
+      const req = Math.floor(input.requested);
+      this.requestedConcurrencyLast = req;
+      if (req > this.requestedConcurrencyPeak) {
+        this.requestedConcurrencyPeak = req;
+      }
+    }
+    if (
+      typeof input.actualSimultaneous === "number" &&
+      Number.isFinite(input.actualSimultaneous) &&
+      input.actualSimultaneous >= 1
+    ) {
+      const act = Math.floor(input.actualSimultaneous);
+      this.actualSimultaneousLast = act;
+      if (act > this.actualSimultaneousPeak) {
+        this.actualSimultaneousPeak = act;
+      }
+    }
+    this.lastUpdatedAt = new Date().toISOString();
+  }
 
   private recordCacheMeta(meta: {
     cacheStatus?: CacheStatus;
@@ -126,6 +225,26 @@ export class TelemetryTracker {
     }
   }
 
+  private recordExtendedMeta(meta: {
+    cacheStatus?: CacheStatus;
+    coalescedWaitMs?: number;
+    pinGrantedS?: number;
+    prefixAlignedTokens?: number;
+    prefixUnalignedTokens?: number;
+    queueDepth?: number;
+    stragglerBoosted?: boolean;
+    physicalBatchOccupancy?: number;
+    compiledBatchBucket?: number;
+  }): void {
+    this.recordCacheMeta(meta);
+    this.recordPrefixAlignment(meta.prefixAlignedTokens, meta.prefixUnalignedTokens);
+    this.recordQueueDepth(meta.queueDepth);
+    if (meta.stragglerBoosted === true) {
+      this.stragglerBoostCount += 1;
+    }
+    this.recordOccupancy(meta.physicalBatchOccupancy, meta.compiledBatchBucket);
+  }
+
   private accumulateModelUsage(
     modelId: string | undefined,
     promptTokens: number,
@@ -149,18 +268,25 @@ export class TelemetryTracker {
 
   recordHttpResponse(headers: Headers | Record<string, string | undefined>): {
     hasTtftHeader: boolean;
+    batchSize?: number;
     recommendedBatchSize?: number;
     cacheStatus?: CacheStatus;
     coalescedWaitMs?: number;
     pinGrantedS?: number;
     affinityToken?: string;
+    prefixAlignedTokens?: number;
+    prefixUnalignedTokens?: number;
+    queueDepth?: number;
+    stragglerBoosted?: boolean;
+    physicalBatchOccupancy?: number;
+    compiledBatchBucket?: number;
+    recorded: HttpResponseHeaderFlags;
   } {
     const parsed = parseSwarmResponseHeaders(headers);
 
     this.totalRequests += 1;
     if (parsed.batchSize !== undefined) {
-      this.lastBatchSize = parsed.batchSize;
-      if (parsed.batchSize > this.peakBatchSize) this.peakBatchSize = parsed.batchSize;
+      this.recordServerBatchSize(parsed.batchSize);
     }
     if (parsed.recommendedBatchSize !== undefined) {
       this.recommendedBatchSize = parsed.recommendedBatchSize;
@@ -169,11 +295,24 @@ export class TelemetryTracker {
       this.ttftSumMs += parsed.ttftMs;
       this.ttftSamples += 1;
     }
-    this.recordCacheMeta(parsed);
+    this.recordExtendedMeta(parsed);
     this.lastUpdatedAt = new Date().toISOString();
+
+    const recorded: HttpResponseHeaderFlags = {
+      hasBatchSize: parsed.batchSize !== undefined,
+      hasCacheStatus: parsed.cacheStatus !== undefined,
+      hasCoalescedWaitMs: parsed.coalescedWaitMs !== undefined,
+      hasPrefixAlignedTokens: parsed.prefixAlignedTokens !== undefined,
+      hasPrefixUnalignedTokens: parsed.prefixUnalignedTokens !== undefined,
+      hasQueueDepth: parsed.queueDepth !== undefined,
+      hasStragglerBoostedTrue: parsed.stragglerBoosted === true,
+      hasPhysicalBatchOccupancy: parsed.physicalBatchOccupancy !== undefined,
+      hasCompiledBatchBucket: parsed.compiledBatchBucket !== undefined,
+    };
 
     return {
       hasTtftHeader: parsed.ttftMs !== undefined,
+      ...(parsed.batchSize !== undefined ? { batchSize: parsed.batchSize } : {}),
       ...(parsed.recommendedBatchSize !== undefined
         ? { recommendedBatchSize: parsed.recommendedBatchSize }
         : {}),
@@ -183,7 +322,105 @@ export class TelemetryTracker {
         : {}),
       ...(parsed.pinGrantedS !== undefined ? { pinGrantedS: parsed.pinGrantedS } : {}),
       ...(parsed.affinityToken !== undefined ? { affinityToken: parsed.affinityToken } : {}),
+      ...(parsed.prefixAlignedTokens !== undefined
+        ? { prefixAlignedTokens: parsed.prefixAlignedTokens }
+        : {}),
+      ...(parsed.prefixUnalignedTokens !== undefined
+        ? { prefixUnalignedTokens: parsed.prefixUnalignedTokens }
+        : {}),
+      ...(parsed.queueDepth !== undefined ? { queueDepth: parsed.queueDepth } : {}),
+      ...(parsed.stragglerBoosted !== undefined
+        ? { stragglerBoosted: parsed.stragglerBoosted }
+        : {}),
+      ...(parsed.physicalBatchOccupancy !== undefined
+        ? { physicalBatchOccupancy: parsed.physicalBatchOccupancy }
+        : {}),
+      ...(parsed.compiledBatchBucket !== undefined
+        ? { compiledBatchBucket: parsed.compiledBatchBucket }
+        : {}),
+      recorded,
     };
+  }
+
+  /**
+   * Records `cheepinfra` metadata parsed from the final SSE chunk or JSON body
+   * while skipping any field already recorded from TTFT response headers for
+   * the same request (zero double-counting).
+   */
+  recordStreamMeta(
+    meta: CheepInfraStreamMeta,
+    recordedHeaders?: HttpResponseHeaderFlags,
+  ): void {
+    if (!recordedHeaders?.hasBatchSize && meta.batchSize !== undefined) {
+      this.recordServerBatchSize(meta.batchSize);
+    }
+    if (!recordedHeaders?.hasCacheStatus && meta.cacheStatus !== undefined) {
+      this.cacheStatusCounts[meta.cacheStatus] += 1;
+    }
+    if (
+      !recordedHeaders?.hasCoalescedWaitMs &&
+      typeof meta.coalescedWaitMs === "number" &&
+      Number.isFinite(meta.coalescedWaitMs) &&
+      meta.coalescedWaitMs >= 0
+    ) {
+      this.coalescedWaitSumMs += meta.coalescedWaitMs;
+      this.coalescedWaitSamples += 1;
+    }
+    if (!recordedHeaders?.hasPrefixAlignedTokens && meta.prefixAlignedTokens !== undefined) {
+      this.recordPrefixAlignment(meta.prefixAlignedTokens, undefined);
+    }
+    if (!recordedHeaders?.hasPrefixUnalignedTokens && meta.prefixUnalignedTokens !== undefined) {
+      this.recordPrefixAlignment(undefined, meta.prefixUnalignedTokens);
+    }
+    if (!recordedHeaders?.hasQueueDepth && meta.queueDepth !== undefined) {
+      this.recordQueueDepth(meta.queueDepth);
+    }
+    if (!recordedHeaders?.hasStragglerBoostedTrue && meta.stragglerBoosted === true) {
+      this.stragglerBoostCount += 1;
+    }
+    const occToRecord = !recordedHeaders?.hasPhysicalBatchOccupancy
+      ? meta.physicalBatchOccupancy
+      : undefined;
+    const bucketToRecord = !recordedHeaders?.hasCompiledBatchBucket
+      ? meta.compiledBatchBucket
+      : undefined;
+    if (occToRecord !== undefined || bucketToRecord !== undefined) {
+      this.recordOccupancy(occToRecord, bucketToRecord);
+    }
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
+  recordPrefixWarm(meta: {
+    modelId?: string;
+    pricing?: ModelPricing;
+    promptTokens?: number;
+    cacheStatus?: CacheStatus;
+    pinGrantedS?: number;
+    prefixAlignedTokens?: number;
+  }): void {
+    const p =
+      typeof meta.promptTokens === "number" &&
+      Number.isFinite(meta.promptTokens) &&
+      meta.promptTokens > 0
+        ? Math.floor(meta.promptTokens)
+        : 0;
+    if (p > 0) {
+      this.recordUsage({
+        ...(meta.modelId ? { modelId: meta.modelId } : {}),
+        ...(meta.pricing ? { pricing: meta.pricing } : {}),
+        promptTokens: p,
+        cachedTokens: 0,
+        completionTokens: 0,
+      });
+    }
+    this.recordCacheMeta({
+      ...(meta.cacheStatus !== undefined ? { cacheStatus: meta.cacheStatus } : {}),
+      ...(meta.pinGrantedS !== undefined ? { pinGrantedS: meta.pinGrantedS } : {}),
+    });
+    if (meta.prefixAlignedTokens !== undefined) {
+      this.recordPrefixAlignment(meta.prefixAlignedTokens, undefined);
+    }
+    this.lastUpdatedAt = new Date().toISOString();
   }
 
   recordUsage(usage: {
@@ -223,14 +460,8 @@ export class TelemetryTracker {
       this.accumulateModelUsage(usage.modelId, p, cached, c, usage.pricing);
     }
 
-    if (
-      typeof usage.batchSize === "number" &&
-      Number.isFinite(usage.batchSize) &&
-      usage.batchSize > 0
-    ) {
-      const b = Math.floor(usage.batchSize);
-      this.lastBatchSize = b;
-      if (b > this.peakBatchSize) this.peakBatchSize = b;
+    if (usage.batchSize !== undefined) {
+      this.recordServerBatchSize(usage.batchSize);
     }
     if (typeof usage.ttftMs === "number" && Number.isFinite(usage.ttftMs) && usage.ttftMs >= 0) {
       this.ttftSumMs += usage.ttftMs;
@@ -258,14 +489,10 @@ export class TelemetryTracker {
   recordSwarmRun(run: SwarmRunResult, pricing?: ModelPricing): void {
     this.swarmRuns += 1;
     this.totalSubagents += run.results.length;
-    const runBatch = run.effectiveWaveSize ?? run.batchSize;
-    if (runBatch > 0) {
-      this.lastBatchSize = runBatch;
-      if (runBatch > this.peakBatchSize) this.peakBatchSize = runBatch;
-    }
-    if (run.batchSize > this.peakBatchSize && run.effectiveWaveSize === undefined) {
-      this.peakBatchSize = run.batchSize;
-    }
+    this.recordClientConcurrency({
+      requested: run.requestedConcurrency,
+      actualSimultaneous: run.peakSimultaneousAgents,
+    });
 
     let runPrompt = 0;
     let runCached = 0;
@@ -284,13 +511,13 @@ export class TelemetryTracker {
         this.ttftSumMs += r.ttftMs;
         this.ttftSamples += 1;
       }
-      if (typeof r.reportedBatchSize === "number" && r.reportedBatchSize > this.peakBatchSize) {
-        this.peakBatchSize = Math.floor(r.reportedBatchSize);
+      if (r.reportedBatchSize !== undefined) {
+        this.recordServerBatchSize(r.reportedBatchSize);
       }
       if (typeof r.recommendedBatchSize === "number" && r.recommendedBatchSize > 0) {
         this.recommendedBatchSize = Math.floor(r.recommendedBatchSize);
       }
-      this.recordCacheMeta(r);
+      this.recordExtendedMeta(r);
     }
 
     this.promptTokens += runPrompt;
@@ -319,20 +546,21 @@ export class TelemetryTracker {
         cacheStatus?: CacheStatus;
         coalescedWaitMs?: number;
         pinGrantedS?: number;
+        prefixAlignedTokens?: number;
+        prefixUnalignedTokens?: number;
+        queueDepth?: number;
+        stragglerBoosted?: boolean;
+        physicalBatchOccupancy?: number;
+        compiledBatchBucket?: number;
       }>;
     },
   ): void {
     this.swarmRuns += 1;
     this.totalSubagents += run.results.length;
-
-    const peakCandidate = extra?.peakWaveSize ?? run.batchSize;
-    if (peakCandidate > this.peakBatchSize) {
-      this.peakBatchSize = peakCandidate;
-    }
-    const lastCandidate = extra?.lastWaveSize ?? run.batchSize;
-    if (lastCandidate > 0) {
-      this.lastBatchSize = lastCandidate;
-    }
+    this.recordClientConcurrency({
+      requested: run.requestedConcurrency,
+      actualSimultaneous: run.peakSimultaneousAgents,
+    });
 
     if (extra?.requestMeta && extra.requestMeta.length > 0) {
       for (const req of extra.requestMeta) {
@@ -341,13 +569,13 @@ export class TelemetryTracker {
           this.ttftSumMs += req.ttftMs;
           this.ttftSamples += 1;
         }
-        if (typeof req.reportedBatchSize === "number" && req.reportedBatchSize > this.peakBatchSize) {
-          this.peakBatchSize = Math.floor(req.reportedBatchSize);
+        if (req.reportedBatchSize !== undefined) {
+          this.recordServerBatchSize(req.reportedBatchSize);
         }
         if (typeof req.recommendedBatchSize === "number" && req.recommendedBatchSize > 0) {
           this.recommendedBatchSize = Math.floor(req.recommendedBatchSize);
         }
-        this.recordCacheMeta(req);
+        this.recordExtendedMeta(req);
       }
     } else {
       const turnReqCount = run.turnSummaries.reduce((acc, s) => acc + s.activeWorkers, 0);
@@ -357,13 +585,13 @@ export class TelemetryTracker {
           this.ttftSumMs += r.ttftMs;
           this.ttftSamples += 1;
         }
-        if (typeof r.reportedBatchSize === "number" && r.reportedBatchSize > this.peakBatchSize) {
-          this.peakBatchSize = Math.floor(r.reportedBatchSize);
+        if (r.reportedBatchSize !== undefined) {
+          this.recordServerBatchSize(r.reportedBatchSize);
         }
         if (typeof r.recommendedBatchSize === "number" && r.recommendedBatchSize > 0) {
           this.recommendedBatchSize = Math.floor(r.recommendedBatchSize);
         }
-        this.recordCacheMeta(r);
+        this.recordExtendedMeta(r);
       }
     }
 
@@ -445,12 +673,41 @@ export class TelemetryTracker {
           ? 0
           : null;
 
+    const totalPrefixTokens = this.prefixAlignedTokens + this.prefixUnalignedTokens;
+    const prefixAlignmentPct =
+      totalPrefixTokens > 0
+        ? Math.min(100, Math.round((this.prefixAlignedTokens / totalPrefixTokens) * 1000) / 10)
+        : null;
+    const avgOccupancy =
+      this.occupancySamples > 0
+        ? Math.round((this.occupancySum / this.occupancySamples) * 10000) / 10000
+        : null;
+
     return {
       totalRequests: this.totalRequests,
       swarmRuns: this.swarmRuns,
       totalSubagents: this.totalSubagents,
-      peakBatchSize: this.peakBatchSize,
-      lastBatchSize: this.lastBatchSize,
+      requestedConcurrency: {
+        peak: this.requestedConcurrencyPeak,
+        last: this.requestedConcurrencyLast,
+      },
+      actualSimultaneousExecution: {
+        peak: this.actualSimultaneousPeak,
+        last: this.actualSimultaneousLast,
+      },
+      serverReportedBatchSize: {
+        peak: this.serverBatchPeak,
+        last: this.serverBatchLast,
+      },
+      physicalBatchOccupancy: {
+        peak: this.occupancyPeak,
+        last: this.occupancyLast,
+        avg: avgOccupancy,
+        samples: this.occupancySamples,
+        lastBucket: this.lastCompiledBatchBucket,
+      },
+      peakBatchSize: this.serverBatchPeak ?? 0,
+      lastBatchSize: this.serverBatchLast ?? 0,
       recommendedBatchSize: this.recommendedBatchSize,
       promptTokens: this.promptTokens,
       cachedPromptTokens: this.cachedPromptTokens,
@@ -466,6 +723,12 @@ export class TelemetryTracker {
                 100,
             ) / 100
           : null,
+      stragglerBoostCount: this.stragglerBoostCount,
+      prefixAlignedTokens: this.prefixAlignedTokens,
+      prefixUnalignedTokens: this.prefixUnalignedTokens,
+      prefixAlignmentPct,
+      lastQueueDepth: this.lastQueueDepth,
+      peakQueueDepth: this.peakQueueDepth,
       cacheStatusCounts: { ...this.cacheStatusCounts },
       avgCoalescedWaitMs:
         this.coalescedWaitSamples > 0
@@ -492,12 +755,43 @@ export class TelemetryTracker {
     }
     const recBatchSuffix =
       snap.recommendedBatchSize !== null ? ` · recommended \`B=${snap.recommendedBatchSize}\`` : "";
+    const serverBatchLine =
+      snap.serverReportedBatchSize.peak !== null
+        ? `peak \`B=${snap.serverReportedBatchSize.peak}\` · last \`B=${snap.serverReportedBatchSize.last ?? snap.serverReportedBatchSize.peak}\`${recBatchSuffix}`
+        : `— (unreported)${recBatchSuffix}`;
+    const fmtPct = (v: number | null) => (v !== null ? `${(v * 100).toFixed(1)}%` : "—");
+    const bucketSuffix =
+      snap.physicalBatchOccupancy.lastBucket !== null
+        ? ` (bucket \`${snap.physicalBatchOccupancy.lastBucket}\`)`
+        : "";
+    const occupancyLine =
+      snap.physicalBatchOccupancy.samples > 0
+        ? `peak \`${fmtPct(snap.physicalBatchOccupancy.peak)}\` · avg \`${fmtPct(snap.physicalBatchOccupancy.avg)}\` · last \`${fmtPct(snap.physicalBatchOccupancy.last)}\`${bucketSuffix}`
+        : "— (unreported)";
     lines.push(
       `- **requests:** ${snap.totalRequests} · **swarm runs:** ${snap.swarmRuns} (${snap.totalSubagents} subagents)`,
-      `- **batch size:** peak \`B=${snap.peakBatchSize || 0}\` · last \`B=${snap.lastBatchSize || 0}\`${recBatchSuffix}`,
+      `- **requested concurrency:** peak \`${snap.requestedConcurrency.peak}\` · last \`${snap.requestedConcurrency.last}\``,
+      `- **actual simultaneous execution:** peak \`${snap.actualSimultaneousExecution.peak}\` · last \`${snap.actualSimultaneousExecution.last}\``,
+      `- **server inference batch size:** ${serverBatchLine}`,
+      `- **physical batch occupancy:** ${occupancyLine}`,
       `- **tokens:** prompt ${snap.promptTokens.toLocaleString("en-US")} (cached ${snap.cachedPromptTokens.toLocaleString("en-US")}, **${snap.cacheHitPct}%** hit) · completion ${snap.completionTokens.toLocaleString("en-US")}`,
       `- **avg ttft:** ${snap.avgTtftMs !== null ? `${snap.avgTtftMs} ms` : "—"}`,
     );
+    if (snap.prefixAlignedTokens > 0 || snap.prefixUnalignedTokens > 0) {
+      const totalPfx = snap.prefixAlignedTokens + snap.prefixUnalignedTokens;
+      const pctStr = snap.prefixAlignmentPct !== null ? ` (${snap.prefixAlignmentPct}%)` : "";
+      lines.push(
+        `- **prefix alignment:** aligned ${snap.prefixAlignedTokens.toLocaleString("en-US")} / ${totalPfx.toLocaleString("en-US")} tok${pctStr} · unaligned ${snap.prefixUnalignedTokens.toLocaleString("en-US")} tok`,
+      );
+    }
+    if (snap.stragglerBoostCount > 0) {
+      lines.push(`- **straggler boosts:** ${snap.stragglerBoostCount}`);
+    }
+    if (snap.lastQueueDepth !== null || snap.peakQueueDepth !== null) {
+      lines.push(
+        `- **queue depth:** peak \`${snap.peakQueueDepth ?? 0}\` · last \`${snap.lastQueueDepth ?? 0}\``,
+      );
+    }
     if (snap.barrierP95Ms !== null || snap.avgStragglerRatio !== null) {
       const barrierParts: string[] = [];
       if (snap.barrierP95Ms !== null) {

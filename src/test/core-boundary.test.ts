@@ -47,7 +47,7 @@ describe("standalone core boundary & release hygiene", () => {
     );
   });
 
-  it("package.json and package-lock.json have no UTF-8 BOM and match cli --version (0.2.0)", async () => {
+  it("package.json and package-lock.json have no UTF-8 BOM and match cli --version (0.3.0)", async () => {
     const pkgPath = path.join(repoRoot, "package.json");
     const lockPath = path.join(repoRoot, "package-lock.json");
 
@@ -63,9 +63,9 @@ describe("standalone core boundary & release hygiene", () => {
       packages?: Record<string, { version?: string }>;
     };
 
-    assert.equal(pkg.version, "0.2.0");
-    assert.equal(lock.version, "0.2.0");
-    assert.equal(lock.packages?.[""]?.version, "0.2.0");
+    assert.equal(pkg.version, "0.3.0");
+    assert.equal(lock.version, "0.3.0");
+    assert.equal(lock.packages?.[""]?.version, "0.3.0");
 
     let stdout = "";
     let stderr = "";
@@ -80,6 +80,6 @@ describe("standalone core boundary & release hygiene", () => {
     });
     assert.equal(code, 0);
     assert.equal(stderr, "");
-    assert.equal(stdout, "0.2.0\n");
+    assert.equal(stdout, "0.3.0\n");
   });
 });

@@ -1,9 +1,10 @@
 import { Model, Plugin, Provider } from "@opencode/plugin";
 import type { SessionRequestKind } from "@opencode/plugin/promise/session";
 import type { Registration } from "@opencode/plugin/promise/registration";
-import type { Types } from "effect";
+import { Effect, Schema, type Types } from "effect";
 import {
   CheepInfraClient,
+  SWARM_PROTOCOL_VERSION,
   SwarmTopologyTracker,
   TelemetryTracker,
   buildSwarmRequestHeaders,
@@ -17,14 +18,31 @@ import {
   resolveConfig,
   stabilizeChatCompletionsPayload,
   tapResponseStream,
+  type ChatMessage,
+  type ChatToolDefinition,
   type CheepInfraPluginConfig,
   type NormalizedModel,
   type SwarmRunResult,
   type SwarmTaskInput,
+  type SwarmWaveRunResult,
 } from "./core/index.js";
 
 const SWARM_GUIDANCE_META_KEY = "cheepinfra-swarm-guidance";
 const MAX_TRACKED_SESSION_CACHE = 500;
+const DEFAULT_WAVE_MAX_TURNS = 6;
+const MAX_WAVE_MAX_TURNS = 20;
+const DEFAULT_WAVE_TOOL_TIMEOUT_MS = 30_000;
+const DEFAULT_WAVE_TOOL_ALLOWLIST = new Set([
+  "read",
+  "glob",
+  "grep",
+  "list",
+  "ls",
+  "search",
+  "find",
+  "websearch",
+]);
+const RECURSIVE_TOOL_PATTERN = /^cheepinfra_/i;
 
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
   if (map.has(key)) {
@@ -150,6 +168,7 @@ function buildProviderInfo(config: CheepInfraPluginConfig): Provider.Info {
     headers: config.sendExtensionHeaders
       ? {
           "x-cheepinfra-client": "opencode-plugin",
+          "x-cheepinfra-protocol": SWARM_PROTOCOL_VERSION,
         }
       : {},
     compatibility: {
@@ -159,6 +178,13 @@ function buildProviderInfo(config: CheepInfraPluginConfig): Provider.Info {
     },
   };
   return info as Provider.Info;
+}
+
+function formatOccupancyMetric(peak?: number | null, avg?: number | null): string {
+  if (peak === undefined || peak === null) return "— (unreported)";
+  const peakStr = `${(peak * 100).toFixed(1)}%`;
+  if (avg === undefined || avg === null) return peakStr;
+  return `peak ${peakStr} · avg ${(avg * 100).toFixed(1)}%`;
 }
 
 function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker): string {
@@ -182,12 +208,23 @@ function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker
     result.barrierMs !== undefined
       ? ` · **barrier:** ${(result.barrierMs / 1000).toFixed(2)}s${result.stragglerRatio !== undefined ? ` (${result.stragglerRatio.toFixed(2)}x straggler)` : ""}`
       : "";
+  const serverBatchStr =
+    result.peakServerBatchSize !== undefined ? `\`B=${result.peakServerBatchSize}\`` : "— (unreported)";
+  const occupancyStr = formatOccupancyMetric(
+    result.peakPhysicalBatchOccupancy,
+    result.avgPhysicalBatchOccupancy,
+  );
+  const sessionServerBatchStr =
+    snap.serverReportedBatchSize.peak !== null
+      ? `\`B=${snap.serverReportedBatchSize.peak}\``
+      : "— (unreported)";
 
   const lines: string[] = [
     `### cheepinfra swarm receipt`,
-    `- **run:** \`${result.runId}\` · **model:** \`${result.model}\`${result.effort ? ` · **effort:** \`${result.effort}\`` : ""}`,
+    `- **run:** \`${result.runId}\` · **path:** \`${result.executionPath}\` · **model:** \`${result.model}\`${result.effort ? ` · **effort:** \`${result.effort}\`` : ""}`,
     `- **batch:** \`B=${result.batchSize}\`${waveInfo} · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart}${barrierPart} · **duration:** ${durS}s`,
-    `- **session peak:** \`B=${snap.peakBatchSize}\` · **total subagents:** ${snap.totalSubagents}`,
+    `- **requested concurrency:** \`${result.requestedConcurrency}\` · **actual simultaneous execution:** \`${result.peakSimultaneousAgents}\` · **server batch:** ${serverBatchStr} · **physical occupancy:** ${occupancyStr}`,
+    `- **session peak:** server ${sessionServerBatchStr} · requested \`${snap.requestedConcurrency.peak}\` · simultaneous \`${snap.actualSimultaneousExecution.peak}\` · **total subagents:** ${snap.totalSubagents}`,
     "",
   ];
 
@@ -201,6 +238,77 @@ function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker
       lines.push(`> error: ${r.error ?? "unknown error"}`);
     } else if (r.status === "cancelled") {
       lines.push(`> cancelled before completion`);
+    } else {
+      lines.push(r.content.trim() || "_(empty response)_");
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n").trimEnd();
+}
+
+function formatSwarmWaveMarkdown(result: SwarmWaveRunResult, telemetry: TelemetryTracker): string {
+  const snap = telemetry.snapshot();
+  const durS = (result.durationMs / 1000).toFixed(2);
+  const tpsStr = result.aggTokPerSec !== null ? `${result.aggTokPerSec.toFixed(1)} tok/s` : "—";
+  const cachePct =
+    result.totalPromptTokens > 0
+      ? ((result.totalCachedTokens / result.totalPromptTokens) * 100).toFixed(1)
+      : "0.0";
+  const savingsPart =
+    result.estimatedInputSavingsUsd !== undefined && result.estimatedInputSavingsUsd > 0
+      ? ` · **cache savings (est.):** ${formatUsd(result.estimatedInputSavingsUsd)}`
+      : "";
+  const barrierPart =
+    result.barrierMs !== undefined
+      ? ` · **barrier:** ${(result.barrierMs / 1000).toFixed(2)}s${result.stragglerRatio !== undefined ? ` (${result.stragglerRatio.toFixed(2)}x straggler)` : ""}`
+      : "";
+  const serverBatchStr =
+    result.peakServerBatchSize !== undefined ? `\`B=${result.peakServerBatchSize}\`` : "— (unreported)";
+  const occupancyStr = formatOccupancyMetric(
+    result.peakPhysicalBatchOccupancy,
+    result.avgPhysicalBatchOccupancy,
+  );
+  const sessionServerBatchStr =
+    snap.serverReportedBatchSize.peak !== null
+      ? `\`B=${snap.serverReportedBatchSize.peak}\``
+      : "— (unreported)";
+
+  const lines: string[] = [
+    `### cheepinfra swarm waves receipt`,
+    `- **run:** \`${result.runId}\` · **path:** \`${result.executionPath}\` · **model:** \`${result.model}\`${result.effort ? ` · **effort:** \`${result.effort}\`` : ""}`,
+    `- **waves:** ${result.wavesExecuted} · **turns:** ${result.turnsExecuted} · **tool calls:** ${result.totalToolCallsExecuted} · **barrier mode:** \`${result.barrierMode}\``,
+    `- **batch:** \`B=${result.batchSize}\` · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart}${barrierPart} · **duration:** ${durS}s`,
+    `- **requested concurrency:** \`${result.requestedConcurrency}\` · **actual simultaneous execution:** \`${result.peakSimultaneousAgents}\` · **server batch:** ${serverBatchStr} · **physical occupancy:** ${occupancyStr}`,
+    `- **session peak:** server ${sessionServerBatchStr} · requested \`${snap.requestedConcurrency.peak}\` · simultaneous \`${snap.actualSimultaneousExecution.peak}\` · **total subagents:** ${snap.totalSubagents}`,
+  ];
+
+  if (result.turnSummaries.length > 0) {
+    lines.push("", "| turn | wave | active | simultaneous | tool calls | tool barrier | wave barrier | straggler |");
+    lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (const s of result.turnSummaries) {
+      lines.push(
+        `| ${s.turn} | \`${s.waveId}\` | ${s.activeWorkers} | ${s.peakSimultaneousAgents ?? "—"} | ${s.toolCallsExecuted} | ${s.toolBarrierMs} ms | ${s.barrierMs !== undefined ? `${s.barrierMs} ms` : "—"} | ${s.stragglerRatio !== undefined ? `${s.stragglerRatio.toFixed(2)}x` : "—"} |`,
+      );
+    }
+  }
+
+  lines.push("");
+  for (const r of result.results) {
+    const statsParts: string[] = [
+      `${r.turns}t`,
+      `${r.toolCallsExecuted} tools`,
+      `${(r.durationMs / 1000).toFixed(2)}s`,
+    ];
+    if (r.ttftMs !== null) statsParts.push(`ttft ${Math.round(r.ttftMs)}ms`);
+    if (r.tokPerSec !== null) statsParts.push(`${r.tokPerSec.toFixed(1)} tok/s`);
+    lines.push(`#### [${r.status}] ${r.title} (\`${r.id}\` · ${statsParts.join(" · ")})`);
+    if (r.status === "error") {
+      lines.push(`> error: ${r.error ?? "unknown error"}`);
+    } else if (r.status === "cancelled") {
+      lines.push(`> cancelled before completion`);
+    } else if (r.status === "max_turns") {
+      lines.push(r.content.trim() || `_(reached max_turns after ${r.turns} turns)_`);
     } else {
       lines.push(r.content.trim() || "_(empty response)_");
     }
@@ -234,6 +342,10 @@ function formatModelsTable(models: NormalizedModel[], baseUrl: string): string {
 
 function parseSwarmInput(raw: unknown): {
   tasks: SwarmTaskInput[];
+  mode: "single_shot" | "waves";
+  tools?: string[];
+  maxTurns: number;
+  toolTimeoutMs: number;
   sharedContext?: string;
   model?: string;
   effort?: string;
@@ -259,8 +371,46 @@ function parseSwarmInput(raw: unknown): {
     const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : undefined;
     return { id, title, prompt };
   });
+
+  let tools: string[] | undefined;
+  if (obj.tools !== undefined) {
+    if (!Array.isArray(obj.tools)) {
+      throw new Error("cheepinfra_swarm `tools` must be an array of tool name strings.");
+    }
+    tools = obj.tools
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+  }
+
+  let mode: "single_shot" | "waves";
+  if (obj.mode === undefined) {
+    mode = tools !== undefined && tools.length > 0 ? "waves" : "single_shot";
+  } else if (obj.mode === "single_shot" || obj.mode === "waves") {
+    mode = obj.mode;
+  } else {
+    throw new Error(`Invalid mode "${String(obj.mode)}": expected "single_shot" or "waves".`);
+  }
+
+  const rawMaxTurns =
+    typeof obj.max_turns === "number" && Number.isFinite(obj.max_turns)
+      ? Math.floor(obj.max_turns)
+      : DEFAULT_WAVE_MAX_TURNS;
+  const maxTurns = Math.max(1, Math.min(MAX_WAVE_MAX_TURNS, rawMaxTurns));
+
+  const toolTimeoutMs =
+    typeof obj.tool_timeout_ms === "number" &&
+    Number.isFinite(obj.tool_timeout_ms) &&
+    obj.tool_timeout_ms > 0
+      ? Math.floor(obj.tool_timeout_ms)
+      : DEFAULT_WAVE_TOOL_TIMEOUT_MS;
+
   return {
     tasks,
+    mode,
+    ...(tools !== undefined ? { tools } : {}),
+    maxTurns,
+    toolTimeoutMs,
     sharedContext: typeof obj.shared_context === "string" ? obj.shared_context : undefined,
     model: typeof obj.model === "string" && obj.model.trim() ? obj.model.trim() : undefined,
     effort: typeof obj.effort === "string" && obj.effort.trim() ? obj.effort.trim() : undefined,
@@ -269,6 +419,112 @@ function parseSwarmInput(raw: unknown): {
         ? Math.floor(obj.max_tokens)
         : undefined,
   };
+}
+
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function normalizeJsonSchemaObject(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObjectRecord(value)) return undefined;
+  if (value.type === "object") {
+    return value;
+  }
+  if (isPlainObjectRecord(value.properties)) {
+    return value.type === undefined ? { type: "object", ...value } : value;
+  }
+  if (
+    Array.isArray(value.anyOf) ||
+    Array.isArray(value.oneOf) ||
+    Array.isArray(value.allOf)
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
+/**
+ * Extracts a plain JSON Schema object from any OpenCode `Tool.ValueSchema`
+ * form: Effect `Schema.Codec`, `StandardSchemaV1` with `~standard.jsonSchema.input`,
+ * or a plain JSON Schema object. Returns `undefined` for unconvertible inputs.
+ */
+function extractJsonSchemaParameters(input: unknown): Record<string, unknown> | undefined {
+  if (!input || (typeof input !== "object" && typeof input !== "function") || Array.isArray(input)) {
+    return undefined;
+  }
+
+  // 1. Effect Schema.Codec (built-in OpenCode v2 tools)
+  if (Schema.isSchema(input)) {
+    try {
+      const doc = Schema.toJsonSchemaDocument(input);
+      if (!isPlainObjectRecord(doc?.schema)) return undefined;
+      const schema: Record<string, unknown> = { ...doc.schema };
+      if (
+        isPlainObjectRecord(doc.definitions) &&
+        Object.keys(doc.definitions).length > 0 &&
+        schema.$defs === undefined
+      ) {
+        schema.$defs = doc.definitions;
+      }
+      return normalizeJsonSchemaObject(schema);
+    } catch {
+      return undefined;
+    }
+  }
+
+  // 2. StandardSchemaV1 with JSON Schema input converter
+  const standard = (
+    input as { "~standard"?: { jsonSchema?: { input?: unknown } } }
+  )["~standard"];
+  const jsonSchemaInput = standard?.jsonSchema?.input;
+  if (typeof jsonSchemaInput === "function") {
+    for (const target of ["draft-2020-12", "draft-07"] as const) {
+      try {
+        const converted = (jsonSchemaInput as (opts: { target: string }) => unknown)({
+          target,
+        });
+        const normalized = normalizeJsonSchemaObject(converted);
+        if (normalized) return normalized;
+      } catch {
+        // Try fallback JSON Schema draft target.
+      }
+    }
+    return undefined;
+  }
+
+  // 3. Plain JSON Schema object
+  return normalizeJsonSchemaObject(input);
+}
+
+function formatRegisteredToolResult(result: unknown): string {
+  if (typeof result === "string") return result;
+  if (result === null || result === undefined) return "";
+  if (typeof result === "object" && !Array.isArray(result)) {
+    const rec = result as Record<string, unknown>;
+    if (typeof rec.content === "string") {
+      return rec.content;
+    }
+    if (Array.isArray(rec.content)) {
+      const textParts: string[] = [];
+      for (const block of rec.content) {
+        if (typeof block === "string") {
+          textParts.push(block);
+        } else if (block && typeof block === "object") {
+          const b = block as Record<string, unknown>;
+          if (typeof b.text === "string") {
+            textParts.push(b.text);
+          }
+        }
+      }
+      return textParts.length > 0 ? textParts.join("\n") : JSON.stringify(rec.content);
+    }
+    if (rec.output !== undefined) {
+      return typeof rec.output === "string" ? rec.output : JSON.stringify(rec.output);
+    }
+  }
+  return JSON.stringify(result);
 }
 
 function mergeConfigOverrides(
@@ -305,6 +561,17 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       >();
       const completedSessionLookups = new Set<string>();
       const pendingSessionLookups = new Map<string, Promise<void>>();
+      const activePrimaryTokens = new Map<string, { sessionId: string; expiresAtMs: number }>();
+      const primaryTokenTtlMs = Math.max(config.requestTimeoutMs, 60_000);
+      const pruneActivePrimaryTokens = (now = Date.now()): void => {
+        for (const [tok, entry] of activePrimaryTokens.entries()) {
+          if (entry.expiresAtMs <= now) {
+            activePrimaryTokens.delete(tok);
+          }
+        }
+      };
+      const warmedNativePrefixes = new Set<string>();
+      const inflightNativeWarms = new Map<string, Promise<boolean>>();
       const activeSessions = new Map<
         string,
         { swarmId: string; modelId: string; cacheKey: string }
@@ -425,7 +692,20 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             completedSessionLookups.delete(sessionId);
             pendingSessionLookups.delete(sessionId);
             pendingReqTokensBySession.delete(sessionId);
+            for (const [tok, entry] of activePrimaryTokens.entries()) {
+              if (entry.sessionId === sessionId) {
+                activePrimaryTokens.delete(tok);
+              }
+            }
+            pruneActivePrimaryTokens();
             activeSessions.delete(sessionId);
+            const needle = `\0${sessionId}\0`;
+            for (const key of warmedNativePrefixes) {
+              if (key.includes(needle)) warmedNativePrefixes.delete(key);
+            }
+            for (const key of inflightNativeWarms.keys()) {
+              if (key.includes(needle)) inflightNativeWarms.delete(key);
+            }
             break;
           }
           default:
@@ -477,6 +757,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 draft.headers = {
                   ...(draft.headers ?? {}),
                   "x-cheepinfra-client": "opencode-plugin",
+                  "x-cheepinfra-protocol": SWARM_PROTOCOL_VERSION,
                 };
               } else if (draft.headers) {
                 const cleaned = { ...draft.headers };
@@ -601,8 +882,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             const modelMeta = client.getCachedModel(modelId);
             const isPrimary = input.kind === "primary";
 
+            let matchedTokenRef = "";
             if (isPrimary) {
               const reqToken = `req_${++reqTokenSeq}`;
+              matchedTokenRef = reqToken;
               topology.beginRequest(sessionId, reqToken, config.requestTimeoutMs);
               pushPendingReqToken(sessionId, reqToken);
             }
@@ -612,6 +895,18 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               defaultToolLoopPinTtlS: config.defaultToolLoopPinTtlS,
               maxPinTtlS: modelMeta?.prefixCache?.maxPinTtlS,
             });
+            if (isPrimary) {
+              const now = Date.now();
+              pruneActivePrimaryTokens(now);
+              activePrimaryTokens.set(matchedTokenRef, {
+                sessionId,
+                expiresAtMs: now + primaryTokenTtlMs,
+              });
+              telemetry.recordClientConcurrency({
+                requested: topo.isSwarmCohort ? topo.swarmSize : 1,
+                actualSimultaneous: activePrimaryTokens.size,
+              });
+            }
             const cachedPrefix = sessionPrefixes.get(sessionId);
             const { cacheKey } = computeHierarchicalCacheKey({
               projectId,
@@ -711,15 +1006,24 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                     });
                     const body = stabilized.body;
                     let mutated = stabilized.mutated;
+                    const resolvedModelId = input.model?.id
+                      ? String(input.model.id)
+                      : typeof body.model === "string" && body.model.trim()
+                        ? body.model.trim()
+                        : undefined;
+                    const modelMeta = resolvedModelId
+                      ? client.getCachedModel(resolvedModelId)
+                      : undefined;
+                    const topo = topology.getSessionContext(sessionId, {
+                      projectId,
+                      defaultToolLoopPinTtlS: config.defaultToolLoopPinTtlS,
+                      maxPinTtlS: modelMeta?.prefixCache?.maxPinTtlS,
+                    });
+                    const fp = stabilized.prefixText
+                      ? computePrefixFingerprint(stabilized.prefixText)
+                      : undefined;
 
                     if (body.prompt_cache_key === undefined) {
-                      const topo = topology.getSessionContext(sessionId, {
-                        projectId,
-                        defaultToolLoopPinTtlS: config.defaultToolLoopPinTtlS,
-                      });
-                      const fp = stabilized.prefixText
-                        ? computePrefixFingerprint(stabilized.prefixText)
-                        : undefined;
                       const canonicalPrefix =
                         fp?.prefixHash ?? sessionPrefixes.get(sessionId)?.prefixHash;
                       const { cacheKey } = computeHierarchicalCacheKey({
@@ -747,19 +1051,127 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                       mutatedBody = JSON.stringify(body);
                     }
 
-                    if (config.sendExtensionHeaders && stabilized.prefixText) {
-                      const fp = computePrefixFingerprint(stabilized.prefixText);
-                      const targetHeaders = nextHeaders ?? new Headers(req.headers);
-                      targetHeaders.set("x-cheepinfra-prefix-hash", fp.prefixHash);
-                      targetHeaders.set("x-cheepinfra-prefix-bytes", String(fp.prefixBytes));
-                      if (stabilized.prefixBoundaryMsg !== undefined) {
-                        targetHeaders.set(
-                          "x-cheepinfra-prefix-boundary-msg",
-                          String(stabilized.prefixBoundaryMsg),
-                        );
+                    if (config.sendExtensionHeaders) {
+                      let targetHeaders = nextHeaders;
+                      const ensureTargetHeaders = (): Headers => {
+                        if (!targetHeaders) {
+                          targetHeaders = new Headers(req.headers);
+                        }
+                        return targetHeaders;
+                      };
+
+                      if (fp) {
+                        const th = ensureTargetHeaders();
+                        th.set("x-cheepinfra-prefix-hash", fp.prefixHash);
+                        th.set("x-cheepinfra-prefix-bytes", String(fp.prefixBytes));
+                        if (stabilized.prefixBoundaryMsg !== undefined) {
+                          th.set(
+                            "x-cheepinfra-prefix-boundary-msg",
+                            String(stabilized.prefixBoundaryMsg),
+                          );
+                        }
+                        headersChanged = true;
                       }
-                      nextHeaders = targetHeaders;
-                      headersChanged = true;
+
+                      if (topo.isSwarmCohort) {
+                        const th = ensureTargetHeaders();
+                        const supportsSingleFlight =
+                          modelMeta?.prefixCache?.supportsSingleFlight === true;
+                        const canWarmNative =
+                          Boolean(resolvedModelId) &&
+                          modelMeta?.prefixCache?.supportsPrefixWarm === true &&
+                          !client.isPrefixWarmUnsupported() &&
+                          Boolean(fp) &&
+                          fp!.prefixBytes >= config.warmThresholdBytes &&
+                          stabilized.prefixBoundaryMsg !== undefined &&
+                          Array.isArray(body.messages);
+
+                        if (canWarmNative && resolvedModelId && fp) {
+                          const warmKey = `${resolvedModelId}\0${topo.rootSessionId}\0${fp.prefixHash}`;
+                          const rootAffinityScope = `${resolvedModelId}\0${topo.rootSessionId}`;
+                          let warmOk = warmedNativePrefixes.has(warmKey);
+                          if (!warmOk) {
+                            let warmPromise = inflightNativeWarms.get(warmKey);
+                            if (!warmPromise) {
+                              const warmMessages = (body.messages as ChatMessage[]).slice(
+                                0,
+                                stabilized.prefixBoundaryMsg! + 1,
+                              );
+                              const warmTools =
+                                Array.isArray(body.tools) && body.tools.length > 0
+                                  ? (body.tools as ChatToolDefinition[])
+                                  : undefined;
+                              const warmCacheKey =
+                                typeof body.prompt_cache_key === "string"
+                                  ? body.prompt_cache_key
+                                  : computeHierarchicalCacheKey({
+                                      projectId,
+                                      rootSessionId: topo.rootSessionId,
+                                      sessionId,
+                                      canonicalPrefix: fp.prefixHash,
+                                      isSwarmCohort: true,
+                                    }).cacheKey;
+                              warmPromise = client
+                                .warmPrefix({
+                                  model: resolvedModelId,
+                                  cacheKey: warmCacheKey,
+                                  prefixHash: fp.prefixHash,
+                                  prefixBytes: fp.prefixBytes,
+                                  prefix: stabilized.prefixText,
+                                  messages: warmMessages,
+                                  ...(warmTools ? { tools: warmTools } : {}),
+                                  swarmId: topo.swarmId,
+                                  sessionId: topo.rootSessionId,
+                                  pinTtlS: topo.adaptivePinTtlS,
+                                })
+                                .then((res) => {
+                                  if (!res.ok) return false;
+                                  if (res.affinityToken) {
+                                    client.observeAffinityToken(
+                                      rootAffinityScope,
+                                      res.affinityToken,
+                                    );
+                                  }
+                                  addBoundedSet(
+                                    warmedNativePrefixes,
+                                    warmKey,
+                                    MAX_TRACKED_SESSION_CACHE,
+                                  );
+                                  return true;
+                                })
+                                .catch(() => false)
+                                .finally(() => {
+                                  inflightNativeWarms.delete(warmKey);
+                                });
+                              inflightNativeWarms.set(warmKey, warmPromise);
+                            }
+                            warmOk = await warmPromise;
+                          }
+
+                          if (warmOk) {
+                            th.set("x-cheepinfra-prefix-barrier", "warm");
+                            const latestAffinity = client.getAffinityToken(rootAffinityScope);
+                            if (latestAffinity) {
+                              th.set("x-cheepinfra-affinity-token", latestAffinity);
+                            }
+                          } else {
+                            th.set(
+                              "x-cheepinfra-prefix-barrier",
+                              supportsSingleFlight ? "coalesce" : "none",
+                            );
+                          }
+                        } else {
+                          th.set(
+                            "x-cheepinfra-prefix-barrier",
+                            supportsSingleFlight ? "coalesce" : "none",
+                          );
+                        }
+                        headersChanged = true;
+                      }
+
+                      if (targetHeaders) {
+                        nextHeaders = targetHeaders;
+                      }
                     }
                   }
                 }
@@ -816,6 +1228,8 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             const endInflightOnce = () => {
               if (endedInflight || !endSessionId || !endToken) return;
               endedInflight = true;
+              activePrimaryTokens.delete(endToken);
+              pruneActivePrimaryTokens();
               topology.endRequest(endSessionId, endToken);
             };
 
@@ -841,8 +1255,11 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             const originalResponse = input.response;
             const tappedResponse = tapResponseStream(originalResponse, {
               startMs,
-              onComplete: ({ ttftMs, usage, hasUsage }) => {
+              onComplete: ({ ttftMs, usage, hasUsage, cheepinfra }) => {
                 endInflightOnce();
+                if (cheepinfra) {
+                  telemetry.recordStreamMeta(cheepinfra, headerInfo.recorded);
+                }
                 const pricing = modelId ? client.getCachedModel(modelId)?.pricing : undefined;
                 const recordTtft = !headerInfo.hasTtftHeader && ttftMs !== null ? ttftMs : null;
                 if (!hasUsage && recordTtft === null) return;
@@ -930,6 +1347,29 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                     required: ["title", "prompt"],
                   },
                 },
+                mode: {
+                  type: "string",
+                  enum: ["single_shot", "waves"],
+                  description:
+                    'Execution mode: "single_shot" runs one parallel fan-out via runParallelSwarm; "waves" runs multi-turn tool-capable waves via runSwarmWaves. Defaults to "waves" when `tools` is provided, otherwise "single_shot".',
+                },
+                tools: {
+                  type: "array",
+                  items: { type: "string" },
+                  description:
+                    'Optional allowlist of registered OpenCode tool names to expose inside mode="waves". Defaults to read-only workspace tools (read, glob, grep, list, ls, search, find, websearch). cheepinfra_* tools are always blocked.',
+                },
+                max_turns: {
+                  type: "integer",
+                  minimum: 1,
+                  maximum: 20,
+                  description: 'Maximum turns per worker when mode="waves" (default 6, clamped 1..20).',
+                },
+                tool_timeout_ms: {
+                  type: "integer",
+                  minimum: 100,
+                  description: 'Per-tool-call timeout in milliseconds when mode="waves" (default 30000).',
+                },
                 shared_context: {
                   type: "string",
                   description:
@@ -972,6 +1412,164 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 parsed.sharedContext,
               );
 
+              if (parsed.mode === "waves") {
+                const listedTools =
+                  typeof ctx.tool?.list === "function" ? await ctx.tool.list() : [];
+                const allowSet =
+                  parsed.tools !== undefined
+                    ? new Set(parsed.tools.map((name) => name.toLowerCase()))
+                    : DEFAULT_WAVE_TOOL_ALLOWLIST;
+                const availableNonRecursive: string[] = [];
+                const bridgedDefs: ChatToolDefinition[] = [];
+                const bridgedMap = new Map<
+                  string,
+                  (typeof listedTools)[number]
+                >();
+
+                for (const registered of listedTools) {
+                  const rawId = typeof registered.id === "string" ? registered.id.trim() : "";
+                  const rawName =
+                    typeof (registered as { name?: unknown }).name === "string"
+                      ? String((registered as { name?: string }).name).trim()
+                      : "";
+                  const effectiveName = rawName || rawId;
+                  if (!effectiveName) continue;
+                  if (
+                    (rawId && RECURSIVE_TOOL_PATTERN.test(rawId)) ||
+                    (rawName && RECURSIVE_TOOL_PATTERN.test(rawName))
+                  ) {
+                    continue;
+                  }
+                  availableNonRecursive.push(effectiveName);
+                  const matched =
+                    (rawName && allowSet.has(rawName.toLowerCase())) ||
+                    (rawId && allowSet.has(rawId.toLowerCase()));
+                  if (!matched) continue;
+                  const params = extractJsonSchemaParameters(registered.input);
+                  if (!params) continue;
+                  const lookupKey = effectiveName.toLowerCase();
+                  if (bridgedMap.has(lookupKey)) continue;
+                  bridgedMap.set(lookupKey, registered);
+                  bridgedDefs.push({
+                    type: "function",
+                    function: {
+                      name: effectiveName,
+                      ...(typeof registered.description === "string" &&
+                      registered.description.trim()
+                        ? { description: registered.description.trim() }
+                        : {}),
+                      parameters: params,
+                    },
+                  });
+                }
+
+                if (bridgedDefs.length === 0) {
+                  const requestedDesc =
+                    parsed.tools !== undefined
+                      ? `requested [${parsed.tools.join(", ")}]`
+                      : `default read-only allowlist [${[...DEFAULT_WAVE_TOOL_ALLOWLIST].join(", ")}]`;
+                  const availableDesc =
+                    availableNonRecursive.length > 0
+                      ? `[${availableNonRecursive.join(", ")}]`
+                      : "(none)";
+                  throw new Error(
+                    `cheepinfra_swarm mode="waves" resolved zero compatible JSON-schema tools (${requestedDesc}; available non-recursive tools: ${availableDesc}).`,
+                  );
+                }
+
+                const waveResult = await client.runSwarmWaves({
+                  model: targetModel,
+                  tasks: parsed.tasks,
+                  tools: bridgedDefs,
+                  sharedContext: parsed.sharedContext,
+                  maxTurns: parsed.maxTurns,
+                  toolTimeoutMs: parsed.toolTimeoutMs,
+                  effort: parsed.effort ?? config.defaultEffort,
+                  maxTokens: parsed.maxTokens,
+                  sessionId: String(toolCtx.sessionID),
+                  cacheKey,
+                  signal: toolCtx.signal,
+                  executeTool: async ({ toolCall, args, parseError, signal }) => {
+                    const toolName = toolCall.function.name;
+                    if (parseError) {
+                      return JSON.stringify({ error: `Invalid tool arguments: ${parseError}` });
+                    }
+                    if (RECURSIVE_TOOL_PATTERN.test(toolName)) {
+                      return JSON.stringify({
+                        error: `Tool "${toolName}" is blocked to prevent recursive swarm execution.`,
+                      });
+                    }
+                    const matchedTool = bridgedMap.get(toolName.toLowerCase());
+                    if (!matchedTool) {
+                      return JSON.stringify({
+                        error: `Tool "${toolName}" is not permitted in cheepinfra_swarm waves.`,
+                      });
+                    }
+                    let execOut: unknown;
+                    if (typeof toolCtx.tool?.call === "function") {
+                      const invoked: unknown = toolCtx.tool.call(matchedTool.id, args);
+                      execOut = Effect.isEffect(invoked)
+                        ? await Effect.runPromise(
+                            invoked as Effect.Effect<unknown, unknown>,
+                            { signal },
+                          )
+                        : await Promise.resolve(invoked);
+                    } else {
+                      execOut = await matchedTool.execute(
+                        args as Parameters<typeof matchedTool.execute>[0],
+                        { ...toolCtx, signal },
+                      );
+                    }
+                    return formatRegisteredToolResult(execOut);
+                  },
+                  onProgress: (p) => {
+                    void toolCtx.progress({
+                      phase: p.phase,
+                      turn: p.turn,
+                      waveId: p.waveId,
+                      completed: p.completed,
+                      total: p.total,
+                      activeWorkers: p.activeWorkers,
+                      batchSize: p.batchSize,
+                      message: p.message,
+                    });
+                  },
+                });
+
+                return {
+                  content: formatSwarmWaveMarkdown(waveResult, telemetry),
+                  metadata: {
+                    runId: waveResult.runId,
+                    executionPath: waveResult.executionPath,
+                    swarmId: waveResult.swarmId,
+                    model: waveResult.model,
+                    batchSize: waveResult.batchSize,
+                    requestedConcurrency: waveResult.requestedConcurrency,
+                    peakSimultaneousAgents: waveResult.peakSimultaneousAgents,
+                    ...(waveResult.peakServerBatchSize !== undefined
+                      ? { peakServerBatchSize: waveResult.peakServerBatchSize }
+                      : {}),
+                    ...(waveResult.peakPhysicalBatchOccupancy !== undefined
+                      ? { peakPhysicalBatchOccupancy: waveResult.peakPhysicalBatchOccupancy }
+                      : {}),
+                    ...(waveResult.avgPhysicalBatchOccupancy !== undefined
+                      ? { avgPhysicalBatchOccupancy: waveResult.avgPhysicalBatchOccupancy }
+                      : {}),
+                    barrierMode: waveResult.barrierMode,
+                    wavesExecuted: waveResult.wavesExecuted,
+                    turnsExecuted: waveResult.turnsExecuted,
+                    totalToolCallsExecuted: waveResult.totalToolCallsExecuted,
+                    turnSummaries: waveResult.turnSummaries,
+                    cacheKey: waveResult.cacheKey,
+                    durationMs: waveResult.durationMs,
+                    totalPromptTokens: waveResult.totalPromptTokens,
+                    totalCachedTokens: waveResult.totalCachedTokens,
+                    totalCompletionTokens: waveResult.totalCompletionTokens,
+                    aggTokPerSec: waveResult.aggTokPerSec,
+                  },
+                };
+              }
+
               const result = await client.runParallelSwarm({
                 model: targetModel,
                 tasks: parsed.tasks,
@@ -996,8 +1594,20 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 content: formatSwarmMarkdown(result, telemetry),
                 metadata: {
                   runId: result.runId,
+                  executionPath: result.executionPath,
                   model: result.model,
                   batchSize: result.batchSize,
+                  requestedConcurrency: result.requestedConcurrency,
+                  peakSimultaneousAgents: result.peakSimultaneousAgents,
+                  ...(result.peakServerBatchSize !== undefined
+                    ? { peakServerBatchSize: result.peakServerBatchSize }
+                    : {}),
+                  ...(result.peakPhysicalBatchOccupancy !== undefined
+                    ? { peakPhysicalBatchOccupancy: result.peakPhysicalBatchOccupancy }
+                    : {}),
+                  ...(result.avgPhysicalBatchOccupancy !== undefined
+                    ? { avgPhysicalBatchOccupancy: result.avgPhysicalBatchOccupancy }
+                    : {}),
                   cacheKey: result.cacheKey,
                   durationMs: result.durationMs,
                   totalPromptTokens: result.totalPromptTokens,
@@ -1114,6 +1724,9 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         completedSessionLookups.clear();
         pendingSessionLookups.clear();
         pendingReqTokensBySession.clear();
+        activePrimaryTokens.clear();
+        warmedNativePrefixes.clear();
+        inflightNativeWarms.clear();
         for (const [sessionId, active] of activeSessions.entries()) {
           void client.completeSwarm(active.swarmId, {
             reason: "cleanup",

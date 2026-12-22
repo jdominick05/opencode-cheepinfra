@@ -14,6 +14,8 @@ import {
   createRunId,
   createSwarmId,
   deduplicateTasks,
+  mergeSwarmStreamMeta,
+  parseCheepInfraStreamMeta,
   parseRetryAfterMs,
   parseSwarmResponseHeaders,
   resolveConfig,
@@ -1785,6 +1787,523 @@ describe("swarm/1 wire protocol", () => {
       const snap = telemetry.snapshot();
       assert.equal(snap.barrierP95Ms, Math.round(res.barrierMs * 10) / 10);
       assert.equal(snap.avgStragglerRatio, res.stragglerRatio);
+    } finally {
+      await mock.close();
+    }
+  });
+});
+
+describe("swarm/1 v0.3.0 wire lockstep & 4-tier batch telemetry", () => {
+  it("D1: GET /v1/models sends x-cheepinfra-protocol: swarm/1 when enabled and omits extension headers when disabled", async () => {
+    const seenHeaders: Array<http.IncomingHttpHeaders> = [];
+    const mock = await listenMockServer((req, res) => {
+      if (req.url === "/v1/models") {
+        seenHeaders.push({ ...req.headers });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "model-b8",
+                cheepinfra: {
+                  protocol_version: "swarm/1",
+                  swarm: { max_parallel_agents: 8, optimal_batch_sizes: [1, 4, 8] },
+                },
+              },
+              {
+                id: "model-b16",
+                cheepinfra: {
+                  protocol_version: "swarm/1",
+                  swarm: { max_parallel_agents: 16, optimal_batch_sizes: [1, 8, 16] },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      const enabledClient = new CheepInfraClient(
+        resolveConfig({ baseUrl: mock.url, sendExtensionHeaders: true }),
+      );
+      const models = await enabledClient.discoverModels();
+      assert.equal(models.length, 2);
+      assert.equal(models[0].swarm.maxParallelAgents, 8);
+      assert.equal(models[1].swarm.maxParallelAgents, 16);
+      assert.equal(seenHeaders[0]["x-cheepinfra-client"], "opencode-plugin");
+      assert.equal(seenHeaders[0]["x-cheepinfra-protocol"], SWARM_PROTOCOL_VERSION);
+
+      const disabledClient = new CheepInfraClient(
+        resolveConfig({ baseUrl: mock.url, sendExtensionHeaders: false }),
+      );
+      await disabledClient.discoverModels({ force: true });
+      assert.equal(seenHeaders[1]["x-cheepinfra-client"], undefined);
+      assert.equal(seenHeaders[1]["x-cheepinfra-protocol"], undefined);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("D3 & D7: parses extended TTFT headers, stream metadata, rejects invalid occupancy, and avoids double-counting", () => {
+    const parsed = parseSwarmResponseHeaders({
+      "x-cheepinfra-batch-size": "6",
+      "x-cheepinfra-cache-status": "hit",
+      "x-cheepinfra-coalesced-wait-ms": "12.5",
+      "x-cheepinfra-prefix-aligned-tokens": "1024",
+      "x-cheepinfra-prefix-unaligned-tokens": "128",
+      "x-cheepinfra-queue-depth": "3",
+      "x-cheepinfra-straggler-boosted": "true",
+      "x-cheepinfra-batch-occupancy": "0.75",
+      "x-cheepinfra-batch-bucket": "8",
+    });
+    assert.deepEqual(parsed, {
+      batchSize: 6,
+      cacheStatus: "hit",
+      coalescedWaitMs: 12.5,
+      prefixAlignedTokens: 1024,
+      prefixUnalignedTokens: 128,
+      queueDepth: 3,
+      stragglerBoosted: true,
+      physicalBatchOccupancy: 0.75,
+      compiledBatchBucket: 8,
+    });
+
+    // Alias headers + out-of-range / NaN occupancy rejection
+    const aliasParsed = parseSwarmResponseHeaders({
+      "x-cheepinfra-physical-batch-occupancy": "1.25",
+      "x-cheepinfra-compiled-batch-bucket": "16",
+      "x-cheepinfra-straggler-boosted": "false",
+    });
+    assert.equal(aliasParsed.physicalBatchOccupancy, undefined);
+    assert.equal(aliasParsed.compiledBatchBucket, 16);
+    assert.equal(aliasParsed.stragglerBoosted, false);
+
+    const nanParsed = parseSwarmResponseHeaders({
+      "x-cheepinfra-batch-occupancy": "NaN",
+      "x-cheepinfra-batch-bucket": "0",
+    });
+    assert.equal(nanParsed.physicalBatchOccupancy, undefined);
+    assert.equal(nanParsed.compiledBatchBucket, undefined);
+
+    const streamMeta = parseCheepInfraStreamMeta({
+      straggler_boosted: true,
+      coalesced_wait_ms: 8.5,
+      cache_status: "coalesced",
+      prefix_aligned_tokens: 2048,
+      prefix_unaligned_tokens: 64,
+      queue_depth: 5,
+      batch_size: 7,
+      physical_batch_occupancy: 0.875,
+      compiled_batch_bucket: 8,
+    });
+    assert.deepEqual(streamMeta, {
+      stragglerBoosted: true,
+      coalescedWaitMs: 8.5,
+      cacheStatus: "coalesced",
+      prefixAlignedTokens: 2048,
+      prefixUnalignedTokens: 64,
+      queueDepth: 5,
+      batchSize: 7,
+      physicalBatchOccupancy: 0.875,
+      compiledBatchBucket: 8,
+    });
+
+    const camelMeta = parseCheepInfraStreamMeta({
+      batchOccupancy: 0.5,
+      batchBucket: 4,
+      stragglerBoosted: false,
+      queueDepth: 2,
+    });
+    assert.deepEqual(camelMeta, {
+      physicalBatchOccupancy: 0.5,
+      compiledBatchBucket: 4,
+      stragglerBoosted: false,
+      queueDepth: 2,
+    });
+
+    const merged = mergeSwarmStreamMeta(
+      { batchSize: 6, pinGrantedS: 30, cacheStatus: "hit" },
+      { physicalBatchOccupancy: 0.75, compiledBatchBucket: 8 },
+    );
+    assert.equal(merged.batchSize, 6);
+    assert.equal(merged.pinGrantedS, 30);
+    assert.equal(merged.cacheStatus, "hit");
+    assert.equal(merged.physicalBatchOccupancy, 0.75);
+    assert.equal(merged.compiledBatchBucket, 8);
+
+    // Zero double-counting: repeating header fields in streamMeta MUST NOT double-count
+    const telemetry = new TelemetryTracker();
+    const h1 = telemetry.recordHttpResponse({
+      "x-cheepinfra-batch-size": "6",
+      "x-cheepinfra-cache-status": "hit",
+      "x-cheepinfra-coalesced-wait-ms": "20",
+      "x-cheepinfra-prefix-aligned-tokens": "1000",
+      "x-cheepinfra-prefix-unaligned-tokens": "200",
+      "x-cheepinfra-queue-depth": "4",
+      "x-cheepinfra-straggler-boosted": "true",
+      "x-cheepinfra-batch-occupancy": "0.75",
+      "x-cheepinfra-batch-bucket": "8",
+    });
+    telemetry.recordStreamMeta(
+      {
+        batchSize: 6,
+        cacheStatus: "hit",
+        coalescedWaitMs: 20,
+        prefixAlignedTokens: 1000,
+        prefixUnalignedTokens: 200,
+        queueDepth: 4,
+        stragglerBoosted: true,
+        physicalBatchOccupancy: 0.75,
+        compiledBatchBucket: 8,
+      },
+      h1.recorded,
+    );
+    // Request 2: header reports stragglerBoosted=false, final chunk upgrades to true -> counted once
+    const h2 = telemetry.recordHttpResponse({
+      "x-cheepinfra-straggler-boosted": "false",
+    });
+    telemetry.recordStreamMeta(
+      {
+        stragglerBoosted: true,
+        queueDepth: 6,
+        prefixAlignedTokens: 500,
+        prefixUnalignedTokens: 0,
+        physicalBatchOccupancy: 0.5,
+        compiledBatchBucket: 4,
+      },
+      h2.recorded,
+    );
+    const snap = telemetry.snapshot();
+    assert.equal(snap.cacheStatusCounts.hit, 1);
+    assert.equal(snap.avgCoalescedWaitMs, 20);
+    assert.equal(snap.prefixAlignedTokens, 1500);
+    assert.equal(snap.prefixUnalignedTokens, 200);
+    assert.equal(snap.prefixAlignmentPct, 88.2);
+    assert.equal(snap.stragglerBoostCount, 2);
+    assert.equal(snap.peakQueueDepth, 6);
+    assert.equal(snap.lastQueueDepth, 6);
+    assert.equal(snap.physicalBatchOccupancy.samples, 2);
+    assert.equal(snap.physicalBatchOccupancy.peak, 0.75);
+    assert.equal(snap.physicalBatchOccupancy.last, 0.5);
+    assert.equal(snap.physicalBatchOccupancy.avg, 0.625);
+    assert.equal(snap.physicalBatchOccupancy.lastBucket, 4);
+  });
+
+  it("4-tier telemetry strictly separates requested=16, simultaneous=8, serverBatch=6, occupancy=0.75 and leaves vanilla unreported", async () => {
+    let inflight = 0;
+    let mode: "reported" | "vanilla" = "reported";
+    const mock = await listenMockServer((req, res) => {
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "m-split",
+                cheepinfra: {
+                  protocol_version: "swarm/1",
+                  prefix_cache: { supports_single_flight: true },
+                  swarm: {
+                    max_parallel_agents: 16,
+                    optimal_batch_sizes: [1, 4, 8, 16],
+                    recommended_batch_size: 8,
+                  },
+                },
+              },
+              {
+                id: "m-vanilla",
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        inflight += 1;
+        res.on("close", () => {
+          inflight = Math.max(0, inflight - 1);
+        });
+        req.resume();
+        req.on("end", () => {
+          const headers: Record<string, string> =
+            mode === "reported"
+              ? {
+                  "Content-Type": "text/event-stream",
+                  "x-cheepinfra-batch-size": "6",
+                  "x-cheepinfra-batch-occupancy": "0.75",
+                  "x-cheepinfra-batch-bucket": "8",
+                  "x-cheepinfra-prefix-aligned-tokens": "512",
+                  "x-cheepinfra-prefix-unaligned-tokens": "64",
+                  "x-cheepinfra-queue-depth": "2",
+                }
+              : {
+                  "Content-Type": "text/event-stream",
+                };
+          res.writeHead(200, headers);
+          setTimeout(() => {
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\n`);
+            res.write(
+              `data: ${JSON.stringify({
+                choices: [{ delta: {} }],
+                usage: { prompt_tokens: 100, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 80 } },
+                ...(mode === "reported"
+                  ? {
+                      cheepinfra: {
+                        straggler_boosted: true,
+                        batch_size: 6,
+                        physical_batch_occupancy: 0.75,
+                        compiled_batch_bucket: 8,
+                        prefix_aligned_tokens: 512,
+                        prefix_unaligned_tokens: 64,
+                        queue_depth: 2,
+                      },
+                    }
+                  : {}),
+              })}\n\n`,
+            );
+            res.write("data: [DONE]\n\n");
+            res.end();
+          }, 25);
+        });
+        return;
+      }
+      if (req.method === "POST" && req.url?.endsWith("/complete")) {
+        res.writeHead(204).end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      // Case 1: 4 distinct numbers on swarm/1 server
+      const t1 = new TelemetryTracker();
+      const c1 = new CheepInfraClient(resolveConfig({ baseUrl: mock.url, autoLoad: false }), t1);
+      await c1.discoverModels();
+      const tasks16 = Array.from({ length: 16 }, (_, i) => ({
+        id: `t${i + 1}`,
+        title: `Task ${i + 1}`,
+        prompt: `run ${i + 1}`,
+      }));
+      const r1 = await c1.runParallelSwarm({
+        model: "m-split",
+        sharedContext: "SHARED",
+        tasks: tasks16,
+      });
+      assert.equal(r1.executionPath, "runParallelSwarm");
+      assert.equal(r1.requestedConcurrency, 16);
+      assert.equal(r1.peakSimultaneousAgents, 8);
+      assert.equal(r1.peakServerBatchSize, 6);
+      assert.equal(r1.peakPhysicalBatchOccupancy, 0.75);
+      assert.equal(r1.avgPhysicalBatchOccupancy, 0.75);
+
+      const s1 = t1.snapshot();
+      assert.deepEqual(s1.requestedConcurrency, { peak: 16, last: 16 });
+      assert.deepEqual(s1.actualSimultaneousExecution, { peak: 8, last: 8 });
+      assert.deepEqual(s1.serverReportedBatchSize, { peak: 6, last: 6 });
+      assert.equal(s1.peakBatchSize, 6);
+      assert.equal(s1.lastBatchSize, 6);
+      assert.equal(s1.physicalBatchOccupancy.peak, 0.75);
+      assert.equal(s1.physicalBatchOccupancy.avg, 0.75);
+      assert.equal(s1.physicalBatchOccupancy.last, 0.75);
+      assert.equal(s1.physicalBatchOccupancy.samples, 16);
+      assert.equal(s1.physicalBatchOccupancy.lastBucket, 8);
+      assert.equal(s1.stragglerBoostCount, 16);
+      assert.equal(s1.prefixAlignedTokens, 16 * 512);
+      assert.equal(s1.prefixUnalignedTokens, 16 * 64);
+
+      const md1 = t1.formatMarkdownReceipt();
+      assert.match(md1, /requested concurrency:.*`16`/);
+      assert.match(md1, /actual simultaneous execution:.*`8`/);
+      assert.match(md1, /server inference batch size:.*`B=6`/);
+      assert.match(md1, /physical batch occupancy:.*`75\.0%`.*bucket `8`/);
+      assert.match(md1, /prefix alignment:/);
+      assert.match(md1, /straggler boosts:/);
+      assert.match(md1, /queue depth:/);
+
+      // Case 2: Vanilla endpoint never fabricates server batch size or occupancy
+      mode = "vanilla";
+      const t2 = new TelemetryTracker();
+      const c2 = new CheepInfraClient(resolveConfig({ baseUrl: mock.url, autoLoad: false }), t2);
+      await c2.discoverModels();
+      const r2 = await c2.runParallelSwarm({
+        model: "m-vanilla",
+        tasks: [
+          { title: "A", prompt: "a" },
+          { title: "B", prompt: "b" },
+          { title: "C", prompt: "c" },
+          { title: "D", prompt: "d" },
+        ],
+      });
+      assert.equal(r2.requestedConcurrency, 4);
+      assert.equal(r2.peakSimultaneousAgents, 4);
+      assert.equal(r2.peakServerBatchSize, undefined);
+      assert.equal(r2.peakPhysicalBatchOccupancy, undefined);
+
+      const s2 = t2.snapshot();
+      assert.deepEqual(s2.serverReportedBatchSize, { peak: null, last: null });
+      assert.equal(s2.peakBatchSize, 0);
+      assert.equal(s2.lastBatchSize, 0);
+      assert.deepEqual(s2.physicalBatchOccupancy, {
+        peak: null,
+        last: null,
+        avg: null,
+        samples: 0,
+        lastBucket: null,
+      });
+      const md2 = t2.formatMarkdownReceipt();
+      assert.match(md2, /server inference batch size:\*\* — \(unreported\)/);
+      assert.match(md2, /physical batch occupancy:\*\* — \(unreported\)/);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("D4: warmPrefix sends explicit messages[] and records honest 1x uncached prefill billing", async () => {
+    let warmBody: Record<string, unknown> | undefined;
+    const mock = await listenMockServer((req, res) => {
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "m-warm",
+                pricing: {
+                  prompt: "0.00000100",
+                  completion: "0.00000200",
+                  input_cache_read: "0.00000010",
+                },
+                cheepinfra: {
+                  prefix_cache: { supports_prefix_warm: true },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/prefix/warm") {
+        let raw = "";
+        req.on("data", (c) => (raw += c));
+        req.on("end", () => {
+          warmBody = JSON.parse(raw) as Record<string, unknown>;
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "x-cheepinfra-cache-status": "miss",
+            "x-cheepinfra-cache-pin-granted-s": "25",
+            "x-cheepinfra-affinity-token": "tok_warm_1",
+          });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              prompt_tokens: 4096,
+              page_aligned_tokens: 4096,
+              pin_ttl_s: 25,
+            }),
+          );
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      const telemetry = new TelemetryTracker();
+      const client = new CheepInfraClient(resolveConfig({ baseUrl: mock.url, autoLoad: false }), telemetry);
+      await client.discoverModels();
+      const explicitMsgs = [
+        { role: "system" as const, content: "Exact system prompt" },
+        { role: "developer" as const, content: "Exact dev prompt" },
+      ] as any;
+      const warmRes = await client.warmPrefix({
+        model: "m-warm",
+        cacheKey: "ci_v1_root_abc",
+        prefixHash: "sha256:0123",
+        prefixBytes: 20480,
+        prefix: "fallback-ignored",
+        messages: explicitMsgs,
+      });
+      assert.equal(warmRes.ok, true);
+      assert.equal(warmRes.affinityToken, "tok_warm_1");
+      assert.equal(warmRes.cacheStatus, "miss");
+      assert.equal(warmRes.prefixAlignedTokens, 4096);
+      assert.deepEqual(warmBody?.messages, explicitMsgs);
+
+      const snap = telemetry.snapshot();
+      assert.equal(snap.promptTokens, 4096);
+      assert.equal(snap.cachedPromptTokens, 0);
+      assert.equal(snap.cacheHitPct, 0);
+      assert.equal(snap.estimatedInputSavingsUsd, 0);
+      assert.equal(snap.cacheStatusCounts.miss, 1);
+      assert.equal(snap.lastPinGrantedS, 25);
+      assert.equal(snap.prefixAlignedTokens, 4096);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("D5: rotates affinity token mid-swarm (tok_1 -> tok_2) across waves", async () => {
+    const seenTokens: Array<string | undefined> = [];
+    let callNum = 0;
+    const mock = await listenMockServer((req, res) => {
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "m-rot",
+                cheepinfra: {
+                  swarm: { max_parallel_agents: 4, recommended_batch_size: 2 },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        req.resume();
+        req.on("end", () => {
+          callNum += 1;
+          seenTokens.push(req.headers["x-cheepinfra-affinity-token"] as string | undefined);
+          const nextToken = callNum <= 2 ? "tok_2" : "tok_3";
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "x-cheepinfra-affinity-token": nextToken,
+          });
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+        });
+        return;
+      }
+      if (req.method === "POST" && req.url?.endsWith("/complete")) {
+        res.writeHead(204).end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      const client = new CheepInfraClient(resolveConfig({ baseUrl: mock.url, autoLoad: false }));
+      await client.discoverModels();
+      const res = await client.runParallelSwarm({
+        model: "m-rot",
+        affinityToken: "tok_1",
+        tasks: [
+          { title: "1", prompt: "1" },
+          { title: "2", prompt: "2" },
+          { title: "3", prompt: "3" },
+          { title: "4", prompt: "4" },
+        ],
+      });
+      assert.deepEqual(seenTokens.slice(0, 2), ["tok_1", "tok_1"]);
+      assert.deepEqual(seenTokens.slice(2, 4), ["tok_2", "tok_2"]);
+      assert.equal(res.affinityToken, "tok_3");
     } finally {
       await mock.close();
     }

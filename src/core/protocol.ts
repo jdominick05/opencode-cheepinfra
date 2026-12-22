@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { CacheStatus, PrefixBarrierMode, SwarmRole } from "./types.js";
+import type { CacheStatus, CheepInfraStreamMeta, PrefixBarrierMode, SwarmRole } from "./types.js";
 
 export const SWARM_PROTOCOL_VERSION = "swarm/1";
 
@@ -44,6 +44,12 @@ export interface ParsedSwarmResponseHeaders {
   recommendedBatchSize?: number;
   batchSize?: number;
   ttftMs?: number;
+  prefixAlignedTokens?: number;
+  prefixUnalignedTokens?: number;
+  queueDepth?: number;
+  stragglerBoosted?: boolean;
+  physicalBatchOccupancy?: number;
+  compiledBatchBucket?: number;
 }
 
 export function createSwarmId(): string {
@@ -90,10 +96,65 @@ function parseNonNegativeFinite(raw: string | undefined): number | undefined {
   return Number.isFinite(num) && num >= 0 ? num : undefined;
 }
 
+function parseNonNegativeInt(raw: string | undefined): number | undefined {
+  const num = parseNonNegativeFinite(raw);
+  if (num === undefined) return undefined;
+  return Math.floor(num);
+}
+
 function parsePositiveInt(raw: string | undefined): number | undefined {
   const num = parseNonNegativeFinite(raw);
   if (num === undefined || num < 1) return undefined;
   return Math.floor(num);
+}
+
+function parseBoolFlag(raw: unknown): boolean | undefined {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "string") {
+    const lower = raw.trim().toLowerCase();
+    if (lower === "true") return true;
+    if (lower === "false") return false;
+  }
+  return undefined;
+}
+
+function parseOccupancyRatio(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 && raw <= 1 ? raw : undefined;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const num = Number(trimmed);
+    return Number.isFinite(num) && num >= 0 && num <= 1 ? num : undefined;
+  }
+  return undefined;
+}
+
+function parseValueNonNegativeFinite(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? raw : undefined;
+  }
+  if (typeof raw === "string") {
+    return parseNonNegativeFinite(raw);
+  }
+  return undefined;
+}
+
+function parseValueNonNegativeInt(raw: unknown): number | undefined {
+  const num = parseValueNonNegativeFinite(raw);
+  return num !== undefined ? Math.floor(num) : undefined;
+}
+
+function parseValuePositiveInt(raw: unknown): number | undefined {
+  const num = parseValueNonNegativeFinite(raw);
+  return num !== undefined && num >= 1 ? Math.floor(num) : undefined;
+}
+
+function parseCacheStatusValue(raw: unknown): CacheStatus | undefined {
+  if (typeof raw !== "string") return undefined;
+  const lower = raw.trim().toLowerCase();
+  return VALID_CACHE_STATUSES.has(lower as CacheStatus) ? (lower as CacheStatus) : undefined;
 }
 
 export function buildSwarmRequestHeaders(
@@ -195,6 +256,24 @@ export function parseSwarmResponseHeaders(
   );
   const batchSize = parsePositiveInt(getHeaderValue(headers, "x-cheepinfra-batch-size"));
   const ttftMs = parseNonNegativeFinite(getHeaderValue(headers, "x-cheepinfra-ttft-ms"));
+  const prefixAlignedTokens = parseNonNegativeInt(
+    getHeaderValue(headers, "x-cheepinfra-prefix-aligned-tokens"),
+  );
+  const prefixUnalignedTokens = parseNonNegativeInt(
+    getHeaderValue(headers, "x-cheepinfra-prefix-unaligned-tokens"),
+  );
+  const queueDepth = parseNonNegativeInt(getHeaderValue(headers, "x-cheepinfra-queue-depth"));
+  const stragglerBoosted = parseBoolFlag(
+    getHeaderValue(headers, "x-cheepinfra-straggler-boosted"),
+  );
+  const physicalBatchOccupancy = parseOccupancyRatio(
+    getHeaderValue(headers, "x-cheepinfra-batch-occupancy") ??
+      getHeaderValue(headers, "x-cheepinfra-physical-batch-occupancy"),
+  );
+  const compiledBatchBucket = parsePositiveInt(
+    getHeaderValue(headers, "x-cheepinfra-batch-bucket") ??
+      getHeaderValue(headers, "x-cheepinfra-compiled-batch-bucket"),
+  );
 
   return {
     ...(cacheStatus !== undefined ? { cacheStatus } : {}),
@@ -204,5 +283,97 @@ export function parseSwarmResponseHeaders(
     ...(recommendedBatchSize !== undefined ? { recommendedBatchSize } : {}),
     ...(batchSize !== undefined ? { batchSize } : {}),
     ...(ttftMs !== undefined ? { ttftMs } : {}),
+    ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
+    ...(prefixUnalignedTokens !== undefined ? { prefixUnalignedTokens } : {}),
+    ...(queueDepth !== undefined ? { queueDepth } : {}),
+    ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
+    ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
+    ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+  };
+}
+
+/**
+ * Parses the optional sibling `"cheepinfra"` metadata object emitted in final
+ * SSE usage chunks and non-streaming JSON responses.
+ */
+export function parseCheepInfraStreamMeta(raw: unknown): CheepInfraStreamMeta | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const stragglerBoosted = parseBoolFlag(obj.straggler_boosted ?? obj.stragglerBoosted);
+  const coalescedWaitMs = parseValueNonNegativeFinite(
+    obj.coalesced_wait_ms ?? obj.coalescedWaitMs,
+  );
+  const cacheStatus = parseCacheStatusValue(obj.cache_status ?? obj.cacheStatus);
+  const prefixAlignedTokens = parseValueNonNegativeInt(
+    obj.prefix_aligned_tokens ?? obj.prefixAlignedTokens,
+  );
+  const prefixUnalignedTokens = parseValueNonNegativeInt(
+    obj.prefix_unaligned_tokens ?? obj.prefixUnalignedTokens,
+  );
+  const queueDepth = parseValueNonNegativeInt(obj.queue_depth ?? obj.queueDepth);
+  const batchSize = parseValuePositiveInt(obj.batch_size ?? obj.batchSize);
+  const physicalBatchOccupancy = parseOccupancyRatio(
+    obj.physical_batch_occupancy ??
+      obj.batch_occupancy ??
+      obj.physicalBatchOccupancy ??
+      obj.batchOccupancy,
+  );
+  const compiledBatchBucket = parseValuePositiveInt(
+    obj.compiled_batch_bucket ??
+      obj.batch_bucket ??
+      obj.compiledBatchBucket ??
+      obj.batchBucket,
+  );
+
+  const meta: CheepInfraStreamMeta = {
+    ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
+    ...(coalescedWaitMs !== undefined ? { coalescedWaitMs } : {}),
+    ...(cacheStatus !== undefined ? { cacheStatus } : {}),
+    ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
+    ...(prefixUnalignedTokens !== undefined ? { prefixUnalignedTokens } : {}),
+    ...(queueDepth !== undefined ? { queueDepth } : {}),
+    ...(batchSize !== undefined ? { batchSize } : {}),
+    ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
+    ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+  };
+
+  return Object.keys(meta).length > 0 ? meta : undefined;
+}
+
+/**
+ * Merges final SSE/JSON `cheepinfra` metadata over TTFT response headers so
+ * defined fields from `streamMeta` supplement or override without clobbering
+ * omitted fields.
+ */
+export function mergeSwarmStreamMeta(
+  headerMeta: ParsedSwarmResponseHeaders,
+  streamMeta?: CheepInfraStreamMeta,
+): ParsedSwarmResponseHeaders {
+  if (!streamMeta) return { ...headerMeta };
+  return {
+    ...headerMeta,
+    ...(streamMeta.cacheStatus !== undefined ? { cacheStatus: streamMeta.cacheStatus } : {}),
+    ...(streamMeta.coalescedWaitMs !== undefined
+      ? { coalescedWaitMs: streamMeta.coalescedWaitMs }
+      : {}),
+    ...(streamMeta.batchSize !== undefined ? { batchSize: streamMeta.batchSize } : {}),
+    ...(streamMeta.prefixAlignedTokens !== undefined
+      ? { prefixAlignedTokens: streamMeta.prefixAlignedTokens }
+      : {}),
+    ...(streamMeta.prefixUnalignedTokens !== undefined
+      ? { prefixUnalignedTokens: streamMeta.prefixUnalignedTokens }
+      : {}),
+    ...(streamMeta.queueDepth !== undefined ? { queueDepth: streamMeta.queueDepth } : {}),
+    ...(streamMeta.stragglerBoosted !== undefined
+      ? { stragglerBoosted: streamMeta.stragglerBoosted }
+      : {}),
+    ...(streamMeta.physicalBatchOccupancy !== undefined
+      ? { physicalBatchOccupancy: streamMeta.physicalBatchOccupancy }
+      : {}),
+    ...(streamMeta.compiledBatchBucket !== undefined
+      ? { compiledBatchBucket: streamMeta.compiledBatchBucket }
+      : {}),
   };
 }

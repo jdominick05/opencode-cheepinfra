@@ -1,9 +1,12 @@
 import { computePrefixCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
 import {
+  SWARM_PROTOCOL_VERSION,
   buildSwarmRequestHeaders,
   clampPinTtlS,
   computePrefixFingerprint,
   createSwarmId,
+  mergeSwarmStreamMeta,
+  parseCheepInfraStreamMeta,
   parseSwarmResponseHeaders,
 } from "./protocol.js";
 import {
@@ -20,8 +23,10 @@ import { SseStreamInspector, extractUsage, hasFirstTokenPayload } from "./sse.js
 import { TelemetryTracker, computeUsageCostBreakdown } from "./telemetry.js";
 import type {
   CacheStatus,
+  ChatMessage,
   ChatToolDefinition,
   CheepInfraPluginConfig,
+  CheepInfraStreamMeta,
   ModelLoadState,
   ModelLoadStatus,
   ModelModalityDetail,
@@ -508,6 +513,7 @@ export interface WarmPrefixOptions {
   prefixHash: string;
   prefixBytes: number;
   prefix: string;
+  messages?: ChatMessage[];
   tools?: ChatToolDefinition[];
   swarmId?: string;
   sessionId?: string;
@@ -521,6 +527,8 @@ export interface WarmPrefixResult {
   affinityToken?: string;
   promptTokens?: number;
   pageAlignedTokens?: number;
+  prefixAlignedTokens?: number;
+  cacheStatus?: CacheStatus;
   pinTtlS?: number;
 }
 
@@ -587,10 +595,15 @@ export class CheepInfraClient {
     return found ? cloneModel(found) : undefined;
   }
 
+  isPrefixWarmUnsupported(): boolean {
+    return this.prefixWarmUnsupported;
+  }
+
   private authHeaders(extra?: Record<string, string>): Record<string, string> {
     const headers: Record<string, string> = {};
     if (this.config.sendExtensionHeaders) {
       headers["x-cheepinfra-client"] = "opencode-plugin";
+      headers["x-cheepinfra-protocol"] = SWARM_PROTOCOL_VERSION;
     }
     if (extra) {
       Object.assign(headers, extra);
@@ -628,7 +641,12 @@ export class CheepInfraClient {
           prompt_cache_key: opts.cacheKey,
           prefix_hash: opts.prefixHash,
           prefix_bytes: opts.prefixBytes,
-          messages: opts.prefix ? [{ role: "system", content: opts.prefix }] : [],
+          messages:
+            opts.messages && opts.messages.length > 0
+              ? opts.messages
+              : opts.prefix
+                ? [{ role: "system", content: opts.prefix }]
+                : [],
           ...(opts.tools && opts.tools.length > 0 ? { tools: opts.tools } : {}),
           ...(opts.pinTtlS !== undefined ? { pin_ttl_s: opts.pinTtlS } : {}),
           ...(opts.swarmId ? { swarm_id: opts.swarmId } : {}),
@@ -654,13 +672,30 @@ export class CheepInfraClient {
       const pageAlignedTokens = asOptionalPosInt(
         body.page_aligned_tokens ?? body.pageAlignedTokens,
       );
+      const prefixAlignedTokens =
+        pageAlignedTokens ?? parsedHeaders.prefixAlignedTokens;
       const pinTtlS = asOptionalFinite(body.pin_ttl_s ?? body.pinTtlS) ?? parsedHeaders.pinGrantedS;
+      const modelMeta = this.cachedModels.find((m) => m.id === opts.model);
+      this.telemetry.recordPrefixWarm({
+        modelId: opts.model,
+        ...(modelMeta?.pricing ? { pricing: modelMeta.pricing } : {}),
+        ...(promptTokens !== undefined ? { promptTokens } : {}),
+        ...(parsedHeaders.cacheStatus !== undefined
+          ? { cacheStatus: parsedHeaders.cacheStatus }
+          : {}),
+        ...(pinTtlS !== undefined ? { pinGrantedS: pinTtlS } : {}),
+        ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
+      });
       return {
         ok: true,
         status: resp.status,
         ...(rawToken ? { affinityToken: rawToken } : {}),
         ...(promptTokens !== undefined ? { promptTokens } : {}),
         ...(pageAlignedTokens !== undefined ? { pageAlignedTokens } : {}),
+        ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
+        ...(parsedHeaders.cacheStatus !== undefined
+          ? { cacheStatus: parsedHeaders.cacheStatus }
+          : {}),
         ...(pinTtlS !== undefined ? { pinTtlS } : {}),
       };
     } catch {
@@ -1024,6 +1059,8 @@ export class CheepInfraClient {
     let waveCount = 0;
     let peakWaveSize = 0;
     let peakSucceededWaveSize = 0;
+    let activeInflight = 0;
+    let peakSimultaneousAgents = 0;
 
     const markRemainingCancelled = () => {
       for (const pending of queue.splice(0)) {
@@ -1230,6 +1267,14 @@ export class CheepInfraClient {
               let coalescedWaitMs: number | undefined;
               let pinGrantedS: number | undefined;
               let responseAffinityToken: string | undefined;
+              let stragglerBoosted: boolean | undefined;
+              let prefixAlignedTokens: number | undefined;
+              let prefixUnalignedTokens: number | undefined;
+              let queueDepth: number | undefined;
+              let physicalBatchOccupancy: number | undefined;
+              let compiledBatchBucket: number | undefined;
+              let streamMeta: CheepInfraStreamMeta | undefined;
+              let countedInflight = false;
 
               try {
                 const extHeaders = buildSwarmRequestHeaders({
@@ -1258,6 +1303,12 @@ export class CheepInfraClient {
                   pinTtlS,
                 });
 
+                activeInflight += 1;
+                countedInflight = true;
+                if (activeInflight > peakSimultaneousAgents) {
+                  peakSimultaneousAgents = activeInflight;
+                }
+
                 const resp = await this.fetchImpl(`${this.config.baseUrl}/chat/completions`, {
                   method: "POST",
                   headers: this.authHeaders({
@@ -1280,6 +1331,12 @@ export class CheepInfraClient {
                 coalescedWaitMs = parsedHeaders.coalescedWaitMs;
                 pinGrantedS = parsedHeaders.pinGrantedS;
                 responseAffinityToken = parsedHeaders.affinityToken;
+                stragglerBoosted = parsedHeaders.stragglerBoosted;
+                prefixAlignedTokens = parsedHeaders.prefixAlignedTokens;
+                prefixUnalignedTokens = parsedHeaders.prefixUnalignedTokens;
+                queueDepth = parsedHeaders.queueDepth;
+                physicalBatchOccupancy = parsedHeaders.physicalBatchOccupancy;
+                compiledBatchBucket = parsedHeaders.compiledBatchBucket;
                 if (responseAffinityToken) {
                   recordAffinity(responseAffinityToken);
                 }
@@ -1326,6 +1383,7 @@ export class CheepInfraClient {
                       cachedTokens?: number;
                       completionTokens?: number;
                     };
+                    cheepinfra?: CheepInfraStreamMeta;
                     done: boolean;
                   }) => {
                     if (evt.done) {
@@ -1349,6 +1407,9 @@ export class CheepInfraClient {
                         completionTokens = evt.usage.completionTokens;
                       }
                       if (evt.usage.cachedTokens !== undefined) cachedTokens = evt.usage.cachedTokens;
+                    }
+                    if (evt.cheepinfra) {
+                      streamMeta = { ...streamMeta, ...evt.cheepinfra };
                     }
                   };
 
@@ -1391,7 +1452,22 @@ export class CheepInfraClient {
                     }
                     if (parsedUsage.cachedTokens !== undefined) cachedTokens = parsedUsage.cachedTokens;
                   }
+                  const parsedMeta = parseCheepInfraStreamMeta(jsonBody.cheepinfra);
+                  if (parsedMeta) {
+                    streamMeta = { ...streamMeta, ...parsedMeta };
+                  }
                 }
+
+                const mergedMeta = mergeSwarmStreamMeta(parsedHeaders, streamMeta);
+                reportedBatchSize = mergedMeta.batchSize;
+                cacheStatus = mergedMeta.cacheStatus;
+                coalescedWaitMs = mergedMeta.coalescedWaitMs;
+                stragglerBoosted = mergedMeta.stragglerBoosted;
+                prefixAlignedTokens = mergedMeta.prefixAlignedTokens;
+                prefixUnalignedTokens = mergedMeta.prefixUnalignedTokens;
+                queueDepth = mergedMeta.queueDepth;
+                physicalBatchOccupancy = mergedMeta.physicalBatchOccupancy;
+                compiledBatchBucket = mergedMeta.compiledBatchBucket;
 
                 const durationMs = Math.max(1, Date.now() - workerStart);
                 prefixKnownWarm = true;
@@ -1432,6 +1508,12 @@ export class CheepInfraClient {
                     ...(responseAffinityToken !== undefined
                       ? { affinityToken: responseAffinityToken }
                       : {}),
+                    ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
+                    ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
+                    ...(prefixUnalignedTokens !== undefined ? { prefixUnalignedTokens } : {}),
+                    ...(queueDepth !== undefined ? { queueDepth } : {}),
+                    ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
+                    ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
                     ...(attempts > 0 ? { retries: attempts } : {}),
                   },
                 };
@@ -1473,10 +1555,20 @@ export class CheepInfraClient {
                     ...(responseAffinityToken !== undefined
                       ? { affinityToken: responseAffinityToken }
                       : {}),
+                    ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
+                    ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
+                    ...(prefixUnalignedTokens !== undefined ? { prefixUnalignedTokens } : {}),
+                    ...(queueDepth !== undefined ? { queueDepth } : {}),
+                    ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
+                    ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
                     ...(attempts > 0 ? { retries: attempts } : {}),
                   },
                 };
               } finally {
+                if (countedInflight) {
+                  activeInflight = Math.max(0, activeInflight - 1);
+                  countedInflight = false;
+                }
                 if (isLeader) {
                   signalLeaderReady?.();
                 }
@@ -1608,15 +1700,39 @@ export class CheepInfraClient {
           : undefined;
 
       const effectiveWaveSize = peakSucceededWaveSize || peakWaveSize || batchSize;
+      const serverBatchValues = results
+        .map((r) => r.reportedBatchSize)
+        .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 1);
+      const peakServerBatchSize =
+        serverBatchValues.length > 0 ? Math.max(...serverBatchValues) : undefined;
+      const occupancyValues = results
+        .map((r) => r.physicalBatchOccupancy)
+        .filter(
+          (v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1,
+        );
+      const peakPhysicalBatchOccupancy =
+        occupancyValues.length > 0 ? Math.max(...occupancyValues) : undefined;
+      const avgPhysicalBatchOccupancy =
+        occupancyValues.length > 0
+          ? Math.round(
+              (occupancyValues.reduce((a, b) => a + b, 0) / occupancyValues.length) * 10000,
+            ) / 10000
+          : undefined;
 
       const runResult: SwarmRunResult = {
         runId,
+        executionPath: "runParallelSwarm",
         swarmId,
         barrierMode,
         ...(activeAffinityToken ? { affinityToken: activeAffinityToken } : {}),
         model: opts.model,
         ...(effort ? { effort } : {}),
         batchSize,
+        requestedConcurrency: batchSize,
+        peakSimultaneousAgents,
+        ...(peakServerBatchSize !== undefined ? { peakServerBatchSize } : {}),
+        ...(peakPhysicalBatchOccupancy !== undefined ? { peakPhysicalBatchOccupancy } : {}),
+        ...(avgPhysicalBatchOccupancy !== undefined ? { avgPhysicalBatchOccupancy } : {}),
         effectiveWaveSize,
         waveCount: Math.max(1, waveCount),
         cacheKey,
