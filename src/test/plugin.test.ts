@@ -324,7 +324,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
     await contextHook!.cb(contextInput);
     await contextHook!.cb(contextInput);
     assert.equal(contextInput.system.length, 1);
-    assert.match(String(contextInput.options.prompt_cache_key), /^ci_pfx_[0-9a-f]{16}$/);
+    assert.match(String(contextInput.options.prompt_cache_key), /^ci_v1_[0-9a-f]{8}_[0-9a-f]{8}$/);
 
     // 3. model.request auto-loads unloaded model and stamps headers
     const reqHook = hooks.get("model.request")?.[0];
@@ -345,7 +345,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
     assert.equal(reqInput.headers["x-cheepinfra-cache-pin-ttl-s"], "10");
     assert.equal(reqInput.headers["x-cheepinfra-cache-release"], undefined);
     assert.match(reqInput.headers["x-cheepinfra-swarm-id"], /^swm_[0-9a-f]{16}$/);
-    assert.match(reqInput.headers["x-cheepinfra-cache-key"], /^ci_pfx_[0-9a-f]{16}$/);
+    assert.match(reqInput.headers["x-cheepinfra-cache-key"], /^ci_v1_[0-9a-f]{8}_[0-9a-f]{8}$/);
 
     // title & compaction requests set pin=0 and cache-release=true
     const titleReqInput = {
@@ -378,7 +378,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
     const httpReqInput = { sessionID: "ses_1", request: outgoing };
     await httpReqHook!.cb(httpReqInput);
     const rewrittenBody = JSON.parse(await httpReqInput.request.text()) as Record<string, any>;
-    assert.match(rewrittenBody.prompt_cache_key, /^ci_pfx_[0-9a-f]{16}$/);
+    assert.match(rewrittenBody.prompt_cache_key, /^ci_v1_[0-9a-f]{8}_[0-9a-f]{8}$/);
     assert.equal(rewrittenBody.stream_options?.include_usage, true);
 
     // 5. http.response records headers AND streams normal-turn SSE usage without buffering
@@ -672,7 +672,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
       assert.equal(httpReqInput.request.headers.get("x-cheepinfra-client"), null);
       assert.equal(httpReqInput.request.headers.get("x-custom"), "keep");
       const rewritten = JSON.parse(await httpReqInput.request.text()) as Record<string, unknown>;
-      assert.match(String(rewritten.prompt_cache_key ?? ""), /^ci_pfx_[a-f0-9]{16}$/);
+      assert.match(String(rewritten.prompt_cache_key ?? ""), /^ci_v1_[a-f0-9]{8}_[a-f0-9]{8}$/);
 
       captured = [];
       await hooks.get("experimental.idle")![0].cb({ sessionID: "ses_no_ext", background: [] });
@@ -683,6 +683,302 @@ describe("opencode-cheepinfra plugin & cli", () => {
       );
     } finally {
       await (cleanup as () => Promise<void>)();
+    }
+  });
+
+  it("co-schedules native OpenCode subagent sessions with shared keys, affinity, stabilization, and adaptive pin TTL", async () => {
+    captured = [];
+    modelState = "ready";
+
+    const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void }>>();
+    const toolHooks = new Map<string, Array<(input: any) => Promise<void> | void>>();
+    let eventPush!: (evt: any) => void;
+    const eventQueue: any[] = [];
+    let eventWaiter: ((done: boolean) => void) | undefined;
+    let eventClosed = false;
+    let disposedCount = 0;
+    const reg = () => ({
+      dispose: async () => {
+        disposedCount += 1;
+      },
+    });
+
+    const sessionDirectory = new Map<string, { id: string; parentID?: string; agent?: string }>([
+      ["root_ses", { id: "root_ses", agent: "build" }],
+      ["child_1", { id: "child_1", parentID: "root_ses", agent: "coder" }],
+      ["child_2", { id: "child_2", parentID: "root_ses", agent: "explore" }],
+      ["child_3", { id: "child_3", parentID: "root_ses", agent: "verifier" }],
+    ]);
+
+    eventPush = (evt: any) => {
+      eventQueue.push(evt);
+      const w = eventWaiter;
+      eventWaiter = undefined;
+      w?.(false);
+    };
+
+    const mockCtx = {
+      location: { project: { id: "proj_swarm" } },
+      options: { baseUrl, injectSystemGuidance: true, stabilizePrompt: true, defaultToolLoopPinTtlS: 5 },
+      event: {
+        subscribe: (opts?: { signal?: AbortSignal }) => {
+          opts?.signal?.addEventListener(
+            "abort",
+            () => {
+              eventClosed = true;
+              const w = eventWaiter;
+              eventWaiter = undefined;
+              w?.(true);
+            },
+            { once: true },
+          );
+          return {
+            [Symbol.asyncIterator]() {
+              return {
+                async next() {
+                  while (eventQueue.length === 0 && !eventClosed) {
+                    await new Promise<void>((resolve) => {
+                      eventWaiter = () => resolve();
+                    });
+                  }
+                  if (eventQueue.length === 0) {
+                    return { value: undefined, done: true };
+                  }
+                  return { value: eventQueue.shift(), done: false };
+                },
+                async return() {
+                  eventClosed = true;
+                  const w = eventWaiter;
+                  eventWaiter = undefined;
+                  w?.(true);
+                  return { value: undefined, done: true };
+                },
+              };
+            },
+          };
+        },
+      },
+      provider: {
+        transform: async () => reg(),
+        reload: async () => {},
+      },
+      session: {
+        hook: async (name: string, cb: (input: any) => Promise<void> | void) => {
+          const list = hooks.get(name) ?? [];
+          list.push({ cb });
+          hooks.set(name, list);
+          return reg();
+        },
+        get: async ({ sessionID }: { sessionID: string }) => {
+          const found = sessionDirectory.get(sessionID);
+          if (!found) throw new Error("not found");
+          return found;
+        },
+        synthetic: async () => ({}),
+      },
+      tool: {
+        transform: async () => reg(),
+        hook: async (name: string, cb: (input: any) => Promise<void> | void) => {
+          const list = toolHooks.get(name) ?? [];
+          list.push(cb);
+          toolHooks.set(name, list);
+          return reg();
+        },
+      },
+      command: { transform: async () => reg() },
+    } as unknown as Plugin.Context;
+
+    const plugin = createCheepInfraPlugin({
+      baseUrl,
+      autoLoad: false,
+      defaultToolLoopPinTtlS: 5,
+    });
+    const cleanup = await plugin.setup(mockCtx);
+
+    try {
+      // Emit session.created events for root + 3 children (one discovered lazily via session.get!)
+      eventPush({ type: "session.created", data: { sessionID: "root_ses", agent: "build" } });
+      eventPush({ type: "session.created", data: { sessionID: "child_1", parentID: "root_ses", agent: "coder" } });
+      eventPush({ type: "session.created", data: { sessionID: "child_2", parentID: "root_ses", agent: "explore" } });
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Context hook partitions volatile parts after static & canonicalizes tool maps identically
+      const ctxHook = hooks.get("context")![0].cb;
+      const makeCtxInput = (sessionID: string, agent: string, reversed: boolean) => ({
+        sessionID,
+        agent,
+        model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
+        system: reversed
+          ? [
+              { type: "text", text: "volatile-ts-2", metadata: { volatile: true } },
+              { type: "text", text: "STATIC_SYSTEM_PROMPT" },
+            ]
+          : [
+              { type: "text", text: "STATIC_SYSTEM_PROMPT" },
+              { type: "text", text: "volatile-ts-1", metadata: { volatile: true } },
+            ],
+        tools: reversed
+          ? {
+              zebra: { description: "Z", input: { properties: { b: { type: "string" }, a: { type: "number" } }, type: "object" } },
+              alpha: { description: "A", input: { type: "object" } },
+            }
+          : {
+              alpha: { description: "A", input: { type: "object" } },
+              zebra: { description: "Z", input: { type: "object", properties: { a: { type: "number" }, b: { type: "string" } } } },
+            },
+        messages: [],
+        options: {} as Record<string, unknown>,
+      });
+
+      const c1Ctx = makeCtxInput("child_1", "coder", false);
+      const c2Ctx = makeCtxInput("child_2", "explore", true);
+      const c3Ctx = makeCtxInput("child_3", "verifier", true); // triggers lazy ctx.session.get!
+      await ctxHook(c1Ctx);
+      await ctxHook(c2Ctx);
+      await ctxHook(c3Ctx);
+
+      // Volatile part moved after static instructions + guidance
+      assert.equal(c2Ctx.system[0].text, "STATIC_SYSTEM_PROMPT");
+      assert.equal(c2Ctx.system[c2Ctx.system.length - 1].text, "volatile-ts-2");
+      assert.deepEqual(Object.keys(c1Ctx.tools), ["alpha", "zebra"]);
+      assert.deepEqual(Object.keys(c2Ctx.tools), ["alpha", "zebra"]);
+
+      // All 3 sibling subagents share the EXACT same hierarchical prompt_cache_key!
+      assert.match(String(c1Ctx.options.prompt_cache_key), /^ci_v1_[0-9a-f]{8}_[0-9a-f]{8}$/);
+      assert.equal(c1Ctx.options.prompt_cache_key, c2Ctx.options.prompt_cache_key);
+      assert.equal(c1Ctx.options.prompt_cache_key, c3Ctx.options.prompt_cache_key);
+
+      // model.request stamps shared swarm-id, live batch-hint=3, distinct branch-key, and roles
+      const reqHook = hooks.get("model.request")![0].cb;
+      const rootReq = { sessionID: "root_ses", agent: "build", model: { id: "gemma-4-26b-a4b" }, kind: "primary", headers: {} as Record<string, string> };
+      const c1Req = { sessionID: "child_1", agent: "coder", model: { id: "gemma-4-26b-a4b" }, kind: "primary", headers: {} as Record<string, string> };
+      const c2Req = { sessionID: "child_2", agent: "explore", model: { id: "gemma-4-26b-a4b" }, kind: "primary", headers: {} as Record<string, string> };
+      const c3Req = { sessionID: "child_3", agent: "verifier", model: { id: "gemma-4-26b-a4b" }, kind: "primary", headers: {} as Record<string, string> };
+
+      await reqHook(rootReq);
+      // Coordinator completes its dispatch request before the 3 native children execute concurrently
+      const httpResHook = hooks.get("http.response")![0].cb;
+      await httpResHook({
+        sessionID: "root_ses",
+        model: { id: "gemma-4-26b-a4b" },
+        response: new Response(JSON.stringify({ choices: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      });
+      await reqHook(c1Req);
+      await reqHook(c2Req);
+      await reqHook(c3Req);
+
+      assert.equal(rootReq.headers["x-cheepinfra-role"], "coordinator");
+      assert.equal(c1Req.headers["x-cheepinfra-role"], "worker");
+      assert.equal(c2Req.headers["x-cheepinfra-role"], "worker");
+      assert.equal(c3Req.headers["x-cheepinfra-role"], "verifier");
+      assert.equal(c1Req.headers["x-cheepinfra-batch-hint"], "3");
+      assert.equal(c2Req.headers["x-cheepinfra-batch-hint"], "3");
+      assert.equal(c3Req.headers["x-cheepinfra-batch-hint"], "3");
+      assert.equal(c1Req.headers["x-cheepinfra-root-session-id"], "root_ses");
+      assert.equal(c1Req.headers["x-cheepinfra-swarm-id"], rootReq.headers["x-cheepinfra-swarm-id"]);
+      assert.equal(c2Req.headers["x-cheepinfra-swarm-id"], rootReq.headers["x-cheepinfra-swarm-id"]);
+      assert.equal(c3Req.headers["x-cheepinfra-swarm-id"], rootReq.headers["x-cheepinfra-swarm-id"]);
+      assert.equal(
+        new Set([
+          c1Req.headers["x-cheepinfra-branch-key"],
+          c2Req.headers["x-cheepinfra-branch-key"],
+          c3Req.headers["x-cheepinfra-branch-key"],
+        ]).size,
+        3,
+      );
+
+      // http.request canonicalizes tools[] & stamps identical x-cheepinfra-prefix-hash
+      const httpReqHook = hooks.get("http.request")![0].cb;
+      const makeHttpReq = (sessionID: string, reverse: boolean) => ({
+        sessionID,
+        request: new Request(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "gemma-4-26b-a4b",
+            messages: [
+              { role: "system", content: "SYS" },
+              { role: "user", content: sessionID },
+            ],
+            tools: reverse
+              ? [
+                  { function: { parameters: { required: ["b", "a"], properties: { b: { type: "string" }, a: { type: "number" } }, type: "object" }, name: "z" }, type: "function" },
+                  { type: "function", function: { name: "a", parameters: { type: "object" } } },
+                ]
+              : [
+                  { type: "function", function: { name: "a", parameters: { type: "object" } } },
+                  { type: "function", function: { name: "z", parameters: { type: "object", properties: { a: { type: "number" }, b: { type: "string" } }, required: ["b", "a"] } } },
+                ],
+          }),
+        }),
+      });
+      const h1 = makeHttpReq("child_1", false);
+      const h2 = makeHttpReq("child_2", true);
+      await httpReqHook(h1);
+      await httpReqHook(h2);
+      assert.equal(h1.request.headers.get("x-cheepinfra-prefix-hash"), h2.request.headers.get("x-cheepinfra-prefix-hash"));
+      assert.equal(h1.request.headers.get("x-cheepinfra-prefix-boundary-msg"), "0");
+      const body1 = JSON.parse(await h1.request.text()) as { tools: any[] };
+      const body2 = JSON.parse(await h2.request.text()) as { tools: any[] };
+      assert.equal(JSON.stringify(body1.tools), JSON.stringify(body2.tools));
+      assert.deepEqual(body1.tools[1].function.parameters.required, ["b", "a"]);
+
+      // http.response on child_1 records root-scoped affinity token shared with child_2 & child_3
+      await httpResHook({
+        sessionID: "child_1",
+        model: { id: "gemma-4-26b-a4b" },
+        request: h1.request,
+        response: new Response(JSON.stringify({ choices: [] }), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-cheepinfra-affinity-token": "aff_cohort_shared",
+          },
+        }),
+      });
+
+      // Simulate a 4s tool call via Date.now stub so adaptive pinTtlS scales from 5s -> 8s (max 10s)
+      const origNow = Date.now;
+      let fakeNow = origNow();
+      Date.now = () => fakeNow;
+      try {
+        await toolHooks.get("execute.before")![0]({ id: "call_1", sessionID: "child_2" });
+        fakeNow += 4_000;
+        await toolHooks.get("execute.after")![0]({ id: "call_1", sessionID: "child_2", status: "completed" });
+      } finally {
+        Date.now = origNow;
+      }
+
+      const c2Req2 = { sessionID: "child_2", agent: "explore", model: { id: "gemma-4-26b-a4b" }, kind: "primary", headers: {} as Record<string, string> };
+      await reqHook(c2Req2);
+      assert.equal(c2Req2.headers["x-cheepinfra-affinity-token"], "aff_cohort_shared");
+      assert.equal(c2Req2.headers["x-cheepinfra-cache-pin-ttl-s"], "8");
+
+      // experimental.idle on root MUST NOT release while children are still active
+      captured = [];
+      const idleHook = hooks.get("experimental.idle")![0].cb;
+      await idleHook({ sessionID: "root_ses", background: [] });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(captured.some((c) => c.url.includes("/complete")), false);
+
+      // Once all children go idle, root idle releases the shared cohort swarm
+      eventPush({ type: "session.idle", data: { sessionID: "child_1" } });
+      eventPush({ type: "session.idle", data: { sessionID: "child_2" } });
+      eventPush({ type: "session.idle", data: { sessionID: "child_3" } });
+      await new Promise((r) => setTimeout(r, 25));
+      await idleHook({ sessionID: "root_ses", background: [] });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(
+        captured.some((c) => c.url === `/v1/swarms/${rootReq.headers["x-cheepinfra-swarm-id"]}/complete`),
+        true,
+      );
+    } finally {
+      await (cleanup as () => Promise<void>)();
+      assert.equal(eventClosed, true);
+      assert.ok(disposedCount >= 2);
     }
   });
 

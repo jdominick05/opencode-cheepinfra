@@ -1583,4 +1583,210 @@ describe("swarm/1 wire protocol", () => {
       await mock.close();
     }
   });
+
+  it("falls back to Path C leader-stagger when sendExtensionHeaders is false even if supports_single_flight is true", async () => {
+    const arrivals: Array<{ task: string; atMs: number; headers: http.IncomingHttpHeaders }> = [];
+    const mock = await listenMockServer((req, res) => {
+      if (req.method === "GET" && req.url === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "m-sf",
+                cheepinfra: {
+                  status: "ready",
+                  prefix_cache: { supports_single_flight: true, supports_prefix_warm: true },
+                  swarm: { max_parallel_agents: 4, optimal_batch_sizes: [1, 4] },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        let raw = "";
+        req.on("data", (c) => (raw += c));
+        req.on("end", () => {
+          const body = JSON.parse(raw) as { messages: Array<{ content: string }> };
+          const task = body.messages[body.messages.length - 1]?.content ?? "";
+          arrivals.push({ task, atMs: Date.now(), headers: req.headers });
+          const delayMs = task === "leader" ? 80 : 10;
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          setTimeout(() => {
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `ok:${task}` } }] })}\n\n`);
+            res.write("data: [DONE]\n\n");
+            res.end();
+          }, delayMs);
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      const client = new CheepInfraClient(
+        resolveConfig({
+          baseUrl: mock.url,
+          autoLoad: false,
+          sendExtensionHeaders: false,
+          leaderStaggerCapMs: 500,
+        }),
+      );
+      await client.discoverModels();
+      const res = await client.runParallelSwarm({
+        model: "m-sf",
+        sharedContext: "SHARED_PREFIX_SF",
+        tasks: [
+          { title: "Leader", prompt: "leader" },
+          { title: "Follower", prompt: "follower" },
+        ],
+      });
+      assert.equal(res.barrierMode, "none");
+      assert.equal(arrivals.length, 2);
+      assert.equal(arrivals[0].task, "leader");
+      assert.ok(arrivals[1].atMs - arrivals[0].atMs >= 50, `expected follower staggered behind leader, gap=${arrivals[1].atMs - arrivals[0].atMs}ms`);
+      assert.deepEqual(
+        Object.keys(arrivals[0].headers).filter((k) => k.toLowerCase().startsWith("x-cheepinfra-")),
+        [],
+      );
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("does not mark prefixKnownWarm=true on non-retryable worker errors in wave 1", async () => {
+    let calls = 0;
+    const seenByTask = new Map<string, number>();
+    let wave2LeaderStart = 0;
+    let wave2FollowerStart = 0;
+    const mock = await listenMockServer((req, res) => {
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        let raw = "";
+        req.on("data", (c) => (raw += c));
+        req.on("end", () => {
+          calls += 1;
+          const body = JSON.parse(raw) as { messages: Array<{ content: string }> };
+          const task = body.messages[body.messages.length - 1]?.content ?? "";
+          const attempt = (seenByTask.get(task) ?? 0) + 1;
+          seenByTask.set(task, attempt);
+          if (task === "w1-leader") {
+            res.writeHead(400, {
+              "Content-Type": "application/json",
+              "x-cheepinfra-recommended-batch": "2",
+            });
+            res.end(JSON.stringify({ error: "bad_request" }));
+            return;
+          }
+          if ((task === "w1-f1" || task === "w1-f2") && attempt === 1) {
+            res.writeHead(503, {
+              "Content-Type": "application/json",
+              "Retry-After": "0.01",
+              "x-cheepinfra-recommended-batch": "2",
+            });
+            res.end(JSON.stringify({ error: "retry" }));
+            return;
+          }
+          if (wave2LeaderStart === 0) {
+            wave2LeaderStart = Date.now();
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            setTimeout(() => {
+              res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `ok:${task}` } }] })}\n\n`);
+              res.write("data: [DONE]\n\n");
+              res.end();
+            }, 80);
+            return;
+          }
+          if (wave2FollowerStart === 0) {
+            wave2FollowerStart = Date.now();
+          }
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `ok:${task}` } }] })}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      const client = new CheepInfraClient(
+        resolveConfig({
+          baseUrl: mock.url,
+          autoLoad: false,
+          maxRetries: 1,
+          retryBaseDelayMs: 10,
+          leaderStaggerCapMs: 500,
+        }),
+      );
+      const res = await client.runParallelSwarm({
+        model: "m-err",
+        sharedContext: "SHARED_PREFIX_ERR",
+        tasks: [
+          { id: "l1", title: "L1", prompt: "w1-leader" },
+          { id: "f1", title: "F1", prompt: "w1-f1" },
+          { id: "f2", title: "F2", prompt: "w1-f2" },
+        ],
+      });
+      assert.equal(res.results[0].status, "error");
+      assert.equal(res.results[1].status, "ok");
+      assert.equal(res.results[2].status, "ok");
+      assert.ok(wave2LeaderStart > 0 && wave2FollowerStart > 0);
+      assert.ok(
+        wave2FollowerStart - wave2LeaderStart >= 50,
+        `expected wave 2 follower to stagger after wave 1 error, gap=${wave2FollowerStart - wave2LeaderStart}ms`,
+      );
+      assert.ok(calls >= 5);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("runParallelSwarm computes barrierMs and stragglerRatio and records them in TelemetryTracker", async () => {
+    const mock = await listenMockServer((req, res) => {
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        let raw = "";
+        req.on("data", (c) => (raw += c));
+        req.on("end", () => {
+          const body = JSON.parse(raw) as { messages: Array<{ content: string }> };
+          const task = body.messages[body.messages.length - 1]?.content ?? "";
+          const delayMs = task === "slow" ? 110 : 25;
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          setTimeout(() => {
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `ok:${task}` } }] })}\n\n`);
+            res.write("data: [DONE]\n\n");
+            res.end();
+          }, delayMs);
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    try {
+      const telemetry = new TelemetryTracker();
+      const client = new CheepInfraClient(
+        resolveConfig({ baseUrl: mock.url, autoLoad: false }),
+        telemetry,
+      );
+      const res = await client.runParallelSwarm({
+        model: "m-barrier",
+        tasks: [
+          { title: "Fast1", prompt: "fast1" },
+          { title: "Fast2", prompt: "fast2" },
+          { title: "Slow", prompt: "slow" },
+        ],
+      });
+      assert.ok(typeof res.barrierMs === "number" && res.barrierMs >= 90);
+      assert.ok(typeof res.stragglerRatio === "number" && res.stragglerRatio > 1.5);
+      const snap = telemetry.snapshot();
+      assert.equal(snap.barrierP95Ms, Math.round(res.barrierMs * 10) / 10);
+      assert.equal(snap.avgStragglerRatio, res.stragglerRatio);
+    } finally {
+      await mock.close();
+    }
+  });
 });

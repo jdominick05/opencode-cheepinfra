@@ -15,6 +15,8 @@ export interface SwarmRequestHeadersInput {
   protocolVersion?: string;
   client?: string;
   swarmId?: string;
+  rootSessionId?: string;
+  branchKey?: string;
   waveId?: string;
   swarmSize?: number;
   swarmRemaining?: number;
@@ -122,6 +124,8 @@ export function buildSwarmRequestHeaders(
 
   // swarm/1 cohort, prefix-barrier, affinity, and pin/release headers
   if (input.swarmId) headers["x-cheepinfra-swarm-id"] = input.swarmId;
+  if (input.rootSessionId) headers["x-cheepinfra-root-session-id"] = input.rootSessionId;
+  if (input.branchKey) headers["x-cheepinfra-branch-key"] = input.branchKey;
   if (input.waveId) headers["x-cheepinfra-wave-id"] = input.waveId;
   if (
     typeof input.swarmSize === "number" &&
