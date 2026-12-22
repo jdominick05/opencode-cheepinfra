@@ -160,6 +160,10 @@ describe("CheepInfraClient", () => {
               {
                 id: "plain-openai-model",
               },
+              {
+                id: "partial-supported-params-model",
+                supported_parameters: ["temperature"],
+              },
             ],
           }),
         );
@@ -171,18 +175,24 @@ describe("CheepInfraClient", () => {
     try {
       const client = new CheepInfraClient(resolveConfig({ baseUrl: mock.url, apiKey: "ci_test" }));
       const models = await client.discoverModels();
-      assert.equal(models.length, 2);
+      assert.equal(models.length, 3);
       assert.equal(models[0].swarm.maxParallelAgents, 16);
       assert.deepEqual(models[0].swarm.optimalBatchSizes, [1, 4, 8, 16]);
       assert.equal(models[0].contextWindow, 131072);
 
       // Plain OpenAI entry gets safe defaults
       assert.equal(models[1].status, "ready");
+      assert.equal(models[1].maxOutputTokens, 16384);
       assert.deepEqual(models[1].effortLevels, ["low", "medium", "high"]);
       assert.equal(models[1].swarm.maxParallelAgents, 8);
       assert.equal(models[1].supportsPrefixCache, true);
       assert.deepEqual(models[1].inputModalities, ["text"]);
       assert.deepEqual(models[1].outputModalities, ["text"]);
+
+      // Partial supported_parameters must not flip omitted capability defaults to false
+      assert.equal(models[2].supportsToolCalls, true);
+      assert.equal(models[2].supportsParallelToolCalls, true);
+      assert.equal(models[2].swarm.supportsReasoningContent, true);
     } finally {
       await mock.close();
     }

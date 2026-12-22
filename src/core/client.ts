@@ -241,7 +241,7 @@ export function normalizeModel(rawEntry: unknown): NormalizedModel | null {
         entry.max_output_tokens ??
         topProvider.max_completion_tokens ??
         entry.max_completion_tokens,
-    ) ?? 8192;
+    ) ?? 16384;
 
   const archModality = parseModalityString(arch.modality);
   const detailsParsed = parseModalityDetails(
@@ -270,9 +270,6 @@ export function normalizeModel(rawEntry: unknown): NormalizedModel | null {
   const outputModalities = hasExplicitOutput ? dedupeModalities(explicitOutputMods) : ["text"];
 
   const pricing = parsePricing(entry, ext);
-  const supportedParams = new Set(
-    asStringArray(entry.supported_parameters ?? ext.supported_parameters),
-  );
 
   const maxParallelAgents =
     asOptionalPosInt(swarmExt.max_parallel_agents ?? swarmExt.maxParallelAgents) ?? 8;
@@ -292,18 +289,14 @@ export function normalizeModel(rawEntry: unknown): NormalizedModel | null {
       ? ext.supports_tool_calls
       : typeof entry.supports_tool_calls === "boolean"
         ? entry.supports_tool_calls
-        : supportedParams.size > 0
-          ? supportedParams.has("tools")
-          : true;
+        : true;
 
   const supportsParallelToolCalls =
     typeof ext.supports_parallel_tool_calls === "boolean"
       ? ext.supports_parallel_tool_calls
       : typeof entry.supports_parallel_tool_calls === "boolean"
         ? entry.supports_parallel_tool_calls
-        : supportedParams.size > 0
-          ? supportedParams.has("parallel_tool_calls") || supportedParams.has("tools")
-          : true;
+        : true;
 
   const supportsPrefixCache =
     typeof ext.supports_prefix_cache === "boolean"
@@ -315,11 +308,7 @@ export function normalizeModel(rawEntry: unknown): NormalizedModel | null {
   const supportsReasoningContent =
     typeof swarmExt.supports_reasoning_content === "boolean"
       ? swarmExt.supports_reasoning_content
-      : supportedParams.size > 0
-        ? supportedParams.has("reasoning") ||
-          supportedParams.has("reasoning_effort") ||
-          supportedParams.has("include_reasoning")
-        : true;
+      : true;
 
   return {
     id,
