@@ -6,4 +6,5 @@ export * from "./topology.js";
 export * from "./sse.js";
 export * from "./telemetry.js";
 export * from "./prompts.js";
+export * from "./scheduler.js";
 export * from "./client.js";

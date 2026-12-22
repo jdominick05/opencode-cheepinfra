@@ -4,10 +4,30 @@ export interface ParsedUsage {
   completionTokens?: number;
 }
 
+export interface ChatToolCallDelta {
+  index: number;
+  id?: string;
+  type?: string;
+  function?: {
+    name?: string;
+    arguments?: string;
+  };
+}
+
+export interface ChatToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
 export interface ParsedSseEvent {
   firstToken: boolean;
   contentDelta: string;
   reasoningDelta: string;
+  toolCallDeltas?: ChatToolCallDelta[];
   usage?: ParsedUsage;
   done: boolean;
 }
@@ -104,6 +124,131 @@ export function extractUsage(rawUsage: unknown): ParsedUsage | undefined {
   };
 }
 
+function parseToolCallDeltas(rawToolCalls: unknown): ChatToolCallDelta[] {
+  if (!Array.isArray(rawToolCalls) || rawToolCalls.length === 0) return [];
+  const deltas: ChatToolCallDelta[] = [];
+  for (let i = 0; i < rawToolCalls.length; i += 1) {
+    const tc = asRecord(rawToolCalls[i]);
+    if (Object.keys(tc).length === 0) continue;
+    const rawIndex = tc.index;
+    const index =
+      typeof rawIndex === "number" && Number.isFinite(rawIndex) && rawIndex >= 0
+        ? Math.floor(rawIndex)
+        : i;
+    const id = typeof tc.id === "string" && tc.id.length > 0 ? tc.id : undefined;
+    const type = typeof tc.type === "string" && tc.type.length > 0 ? tc.type : undefined;
+    const fnRec = asRecord(tc.function);
+    const fnName = typeof fnRec.name === "string" && fnRec.name.length > 0 ? fnRec.name : undefined;
+    const fnArgs = typeof fnRec.arguments === "string" ? fnRec.arguments : undefined;
+
+    if (!id && !type && fnName === undefined && fnArgs === undefined) continue;
+
+    const delta: ChatToolCallDelta = { index };
+    if (id !== undefined) delta.id = id;
+    if (type !== undefined) delta.type = type;
+    if (fnName !== undefined || fnArgs !== undefined) {
+      delta.function = {};
+      if (fnName !== undefined) delta.function.name = fnName;
+      if (fnArgs !== undefined) delta.function.arguments = fnArgs;
+    }
+    deltas.push(delta);
+  }
+  return deltas;
+}
+
+/**
+ * Reconstructs complete OpenAI-compatible `tool_calls[]` objects across
+ * chunked SSE `delta.tool_calls` frames keyed by tool call `index`.
+ */
+export class ToolCallAccumulator {
+  private readonly entries = new Map<
+    number,
+    { id?: string; type: string; name: string; arguments: string }
+  >();
+
+  addDeltas(deltas: ChatToolCallDelta[]): void {
+    for (const delta of deltas) {
+      if (typeof delta.index !== "number" || !Number.isFinite(delta.index) || delta.index < 0) {
+        continue;
+      }
+      const idx = Math.floor(delta.index);
+      let entry = this.entries.get(idx);
+      if (!entry) {
+        entry = { type: "function", name: "", arguments: "" };
+        this.entries.set(idx, entry);
+      }
+      if (typeof delta.id === "string" && delta.id.length > 0 && !entry.id) {
+        entry.id = delta.id;
+      }
+      if (typeof delta.type === "string" && delta.type.length > 0) {
+        entry.type = delta.type;
+      }
+      if (delta.function) {
+        if (typeof delta.function.name === "string" && delta.function.name.length > 0) {
+          entry.name += delta.function.name;
+        }
+        if (typeof delta.function.arguments === "string" && delta.function.arguments.length > 0) {
+          entry.arguments += delta.function.arguments;
+        }
+      }
+    }
+  }
+
+  finalize(): ChatToolCall[] {
+    const indices = [...this.entries.keys()].sort((a, b) => a - b);
+    const out: ChatToolCall[] = [];
+    for (const idx of indices) {
+      const entry = this.entries.get(idx)!;
+      if (!entry.id && !entry.name && !entry.arguments) continue;
+      out.push({
+        id: entry.id || `call_${idx}`,
+        type: "function",
+        function: {
+          name: entry.name,
+          arguments: entry.arguments,
+        },
+      });
+    }
+    return out;
+  }
+}
+
+/**
+ * Extracts normalized `tool_calls[]` from a non-streaming OpenAI chat
+ * completion `choices[0].message` object.
+ */
+export function extractMessageToolCalls(msg: Record<string, unknown>): ChatToolCall[] {
+  const raw = msg.tool_calls;
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: ChatToolCall[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const tc = asRecord(raw[i]);
+    const id = typeof tc.id === "string" && tc.id.trim().length > 0 ? tc.id.trim() : undefined;
+    const fn = asRecord(tc.function);
+    const name = typeof fn.name === "string" ? fn.name : "";
+    let args = "";
+    if (typeof fn.arguments === "string") {
+      args = fn.arguments;
+    } else if (fn.arguments !== undefined && fn.arguments !== null) {
+      try {
+        args = JSON.stringify(fn.arguments);
+      } catch {
+        args = "";
+      }
+    }
+    if (!id && !name && !args) continue;
+    out.push({
+      id: id ?? `call_${i}`,
+      type: "function",
+      function: {
+        name,
+        arguments: args,
+      },
+    });
+  }
+  return out;
+}
+
 export function parseSseDataLine(rawLine: string): ParsedSseEvent | null {
   const line = rawLine.trim();
   if (!line.startsWith("data:")) return null;
@@ -123,6 +268,7 @@ export function parseSseDataLine(rawLine: string): ParsedSseEvent | null {
   let firstToken = false;
   let contentDelta = "";
   let reasoningDelta = "";
+  let toolCallDeltas: ChatToolCallDelta[] = [];
 
   const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
   if (choices.length > 0) {
@@ -135,6 +281,7 @@ export function parseSseDataLine(rawLine: string): ParsedSseEvent | null {
     if (typeof delta.content === "string" && delta.content.length > 0) {
       contentDelta = delta.content;
     }
+    toolCallDeltas = parseToolCallDeltas(delta.tool_calls);
   }
 
   const usage = extractUsage(parsed.usage);
@@ -142,6 +289,7 @@ export function parseSseDataLine(rawLine: string): ParsedSseEvent | null {
     firstToken,
     contentDelta,
     reasoningDelta,
+    ...(toolCallDeltas.length > 0 ? { toolCallDeltas } : {}),
     ...(usage ? { usage } : {}),
     done: false,
   };

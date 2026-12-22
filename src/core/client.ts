@@ -6,10 +6,12 @@ import {
   createSwarmId,
   parseSwarmResponseHeaders,
 } from "./protocol.js";
+import { computeWaveBarrierMetrics, runMultiTurnSwarmWaves } from "./scheduler.js";
 import { SseStreamInspector, extractUsage, hasFirstTokenPayload } from "./sse.js";
 import { TelemetryTracker, computeUsageCostBreakdown } from "./telemetry.js";
 import type {
   CacheStatus,
+  ChatToolDefinition,
   CheepInfraPluginConfig,
   ModelLoadState,
   ModelLoadStatus,
@@ -21,6 +23,8 @@ import type {
   SwarmRunOptions,
   SwarmRunResult,
   SwarmTaskResult,
+  SwarmWaveRunOptions,
+  SwarmWaveRunResult,
 } from "./types.js";
 
 const VALID_LOAD_STATES = new Set<ModelLoadState>(["ready", "unloaded", "loading", "error"]);
@@ -602,6 +606,7 @@ export interface WarmPrefixOptions {
   prefixHash: string;
   prefixBytes: number;
   prefix: string;
+  tools?: ChatToolDefinition[];
   swarmId?: string;
   sessionId?: string;
   pinTtlS?: number;
@@ -721,7 +726,8 @@ export class CheepInfraClient {
           prompt_cache_key: opts.cacheKey,
           prefix_hash: opts.prefixHash,
           prefix_bytes: opts.prefixBytes,
-          messages: [{ role: "system", content: opts.prefix }],
+          messages: opts.prefix ? [{ role: "system", content: opts.prefix }] : [],
+          ...(opts.tools && opts.tools.length > 0 ? { tools: opts.tools } : {}),
           ...(opts.pinTtlS !== undefined ? { pin_ttl_s: opts.pinTtlS } : {}),
           ...(opts.swarmId ? { swarm_id: opts.swarmId } : {}),
         }),
@@ -1684,21 +1690,8 @@ export class CheepInfraClient {
 
       const succeededDurations = results
         .filter((r) => r.status === "ok" && Number.isFinite(r.durationMs) && r.durationMs > 0)
-        .map((r) => r.durationMs)
-        .sort((a, b) => a - b);
-      let barrierMs: number | undefined;
-      let stragglerRatio: number | undefined;
-      if (succeededDurations.length >= 2) {
-        barrierMs = succeededDurations[succeededDurations.length - 1];
-        const mid = Math.floor(succeededDurations.length / 2);
-        const medianMs =
-          succeededDurations.length % 2 === 1
-            ? succeededDurations[mid]
-            : (succeededDurations[mid - 1] + succeededDurations[mid]) / 2;
-        if (medianMs > 0) {
-          stragglerRatio = Math.round((barrierMs / medianMs) * 100) / 100;
-        }
-      }
+        .map((r) => r.durationMs);
+      const { barrierMs, stragglerRatio } = computeWaveBarrierMetrics(succeededDurations);
 
       const estimatedInputSavingsUsd =
         modelMeta?.pricing && totalPromptTokens > 0
@@ -1756,5 +1749,27 @@ export class CheepInfraClient {
         });
       }
     }
+  }
+
+  async runSwarmWaves(opts: SwarmWaveRunOptions): Promise<SwarmWaveRunResult> {
+    return runMultiTurnSwarmWaves(
+      {
+        config: this.config,
+        telemetry: this.telemetry,
+        fetchImpl: this.fetchImpl,
+        getCachedModel: (modelId) => this.cachedModels.find((m) => m.id === modelId),
+        getRecommendedBatch: (modelId) => this.getRecommendedBatch(modelId),
+        observeRecommendedBatch: (modelId, batchSize) =>
+          this.observeRecommendedBatch(modelId, batchSize),
+        getAffinityToken: (scopeKey) => this.getAffinityToken(scopeKey),
+        observeAffinityToken: (scopeKey, token) => this.observeAffinityToken(scopeKey, token),
+        authHeaders: (extra) => this.authHeaders(extra),
+        ensureModelLoaded: (modelId, loadOpts) => this.ensureModelLoaded(modelId, loadOpts),
+        warmPrefix: (warmOpts) => this.warmPrefix(warmOpts),
+        isPrefixWarmUnsupported: () => this.prefixWarmUnsupported,
+        completeSwarm: (swarmId, completeOpts) => this.completeSwarm(swarmId, completeOpts),
+      },
+      opts,
+    );
   }
 }
