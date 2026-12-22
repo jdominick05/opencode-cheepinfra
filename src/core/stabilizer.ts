@@ -52,29 +52,14 @@ export function canonicalizeToolDefinitions(tools: unknown[]): unknown[] {
 
 /**
  * Returns a new tool map object with keys sorted lexicographically and each
- * tool's `input` schema (plus `parameters` / `input_schema` if present)
- * recursively key-sorted while preserving array element order.
+ * tool entry recursively key-sorted (preserving array element order such as
+ * `enum`, `required`, `anyOf`, `oneOf`).
  */
 export function canonicalizeToolMap<T extends Record<string, unknown>>(tools: T): T {
   const out: Record<string, unknown> = {};
   const keys = Object.keys(tools).sort(compareLex);
   for (const key of keys) {
-    const entry = tools[key];
-    if (isPlainObject(entry)) {
-      const clone: Record<string, unknown> = { ...entry };
-      if ("input" in clone && clone.input !== undefined) {
-        clone.input = canonicalizeJsonValue(clone.input);
-      }
-      if ("parameters" in clone && clone.parameters !== undefined) {
-        clone.parameters = canonicalizeJsonValue(clone.parameters);
-      }
-      if ("input_schema" in clone && clone.input_schema !== undefined) {
-        clone.input_schema = canonicalizeJsonValue(clone.input_schema);
-      }
-      out[key] = clone;
-    } else {
-      out[key] = entry;
-    }
+    out[key] = canonicalizeJsonValue(tools[key]);
   }
   return out as T;
 }

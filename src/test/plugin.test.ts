@@ -858,14 +858,16 @@ describe("opencode-cheepinfra plugin & cli", () => {
       await reqHook(rootReq);
       // Coordinator completes its dispatch request before the 3 native children execute concurrently
       const httpResHook = hooks.get("http.response")![0].cb;
-      await httpResHook({
+      const rootRes = {
         sessionID: "root_ses",
         model: { id: "gemma-4-26b-a4b" },
         response: new Response(JSON.stringify({ choices: [] }), {
           status: 200,
           headers: { "content-type": "application/json" },
         }),
-      });
+      };
+      await httpResHook(rootRes);
+      await rootRes.response.text();
       await reqHook(c1Req);
       await reqHook(c2Req);
       await reqHook(c3Req);
@@ -878,6 +880,8 @@ describe("opencode-cheepinfra plugin & cli", () => {
       assert.equal(c2Req.headers["x-cheepinfra-batch-hint"], "3");
       assert.equal(c3Req.headers["x-cheepinfra-batch-hint"], "3");
       assert.equal(c1Req.headers["x-cheepinfra-root-session-id"], "root_ses");
+      assert.equal(c1Req.headers["x-cheepinfra-cache-key"], c1Ctx.options.prompt_cache_key);
+      assert.equal(c2Req.headers["x-cheepinfra-cache-key"], c1Req.headers["x-cheepinfra-cache-key"]);
       assert.equal(c1Req.headers["x-cheepinfra-swarm-id"], rootReq.headers["x-cheepinfra-swarm-id"]);
       assert.equal(c2Req.headers["x-cheepinfra-swarm-id"], rootReq.headers["x-cheepinfra-swarm-id"]);
       assert.equal(c3Req.headers["x-cheepinfra-swarm-id"], rootReq.headers["x-cheepinfra-swarm-id"]);
@@ -979,6 +983,124 @@ describe("opencode-cheepinfra plugin & cli", () => {
       await (cleanup as () => Promise<void>)();
       assert.equal(eventClosed, true);
       assert.ok(disposedCount >= 2);
+    }
+  });
+
+  it("deduplicates concurrent session.get lookups and keeps SSE in-flight tokens active until stream end", async () => {
+    const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void }>>();
+    const reg = () => ({ dispose: async () => {} });
+    let childGetCalls = 0;
+    let resolveSessionGet!: (value: { id: string; parentID: string; agent: string }) => void;
+    const sessionGetGate = new Promise<{ id: string; parentID: string; agent: string }>((resolve) => {
+      resolveSessionGet = resolve;
+    });
+
+    const mockCtx = {
+      location: { project: { id: "proj_race" } },
+      options: { baseUrl },
+      provider: { transform: async () => reg(), reload: async () => {} },
+      session: {
+        hook: async (name: string, cb: (input: any) => Promise<void> | void) => {
+          const list = hooks.get(name) ?? [];
+          list.push({ cb });
+          hooks.set(name, list);
+          return reg();
+        },
+        get: async ({ sessionID }: { sessionID: string }) => {
+          if (sessionID === "race_child") {
+            childGetCalls += 1;
+            return sessionGetGate;
+          }
+          return { id: sessionID, agent: "build" };
+        },
+        synthetic: async () => ({}),
+      },
+      tool: { transform: async () => reg() },
+      command: { transform: async () => reg() },
+    } as unknown as Plugin.Context;
+
+    const plugin = createCheepInfraPlugin({ baseUrl, autoLoad: false });
+    const cleanup = await plugin.setup(mockCtx);
+
+    try {
+      const reqHook = hooks.get("model.request")![0].cb;
+      const httpReqHook = hooks.get("http.request")![0].cb;
+      const httpResHook = hooks.get("http.response")![0].cb;
+
+      // 1. Two concurrent first requests for unknown child must both await the single session.get call
+      const rA = { sessionID: "race_child", model: { id: "gemma-4-26b-a4b" }, kind: "primary", headers: {} as Record<string, string> };
+      const rB = { sessionID: "race_child", model: { id: "gemma-4-26b-a4b" }, kind: "primary", headers: {} as Record<string, string> };
+      const pA = reqHook(rA);
+      const pB = reqHook(rB);
+      await new Promise((r) => setTimeout(r, 15));
+      resolveSessionGet({ id: "race_child", parentID: "race_root", agent: "worker" });
+      await Promise.all([pA, pB]);
+
+      assert.equal(childGetCalls, 1);
+      assert.equal(rA.headers["x-cheepinfra-role"], "worker");
+      assert.equal(rB.headers["x-cheepinfra-role"], "worker");
+      assert.equal(rA.headers["x-cheepinfra-root-session-id"], "race_root");
+      assert.equal(rB.headers["x-cheepinfra-root-session-id"], "race_root");
+
+      // 2. Keep SSE stream open while a title response completes; primary in-flight token must remain active
+      const sseReq = new Request(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gemma-4-26b-a4b", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      });
+      const sseHttpIn = { sessionID: "solo_sse", kind: "primary", request: sseReq };
+      const soloPrimary = { sessionID: "solo_sse", model: { id: "gemma-4-26b-a4b" }, kind: "primary", headers: {} as Record<string, string> };
+      await reqHook(soloPrimary);
+      await httpReqHook(sseHttpIn);
+
+      let closeStream!: () => void;
+      const openStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "chunk1" } }] })}\n\n`));
+          closeStream = () => controller.close();
+        },
+      });
+      const sseResIn = {
+        sessionID: "solo_sse",
+        kind: "primary",
+        model: { id: "gemma-4-26b-a4b" },
+        request: sseHttpIn.request,
+        response: new Response(openStream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        }),
+      };
+      await httpResHook(sseResIn);
+
+      // Title response finishes immediately — MUST NOT pop solo_sse's open primary stream token!
+      await httpResHook({
+        sessionID: "solo_sse",
+        kind: "title",
+        model: { id: "gemma-4-26b-a4b" },
+        request: new Request(`${baseUrl}/chat/completions`, { method: "POST" }),
+        response: new Response(JSON.stringify({ choices: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      });
+
+      // Second concurrent primary request on solo_sse MUST see batchHint=2 because SSE stream is still open!
+      const soloPrimary2 = { sessionID: "solo_sse", model: { id: "gemma-4-26b-a4b" }, kind: "primary", headers: {} as Record<string, string> };
+      await reqHook(soloPrimary2);
+      assert.equal(soloPrimary2.headers["x-cheepinfra-batch-hint"], "2");
+
+      // Drain and close first SSE stream -> in-flight decrements back to 1
+      const reader = sseResIn.response.body!.getReader();
+      await reader.read();
+      closeStream();
+      while (!(await reader.read()).done) {
+        // drain
+      }
+      const soloPrimary3 = { sessionID: "solo_sse", model: { id: "gemma-4-26b-a4b" }, kind: "primary", headers: {} as Record<string, string> };
+      await reqHook(soloPrimary3);
+      assert.equal(soloPrimary3.headers["x-cheepinfra-batch-hint"], "2"); // soloPrimary2 + soloPrimary3
+    } finally {
+      await (cleanup as () => Promise<void>)();
     }
   });
 

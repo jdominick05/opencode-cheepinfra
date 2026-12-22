@@ -51,13 +51,12 @@ export function computeHierarchicalCacheKey(opts: {
     };
   }
 
-  const sessHash = createHash("sha256");
-  sessHash.update(opts.sessionId || "default");
-  if (opts.canonicalPrefix && opts.canonicalPrefix.length > 0) {
-    sessHash.update("\0");
-    sessHash.update(opts.canonicalPrefix);
-  }
-  const sess8 = sessHash.digest("hex").slice(0, 8);
+  // Solo sessions hash sessionId alone so prompt_cache_key stays stable across turns
+  // even when stabilizePrompt is false or volatile system text changes.
+  const sess8 = createHash("sha256")
+    .update(opts.sessionId || "default")
+    .digest("hex")
+    .slice(0, 8);
   return {
     cacheKey: `ci_v1_${root8}_${sess8}`,
     branchKey,

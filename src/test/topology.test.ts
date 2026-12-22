@@ -153,17 +153,25 @@ describe("hierarchical cache keys", () => {
       projectId: "proj-1",
       rootSessionId: "root-1",
       sessionId: "solo-1",
-      canonicalPrefix: "SYSTEM+TOOLS",
+      canonicalPrefix: "SYSTEM+TOOLS_A",
+      isSwarmCohort: false,
+    });
+    const solo1Changed = computeHierarchicalCacheKey({
+      projectId: "proj-1",
+      rootSessionId: "root-1",
+      sessionId: "solo-1",
+      canonicalPrefix: "SYSTEM+TOOLS_B_VOLATILE",
       isSwarmCohort: false,
     });
     const solo2 = computeHierarchicalCacheKey({
       projectId: "proj-1",
       rootSessionId: "root-1",
       sessionId: "solo-2",
-      canonicalPrefix: "SYSTEM+TOOLS",
+      canonicalPrefix: "SYSTEM+TOOLS_A",
       isSwarmCohort: false,
     });
     assert.match(solo1.cacheKey, /^ci_v1_[a-f0-9]{8}_[a-f0-9]{8}$/);
+    assert.equal(solo1.cacheKey, solo1Changed.cacheKey);
     assert.notEqual(solo1.cacheKey, solo2.cacheKey);
   });
 });
@@ -258,14 +266,19 @@ describe("canonical prompt & tool stabilizer", () => {
     const resAgain = stabilizeChatCompletionsPayload(resA.body);
     assert.equal(resAgain.mutated, false);
 
-    // Tool map canonicalization sorts keys and nested input schemas
-    const toolMap = canonicalizeToolMap({
+    // Tool map canonicalization sorts map keys, entry keys, and nested input schemas
+    const toolMapA = canonicalizeToolMap({
       z_tool: { description: "Z", input: { properties: { b: { type: "string" }, a: { type: "number" } }, required: ["b", "a"] } },
       a_tool: { description: "A", input: { type: "object" } },
     });
-    assert.deepEqual(Object.keys(toolMap), ["a_tool", "z_tool"]);
-    assert.deepEqual(Object.keys((toolMap.z_tool.input as any).properties), ["a", "b"]);
-    assert.deepEqual((toolMap.z_tool.input as any).required, ["b", "a"]);
+    const toolMapB = canonicalizeToolMap({
+      a_tool: { input: { type: "object" }, description: "A" },
+      z_tool: { input: { required: ["b", "a"], properties: { a: { type: "number" }, b: { type: "string" } } }, description: "Z" },
+    });
+    assert.deepEqual(Object.keys(toolMapA), ["a_tool", "z_tool"]);
+    assert.equal(JSON.stringify(toolMapA), JSON.stringify(toolMapB));
+    assert.deepEqual(Object.keys((toolMapA.z_tool.input as any).properties), ["a", "b"]);
+    assert.deepEqual((toolMapA.z_tool.input as any).required, ["b", "a"]);
 
     // Non-plain objects pass through safely
     const d = new Date(0);

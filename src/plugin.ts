@@ -24,6 +24,31 @@ import {
 } from "./core/index.js";
 
 const SWARM_GUIDANCE_META_KEY = "cheepinfra-swarm-guidance";
+const MAX_TRACKED_SESSION_CACHE = 500;
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function addBoundedSet<K>(set: Set<K>, key: K, maxSize: number): void {
+  if (set.has(key)) {
+    set.delete(key);
+  }
+  set.add(key);
+  while (set.size > maxSize) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
 
 function stripExtensionHeaderKeys(headers: Record<string, string>): void {
   for (const key of Object.keys(headers)) {
@@ -271,15 +296,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       const client = new CheepInfraClient(config, telemetry);
       const registrations: Registration[] = [];
       const requestStartTimes = new WeakMap<Request, number>();
-      const requestTokensByReq = new WeakMap<Request, string>();
+      const requestTokensByReq = new WeakMap<Request, { sessionId: string; token: string }>();
       const pendingReqTokensBySession = new Map<string, string[]>();
       const toolStartTimes = new Map<string, number>();
       const sessionPrefixes = new Map<
         string,
-        { prefixText: string; prefixHash: string; prefixBytes: number; cacheKey: string }
+        { prefixHash: string; prefixBytes: number; cacheKey: string }
       >();
-      const attemptedSessionLookups = new Set<string>();
-      const inflightSessionLookups = new Map<string, Promise<void>>();
+      const completedSessionLookups = new Set<string>();
+      const pendingSessionLookups = new Map<string, Promise<void>>();
       const activeSessions = new Map<
         string,
         { swarmId: string; modelId: string; cacheKey: string }
@@ -311,50 +336,53 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
 
       const ensureSessionRegistered = async (sessionId: string, agent?: string): Promise<void> => {
         if (!sessionId) return;
+        const inflight = pendingSessionLookups.get(sessionId);
+        if (inflight) {
+          await inflight;
+          if (agent) topology.registerSession(sessionId, { agent });
+          return;
+        }
         const hasKnownNode = topology.hasSession(sessionId);
         if (hasKnownNode) {
           if (agent) topology.registerSession(sessionId, { agent });
           return;
         }
         if (
-          !attemptedSessionLookups.has(sessionId) &&
+          !completedSessionLookups.has(sessionId) &&
           typeof ctx.session?.get === "function"
         ) {
-          let lookup = inflightSessionLookups.get(sessionId);
-          if (!lookup) {
-            attemptedSessionLookups.add(sessionId);
-            lookup = (async () => {
-              let currentId: string | undefined = sessionId;
-              const seen = new Set<string>();
-              let depth = 0;
-              while (currentId && depth < 4 && !seen.has(currentId)) {
-                seen.add(currentId);
-                depth += 1;
-                const info: { parentID?: unknown; agent?: unknown } | undefined = await ctx.session
-                  .get({ sessionID: currentId as Parameters<typeof ctx.session.get>[0]["sessionID"] })
-                  .catch(() => undefined);
-                if (!info) break;
-                const parentId: string | undefined = info.parentID ? String(info.parentID) : undefined;
-                const infoAgent: string | undefined = info.agent
-                  ? String(info.agent)
-                  : currentId === sessionId
-                    ? agent
-                    : undefined;
-                topology.registerSession(currentId, {
-                  ...(parentId ? { parentId } : {}),
-                  ...(infoAgent ? { agent: infoAgent } : {}),
-                });
-                if (!parentId || topology.getNode(parentId)?.parentId || attemptedSessionLookups.has(parentId)) {
-                  break;
-                }
-                attemptedSessionLookups.add(parentId);
-                currentId = parentId;
+          const lookup = (async () => {
+            let currentId: string | undefined = sessionId;
+            const seen = new Set<string>();
+            let depth = 0;
+            while (currentId && depth < 4 && !seen.has(currentId)) {
+              seen.add(currentId);
+              depth += 1;
+              const info: { parentID?: unknown; agent?: unknown } | undefined = await ctx.session
+                .get({ sessionID: currentId as Parameters<typeof ctx.session.get>[0]["sessionID"] })
+                .catch(() => undefined);
+              if (!info) break;
+              const parentId: string | undefined = info.parentID ? String(info.parentID) : undefined;
+              const infoAgent: string | undefined = info.agent
+                ? String(info.agent)
+                : currentId === sessionId
+                  ? agent
+                  : undefined;
+              topology.registerSession(currentId, {
+                ...(parentId ? { parentId } : {}),
+                ...(infoAgent ? { agent: infoAgent } : {}),
+              });
+              addBoundedSet(completedSessionLookups, currentId, MAX_TRACKED_SESSION_CACHE);
+              if (!parentId || topology.getNode(parentId)?.parentId || completedSessionLookups.has(parentId)) {
+                break;
               }
-            })().finally(() => {
-              inflightSessionLookups.delete(sessionId);
-            });
-            inflightSessionLookups.set(sessionId, lookup);
-          }
+              currentId = parentId;
+            }
+          })().finally(() => {
+            addBoundedSet(completedSessionLookups, sessionId, MAX_TRACKED_SESSION_CACHE);
+            pendingSessionLookups.delete(sessionId);
+          });
+          pendingSessionLookups.set(sessionId, lookup);
           await lookup;
         }
         topology.registerSession(sessionId, agent ? { agent } : undefined);
@@ -376,7 +404,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               ...(parentId ? { parentId } : {}),
               ...(agent ? { agent } : {}),
             });
-            attemptedSessionLookups.add(sessionId);
+            addBoundedSet(completedSessionLookups, sessionId, MAX_TRACKED_SESSION_CACHE);
             break;
           }
           case "session.status": {
@@ -394,7 +422,8 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           case "session.deleted": {
             topology.removeSession(sessionId);
             sessionPrefixes.delete(sessionId);
-            attemptedSessionLookups.delete(sessionId);
+            completedSessionLookups.delete(sessionId);
+            pendingSessionLookups.delete(sessionId);
             pendingReqTokensBySession.delete(sessionId);
             activeSessions.delete(sessionId);
             break;
@@ -519,6 +548,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             }
             const prefixText = prefixSegments.join("\n\0\n");
 
+            const fp = prefixText ? computePrefixFingerprint(prefixText) : undefined;
             const topo = topology.getSessionContext(sessionId, {
               projectId,
               defaultToolLoopPinTtlS: config.defaultToolLoopPinTtlS,
@@ -528,18 +558,21 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               projectId,
               rootSessionId: topo.rootSessionId,
               sessionId,
-              ...(prefixText ? { canonicalPrefix: prefixText } : {}),
+              ...(fp ? { canonicalPrefix: fp.prefixHash } : {}),
               isSwarmCohort: topo.isSwarmCohort,
             });
 
-            if (prefixText) {
-              const fp = computePrefixFingerprint(prefixText);
-              sessionPrefixes.set(sessionId, {
-                prefixText,
-                prefixHash: fp.prefixHash,
-                prefixBytes: fp.prefixBytes,
-                cacheKey,
-              });
+            if (fp) {
+              setBoundedMap(
+                sessionPrefixes,
+                sessionId,
+                {
+                  prefixHash: fp.prefixHash,
+                  prefixBytes: fp.prefixBytes,
+                  cacheKey,
+                },
+                MAX_TRACKED_SESSION_CACHE,
+              );
             }
 
             if (input.options.prompt_cache_key === undefined) {
@@ -584,7 +617,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               projectId,
               rootSessionId: topo.rootSessionId,
               sessionId,
-              ...(cachedPrefix?.prefixText ? { canonicalPrefix: cachedPrefix.prefixText } : {}),
+              ...(cachedPrefix?.prefixHash ? { canonicalPrefix: cachedPrefix.prefixHash } : {}),
               isSwarmCohort: topo.isSwarmCohort,
             });
 
@@ -644,10 +677,11 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           async (input) => {
             const startedAt = Date.now();
             const sessionId = String(input.sessionID);
-            const matchedToken = shiftPendingReqToken(sessionId);
+            const isPrimary = input.kind === "primary";
+            const matchedToken = isPrimary ? shiftPendingReqToken(sessionId) : undefined;
             requestStartTimes.set(input.request, startedAt);
             if (matchedToken) {
-              requestTokensByReq.set(input.request, matchedToken);
+              requestTokensByReq.set(input.request, { sessionId, token: matchedToken });
             }
             try {
               const req = input.request;
@@ -683,8 +717,11 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                         projectId,
                         defaultToolLoopPinTtlS: config.defaultToolLoopPinTtlS,
                       });
+                      const fp = stabilized.prefixText
+                        ? computePrefixFingerprint(stabilized.prefixText)
+                        : undefined;
                       const canonicalPrefix =
-                        stabilized.prefixText || sessionPrefixes.get(sessionId)?.prefixText;
+                        fp?.prefixHash ?? sessionPrefixes.get(sessionId)?.prefixHash;
                       const { cacheKey } = computeHierarchicalCacheKey({
                         projectId,
                         rootSessionId: topo.rootSessionId,
@@ -752,7 +789,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 }
                 requestStartTimes.set(input.request, startedAt);
                 if (matchedToken) {
-                  requestTokensByReq.set(input.request, matchedToken);
+                  requestTokensByReq.set(input.request, { sessionId, token: matchedToken });
                 }
               }
             } catch {
@@ -768,15 +805,19 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           "http.response",
           async (input) => {
             const sessionId = input.sessionID ? String(input.sessionID) : undefined;
-            if (sessionId) {
-              const reqToken =
-                (input.request ? requestTokensByReq.get(input.request) : undefined) ??
-                shiftPendingReqToken(sessionId);
-              if (input.request) {
-                requestTokensByReq.delete(input.request);
-              }
-              topology.endRequest(sessionId, reqToken);
+            const trackedReq = input.request ? requestTokensByReq.get(input.request) : undefined;
+            if (input.request) {
+              requestTokensByReq.delete(input.request);
             }
+            const isPrimary = input.kind === undefined || input.kind === "primary";
+            const endSessionId = trackedReq?.sessionId ?? (isPrimary ? sessionId : undefined);
+            const endToken = trackedReq?.token ?? (isPrimary && sessionId ? shiftPendingReqToken(sessionId) : undefined);
+            let endedInflight = false;
+            const endInflightOnce = () => {
+              if (endedInflight || !endSessionId || !endToken) return;
+              endedInflight = true;
+              topology.endRequest(endSessionId, endToken);
+            };
 
             const headerInfo = telemetry.recordHttpResponse(input.response.headers);
             const modelId = input.model?.id ? String(input.model.id) : undefined;
@@ -790,13 +831,18 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 headerInfo.affinityToken,
               );
             }
-            if (!input.response.ok || !input.response.body) return;
+            if (!input.response.ok || !input.response.body) {
+              endInflightOnce();
+              return;
+            }
 
             const startMs =
               (input.request ? requestStartTimes.get(input.request) : undefined) ?? Date.now();
-            input.response = tapResponseStream(input.response, {
+            const originalResponse = input.response;
+            const tappedResponse = tapResponseStream(originalResponse, {
               startMs,
               onComplete: ({ ttftMs, usage, hasUsage }) => {
+                endInflightOnce();
                 const pricing = modelId ? client.getCachedModel(modelId)?.pricing : undefined;
                 const recordTtft = !headerInfo.hasTtftHeader && ttftMs !== null ? ttftMs : null;
                 if (!hasUsage && recordTtft === null) return;
@@ -812,6 +858,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 });
               },
             });
+            input.response = tappedResponse;
+            if (tappedResponse === originalResponse) {
+              endInflightOnce();
+            }
           },
           { providerID: config.providerId },
         ),
@@ -1061,8 +1111,8 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         eventIterator = undefined;
         toolStartTimes.clear();
         sessionPrefixes.clear();
-        attemptedSessionLookups.clear();
-        inflightSessionLookups.clear();
+        completedSessionLookups.clear();
+        pendingSessionLookups.clear();
         pendingReqTokensBySession.clear();
         for (const [sessionId, active] of activeSessions.entries()) {
           void client.completeSwarm(active.swarmId, {
