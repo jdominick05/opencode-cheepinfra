@@ -1,9 +1,25 @@
 export type ModelLoadState = "ready" | "unloaded" | "loading" | "error";
 
+export interface ModelModalityDetail {
+  encoding?: string[];
+}
+
+export interface ModelPricing {
+  /** Public input list price in USD per 1M tokens. */
+  inputPer1M: number;
+  /** Public output list price in USD per 1M tokens. */
+  outputPer1M: number;
+  /** Public cached input list price in USD per 1M tokens. */
+  cacheReadPer1M?: number;
+  /** Public cache write list price in USD per 1M tokens. */
+  cacheWritePer1M?: number;
+}
+
 export interface ModelSwarmInfo {
   enabled: boolean;
   maxParallelAgents: number;
   optimalBatchSizes: number[];
+  recommendedBatchSize?: number;
   supportsReasoningContent: boolean;
 }
 
@@ -15,6 +31,10 @@ export interface NormalizedModel {
   defaultEffort: string;
   contextWindow: number;
   maxOutputTokens: number;
+  inputModalities: string[];
+  outputModalities: string[];
+  inputModalitiesDetails?: Record<string, ModelModalityDetail>;
+  pricing?: ModelPricing;
   supportsToolCalls: boolean;
   supportsParallelToolCalls: boolean;
   supportsPrefixCache: boolean;
@@ -43,6 +63,9 @@ export interface CheepInfraPluginConfig {
   defaultEffort?: string;
   requestTimeoutMs: number;
   modelCacheTtlMs: number;
+  maxRetries: number;
+  retryBaseDelayMs: number;
+  retryMaxDelayMs: number;
 }
 
 export interface SwarmTaskInput {
@@ -65,6 +88,8 @@ export interface SwarmTaskResult {
   completionTokens: number;
   tokPerSec: number | null;
   reportedBatchSize?: number;
+  recommendedBatchSize?: number;
+  retries?: number;
 }
 
 export interface SwarmProgressUpdate {
@@ -93,12 +118,15 @@ export interface SwarmRunResult {
   model: string;
   effort?: string;
   batchSize: number;
+  effectiveWaveSize?: number;
+  waveCount?: number;
   cacheKey: string;
   durationMs: number;
   totalPromptTokens: number;
   totalCachedTokens: number;
   totalCompletionTokens: number;
   aggTokPerSec: number | null;
+  estimatedInputSavingsUsd?: number;
   results: SwarmTaskResult[];
 }
 
@@ -108,11 +136,17 @@ export interface SessionTelemetrySnapshot {
   totalSubagents: number;
   peakBatchSize: number;
   lastBatchSize: number;
+  recommendedBatchSize: number | null;
   promptTokens: number;
   cachedPromptTokens: number;
   completionTokens: number;
   cacheHitPct: number;
   avgTtftMs: number | null;
+  estimatedInputSavingsUsd: number | null;
+  estimatedUncachedInputCostUsd: number | null;
+  estimatedActualInputCostUsd: number | null;
+  estimatedOutputCostUsd: number | null;
+  inputSavingsPct: number | null;
   lastUpdatedAt: string | null;
 }
 
@@ -168,5 +202,8 @@ export function resolveConfig(
     ...(defaultEffort ? { defaultEffort } : {}),
     requestTimeoutMs: readPosInt(raw.requestTimeoutMs, 180_000, 100),
     modelCacheTtlMs: readPosInt(raw.modelCacheTtlMs, 30_000, 0),
+    maxRetries: readPosInt(raw.maxRetries, 3, 0),
+    retryBaseDelayMs: readPosInt(raw.retryBaseDelayMs, 250, 10),
+    retryMaxDelayMs: readPosInt(raw.retryMaxDelayMs, 30_000, 50),
   };
 }

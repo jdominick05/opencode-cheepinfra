@@ -49,6 +49,14 @@ describe("opencode-cheepinfra plugin & cli", () => {
               {
                 id: "gemma-4-26b-a4b",
                 display_name: "Gemma 4 26B-A4B",
+                context_length: 262144,
+                max_output_tokens: 8192,
+                input_modalities: ["text", "image", "video"],
+                pricing: {
+                  prompt: "0.00000009",
+                  completion: "0.00000030",
+                  input_cache_read: "0.000000045",
+                },
                 cheepinfra: {
                   status: modelState,
                   effort_levels: ["low", "medium", "high"],
@@ -155,6 +163,13 @@ describe("opencode-cheepinfra plugin & cli", () => {
         defaultEffort: "medium",
         contextWindow: 131072,
         maxOutputTokens: 16384,
+        inputModalities: ["text", "image", "video"],
+        outputModalities: ["text"],
+        pricing: {
+          inputPer1M: 0.09,
+          outputPer1M: 0.3,
+          cacheReadPer1M: 0.045,
+        },
         supportsToolCalls: true,
         supportsParallelToolCalls: true,
         supportsPrefixCache: true,
@@ -168,6 +183,13 @@ describe("opencode-cheepinfra plugin & cli", () => {
     ]);
     assert.equal(built.length, 1);
     assert.equal(built[0].limit.context, 131072);
+    assert.equal(built[0].limit.output, 16384);
+    assert.deepEqual(built[0].capabilities.input, ["text", "image", "video"]);
+    assert.deepEqual(built[0].capabilities.output, ["text"]);
+    assert.equal(built[0].cost.length, 1);
+    assert.equal(built[0].cost[0].input, 0.09);
+    assert.equal(built[0].cost[0].cache.read, 0.045);
+    assert.equal(built[0].cost[0].output, 0.3);
     assert.equal(built[0].compatibility?.supportsPromptCacheKey, true);
     assert.equal(built[0].compatibility?.reasoningField, "reasoning_content");
     assert.deepEqual(
@@ -322,18 +344,96 @@ describe("opencode-cheepinfra plugin & cli", () => {
     assert.match(rewrittenBody.prompt_cache_key, /^ci_pfx_[0-9a-f]{16}$/);
     assert.equal(rewrittenBody.stream_options?.include_usage, true);
 
-    // 5. http.response records batch size & TTFT headers
+    // 5. http.response records headers AND streams normal-turn SSE usage without buffering
     const httpResHook = hooks.get("http.response")?.[0];
-    await httpResHook!.cb({
-      response: new Response("", {
+    const encoder = new TextEncoder();
+    let releaseSecondChunk!: () => void;
+    const secondChunkGate = new Promise<void>((resolve) => {
+      releaseSecondChunk = resolve;
+    });
+    const sseStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "thinking" } }] })}\n\n`,
+          ),
+        );
+        await secondChunkGate;
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ choices: [{ delta: { content: "hello" } }] })}\n\n` +
+              `data: ${JSON.stringify({
+                usage: {
+                  prompt_tokens: 100_000,
+                  completion_tokens: 1_000,
+                  prompt_tokens_details: { cached_tokens: 80_000 },
+                },
+              })}\n\n` +
+              `data: [DONE]\n\n`,
+          ),
+        );
+        controller.close();
+      },
+    });
+    const httpResInput = {
+      sessionID: "ses_1",
+      model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
+      request: httpReqInput.request,
+      response: new Response(sseStream, {
+        status: 200,
         headers: {
+          "content-type": "text/event-stream; charset=utf-8",
           "x-cheepinfra-batch-size": "4",
           "x-cheepinfra-ttft-ms": "31.5",
         },
       }),
-    });
+    };
+    await httpResHook!.cb(httpResInput);
 
-    // 6. cheepinfra_swarm executes N=3 parallel subtasks with progress updates
+    // Verify zero-buffering pass-through: first chunk arrives BEFORE second chunk is released!
+    const reader = httpResInput.response.body!.getReader();
+    const decoder = new TextDecoder();
+    const firstRead = await reader.read();
+    assert.equal(firstRead.done, false);
+    assert.match(decoder.decode(firstRead.value), /thinking/);
+    releaseSecondChunk();
+    let remainingText = "";
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      remainingText += decoder.decode(next.value, { stream: true });
+    }
+    assert.match(remainingText, /hello/);
+    assert.match(remainingText, /\[DONE\]/);
+
+    // Also verify non-streaming JSON normal turn & x-cheepinfra-recommended-batch propagation
+    const jsonResInput = {
+      sessionID: "ses_1",
+      model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
+      request: new Request(`${baseUrl}/chat/completions`, { method: "POST" }),
+      response: new Response(
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: "non-stream ok" } }],
+          usage: {
+            prompt_tokens: 500,
+            completion_tokens: 50,
+            prompt_tokens_details: { cached_tokens: 400 },
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-cheepinfra-recommended-batch": "2",
+          },
+        },
+      ),
+    };
+    await httpResHook!.cb(jsonResInput);
+    const parsedJson = (await jsonResInput.response.json()) as { choices: Array<{ message: { content: string } }> };
+    assert.equal(parsedJson.choices[0].message.content, "non-stream ok");
+
+    // 6. cheepinfra_swarm executes N=3 subtasks (auto-split to B=2 + B=1 by recommended-batch=2) with progress updates
     const swarmTool = tools.get("cheepinfra_swarm");
     assert.ok(swarmTool);
     const progressEvents: any[] = [];
@@ -355,6 +455,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
       },
     );
     assert.match(swarmOut.content, /B=3/);
+    assert.match(swarmOut.content, /2 waves @ `B=2`/);
     assert.match(swarmOut.content, /auth review/);
     assert.equal(swarmOut.metadata.batchSize, 3);
     assert.ok(progressEvents.length >= 2);
@@ -383,6 +484,14 @@ describe("opencode-cheepinfra plugin & cli", () => {
     assert.equal(synthetics[0].resume, false);
     assert.match(synthetics[0].text, /cheepinfra session status/);
     assert.match(synthetics[0].text, /B=4/);
+    // Normal-turn SSE (100,000/80,000) + JSON (500/400) + swarm (600/450) captured in status receipt
+    assert.match(synthetics[0].text, /101,100/);
+    assert.match(synthetics[0].text, /80,850/);
+    // Public-price cache savings receipt displayed using only /v1/models list prices
+    assert.match(synthetics[0].text, /cache savings \(est\.\):.*\$0\.0036/);
+    assert.match(synthetics[0].text, /recommended `B=2`/);
+    assert.match(synthetics[0].text, /text, image, video/);
+    assert.equal(/CheepInfra|CHEEPINFRA/.test(synthetics[0].text), false);
 
     // 9. Cleanup disposes all registrations
     assert.equal(typeof cleanup, "function");
