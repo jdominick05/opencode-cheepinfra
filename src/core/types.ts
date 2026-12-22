@@ -1,4 +1,17 @@
 export type ModelLoadState = "ready" | "unloaded" | "loading" | "error";
+export type SwarmRole = "coordinator" | "worker" | "verifier" | "solo";
+export type PrefixBarrierMode = "coalesce" | "warm" | "none";
+export type CacheStatus = "hit" | "partial" | "miss" | "coalesced";
+
+export interface ModelPrefixCacheInfo {
+  pageSizeTokens?: number;
+  minPrefixTokens?: number;
+  maxPinTtlS?: number;
+  supportsSingleFlight: boolean;
+  coalesceWindowMs?: number;
+  supportsPrefixWarm: boolean;
+  supportsBoundaryMarker: boolean;
+}
 
 export interface ModelModalityDetail {
   encoding?: string[];
@@ -21,12 +34,15 @@ export interface ModelSwarmInfo {
   optimalBatchSizes: number[];
   recommendedBatchSize?: number;
   supportsReasoningContent: boolean;
+  supportsStragglerBoost?: boolean;
+  supportsSwarmRelease?: boolean;
 }
 
 export interface NormalizedModel {
   id: string;
   displayName: string;
   status: ModelLoadState;
+  protocolVersion?: string;
   effortLevels: string[];
   defaultEffort: string;
   contextWindow: number;
@@ -38,6 +54,7 @@ export interface NormalizedModel {
   supportsToolCalls: boolean;
   supportsParallelToolCalls: boolean;
   supportsPrefixCache: boolean;
+  prefixCache?: ModelPrefixCacheInfo;
   swarm: ModelSwarmInfo;
 }
 
@@ -66,6 +83,13 @@ export interface CheepInfraPluginConfig {
   maxRetries: number;
   retryBaseDelayMs: number;
   retryMaxDelayMs: number;
+  sendExtensionHeaders: boolean;
+  warmThresholdBytes: number;
+  warmTimeoutMs: number;
+  leaderStaggerCapMs: number;
+  defaultToolLoopPinTtlS: number;
+  defaultSwarmPinTtlS: number;
+  releaseTimeoutMs: number;
 }
 
 export interface SwarmTaskInput {
@@ -90,6 +114,10 @@ export interface SwarmTaskResult {
   reportedBatchSize?: number;
   recommendedBatchSize?: number;
   retries?: number;
+  cacheStatus?: CacheStatus;
+  coalescedWaitMs?: number;
+  pinGrantedS?: number;
+  affinityToken?: string;
 }
 
 export interface SwarmProgressUpdate {
@@ -109,12 +137,21 @@ export interface SwarmRunOptions {
   temperature?: number;
   sessionId?: string;
   cacheKey?: string;
+  swarmId?: string;
+  waveId?: string;
+  role?: SwarmRole;
+  affinityToken?: string;
+  pinTtlS?: number;
+  ephemeral?: boolean;
   signal?: AbortSignal;
   onProgress?: (progress: SwarmProgressUpdate) => void;
 }
 
 export interface SwarmRunResult {
   runId: string;
+  swarmId?: string;
+  barrierMode?: PrefixBarrierMode;
+  affinityToken?: string;
   model: string;
   effort?: string;
   batchSize: number;
@@ -142,6 +179,14 @@ export interface SessionTelemetrySnapshot {
   completionTokens: number;
   cacheHitPct: number;
   avgTtftMs: number | null;
+  cacheStatusCounts: {
+    hit: number;
+    partial: number;
+    miss: number;
+    coalesced: number;
+  };
+  avgCoalescedWaitMs: number | null;
+  lastPinGrantedS: number | null;
   estimatedInputSavingsUsd: number | null;
   estimatedUncachedInputCostUsd: number | null;
   estimatedActualInputCostUsd: number | null;
@@ -205,5 +250,12 @@ export function resolveConfig(
     maxRetries: readPosInt(raw.maxRetries, 3, 0),
     retryBaseDelayMs: readPosInt(raw.retryBaseDelayMs, 250, 10),
     retryMaxDelayMs: readPosInt(raw.retryMaxDelayMs, 30_000, 50),
+    sendExtensionHeaders: readBool(raw.sendExtensionHeaders, true),
+    warmThresholdBytes: readPosInt(raw.warmThresholdBytes, 16_384, 0),
+    warmTimeoutMs: readPosInt(raw.warmTimeoutMs, 10_000, 100),
+    leaderStaggerCapMs: readPosInt(raw.leaderStaggerCapMs, 2_500, 10),
+    defaultToolLoopPinTtlS: readPosInt(raw.defaultToolLoopPinTtlS, 15, 0),
+    defaultSwarmPinTtlS: readPosInt(raw.defaultSwarmPinTtlS, 30, 0),
+    releaseTimeoutMs: readPosInt(raw.releaseTimeoutMs, 2_000, 100),
   };
 }
