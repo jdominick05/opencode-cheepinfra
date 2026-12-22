@@ -4,6 +4,8 @@ import type { Registration } from "@opencode/plugin/promise/registration";
 import { Effect, Schema, type Types } from "effect";
 import {
   CheepInfraClient,
+  PATCH_TOOL_NAMES,
+  SHELL_TOOL_NAMES,
   SWARM_PROTOCOL_VERSION,
   SwarmTopologyTracker,
   TelemetryTracker,
@@ -19,6 +21,7 @@ import {
   computePrefixFingerprint,
   createExperimentSnapshot,
   deduplicateTasks,
+  detectWorkingDirParam,
   formatTenantScopedProjectId,
   formatUsd,
   linkAbortSignals,
@@ -2257,6 +2260,8 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   string,
                   (typeof listedTools)[number]
                 >();
+                const bridgedParamsMap = new Map<string, Record<string, unknown>>();
+                const refusedForIsolation: string[] = [];
 
                 for (const registered of listedTools) {
                   const rawId = typeof registered.id === "string" ? registered.id.trim() : "";
@@ -2281,7 +2286,16 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   if (!params) continue;
                   const lookupKey = effectiveName.toLowerCase();
                   if (bridgedMap.has(lookupKey)) continue;
+                  if (
+                    parsed.workspaceIsolation &&
+                    (SHELL_TOOL_NAMES.has(lookupKey) || PATCH_TOOL_NAMES.has(lookupKey)) &&
+                    !detectWorkingDirParam(params)
+                  ) {
+                    refusedForIsolation.push(effectiveName);
+                    continue;
+                  }
                   bridgedMap.set(lookupKey, registered);
+                  bridgedParamsMap.set(lookupKey, params);
                   bridgedDefs.push({
                     type: "function",
                     function: {
@@ -2304,8 +2318,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                     availableNonRecursive.length > 0
                       ? `[${availableNonRecursive.join(", ")}]`
                       : "(none)";
+                  const refusedDesc =
+                    refusedForIsolation.length > 0
+                      ? `; refused under workspace_isolation (missing workdir/cwd param): [${refusedForIsolation.join(", ")}]`
+                      : "";
                   throw new Error(
-                    `cheepinfra_swarm mode="waves" resolved zero compatible JSON-schema tools (${requestedDesc}; available non-recursive tools: ${availableDesc}).`,
+                    `cheepinfra_swarm mode="waves" resolved zero compatible JSON-schema tools (${requestedDesc}; available non-recursive tools: ${availableDesc}${refusedDesc}).`,
                   );
                 }
 
@@ -2361,7 +2379,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   cacheKey,
                   affinityToken: rootAffinityToken,
                   signal: toolCtx.signal,
-                  executeTool: async ({ toolCall, args, parseError, worktreePath, signal }) => {
+                  executeTool: async ({ workerId, toolCall, args, parseError, worktreePath, signal }) => {
                     const toolName = toolCall.function.name;
                     if (parseError) {
                       return JSON.stringify({ error: `Invalid tool arguments: ${parseError}` });
@@ -2371,24 +2389,47 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                         error: `Tool "${toolName}" is blocked to prevent recursive swarm execution.`,
                       });
                     }
-                    const matchedTool = bridgedMap.get(toolName.toLowerCase());
+                    const lookupKey = toolName.toLowerCase();
+                    const matchedTool = bridgedMap.get(lookupKey);
                     if (!matchedTool) {
                       return JSON.stringify({
                         error: `Tool "${toolName}" is not permitted in cheepinfra_swarm waves.`,
                       });
                     }
                     let effectiveArgs = args;
-                    if (worktreePath && isolationRepoDir) {
-                      try {
-                        effectiveArgs = rewriteToolArgsForWorktree(args, isolationRepoDir, worktreePath, {
-                          injectCwd: toolName.toLowerCase() === "bash" || toolName.toLowerCase() === "shell",
+                    if (worktreeManager && isolationRepoDir) {
+                      const effectiveWorktreePath = worktreePath ?? workerWorkspaces.get(workerId);
+                      if (!effectiveWorktreePath) {
+                        throw new Error(
+                          `Missing isolated worktree mapping for worker "${workerId}" under workspace_isolation (fail-closed).`,
+                        );
+                      }
+                      const isShellTool = SHELL_TOOL_NAMES.has(lookupKey);
+                      const isPatchTool = PATCH_TOOL_NAMES.has(lookupKey);
+                      const workingDirKey = detectWorkingDirParam(bridgedParamsMap.get(lookupKey));
+                      if ((isShellTool || isPatchTool) && !workingDirKey) {
+                        return JSON.stringify({
+                          error: `Tool "${toolName}" is refused under workspace_isolation because its schema declares neither "workdir" nor "cwd" (fail-closed).`,
                         });
+                      }
+                      try {
+                        effectiveArgs = rewriteToolArgsForWorktree(
+                          args,
+                          isolationRepoDir,
+                          effectiveWorktreePath,
+                          {
+                            ...(workingDirKey ? { workingDirKey } : {}),
+                            isShellTool,
+                            isPatchTool,
+                          },
+                        );
                       } catch (err) {
                         return JSON.stringify({
                           error: err instanceof Error ? err.message : String(err),
                         });
                       }
                     }
+                    const activeWt = worktreePath ?? workerWorkspaces.get(workerId);
                     let execOut: unknown;
                     if (typeof toolCtx.tool?.call === "function") {
                       const invoked: unknown = toolCtx.tool.call(matchedTool.id, effectiveArgs);
@@ -2403,7 +2444,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                         effectiveArgs as Parameters<typeof matchedTool.execute>[0],
                         {
                           ...toolCtx,
-                          ...(worktreePath ? { cwd: worktreePath, directory: worktreePath } : {}),
+                          ...(activeWt ? { cwd: activeWt, directory: activeWt } : {}),
                           signal,
                         },
                       );

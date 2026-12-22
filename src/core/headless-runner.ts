@@ -31,7 +31,10 @@ import {
   type SwarmWaveWorkerResult,
 } from "./types.js";
 import {
+  PATCH_TOOL_NAMES,
+  SHELL_TOOL_NAMES,
   WorkspaceIsolationManager,
+  detectWorkingDirParam,
   rewriteToolArgsForWorktree,
   type WorkerPatch,
   type WorkerWorkspace,
@@ -150,53 +153,56 @@ export class HeadlessExperimentRunner {
     }
     this.isRunning = true;
 
-    const snapshot = createExperimentSnapshot(spec.experiment);
-    const effectiveConfig = applyExperimentControlsToConfig(this.baseConfig, snapshot);
-
-    this.reset({ keepModels: true });
-    const runClient = new CheepInfraClient(effectiveConfig, this.telemetry, this.fetchImpl);
-    const runRecorder = new ResearchTelemetryRecorder({
-      experimentId: snapshot.experimentId,
-      pluginVersion: this.pluginVersion,
-      configSnapshot: snapshot,
-      budgetSnapshotProvider: () => runClient.getConcurrencyBudget().snapshot(),
-    });
-    runClient.setExperimentSnapshot(snapshot);
-    runClient.attachResearchTelemetry(runRecorder);
-
-    const runController = new AbortController();
-    const onSpecAbort = () => runController.abort(spec.signal?.reason);
-    if (spec.signal) {
-      if (spec.signal.aborted) {
-        runController.abort(spec.signal.reason);
-      } else {
-        spec.signal.addEventListener("abort", onSpecAbort, { once: true });
-      }
-    }
-    const runState = createExperimentRunState(snapshot, runController.signal);
     let runDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
-    if (snapshot.config.deadlineMs && snapshot.config.deadlineMs > 0) {
-      runDeadlineTimer = setTimeout(() => {
-        if (!runController.signal.aborted) {
-          runRecorder.recordFallback({
-            kind: "experiment_deadline_exceeded",
-            detail: `Experiment deadline of ${snapshot.config.deadlineMs}ms elapsed.`,
-          });
-          runController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
-        }
-      }, snapshot.config.deadlineMs);
-      runDeadlineTimer.unref?.();
-    }
-
+    let onSpecAbort: (() => void) | undefined;
     let worktreeManager: WorkspaceIsolationManager | undefined;
-    const allocatedWorkspaces: WorkerWorkspace[] = [];
-    const workspaceMapByWorkerId = new Map<string, string>();
-    const repoDir = spec.worktreeIsolation?.repoDir;
-    const wantsWorktreeIsolation =
-      spec.worktreeIsolation?.enabled === true ||
-      snapshot.config.toolPermissions === "edit_isolated";
+    let runClient: CheepInfraClient | undefined;
 
     try {
+      const snapshot = createExperimentSnapshot(spec.experiment);
+      const effectiveConfig = applyExperimentControlsToConfig(this.baseConfig, snapshot);
+
+      this.reset({ keepModels: true });
+      runClient = new CheepInfraClient(effectiveConfig, this.telemetry, this.fetchImpl);
+      const activeClient = runClient;
+      const runRecorder = new ResearchTelemetryRecorder({
+        experimentId: snapshot.experimentId,
+        pluginVersion: this.pluginVersion,
+        configSnapshot: snapshot,
+        budgetSnapshotProvider: () => activeClient.getConcurrencyBudget().snapshot(),
+      });
+      activeClient.setExperimentSnapshot(snapshot);
+      activeClient.attachResearchTelemetry(runRecorder);
+
+      const runController = new AbortController();
+      onSpecAbort = () => runController.abort(spec.signal?.reason);
+      if (spec.signal) {
+        if (spec.signal.aborted) {
+          runController.abort(spec.signal.reason);
+        } else {
+          spec.signal.addEventListener("abort", onSpecAbort, { once: true });
+        }
+      }
+      const runState = createExperimentRunState(snapshot, runController.signal);
+      if (snapshot.config.deadlineMs && snapshot.config.deadlineMs > 0) {
+        runDeadlineTimer = setTimeout(() => {
+          if (!runController.signal.aborted) {
+            runRecorder.recordFallback({
+              kind: "experiment_deadline_exceeded",
+              detail: `Experiment deadline of ${snapshot.config.deadlineMs}ms elapsed.`,
+            });
+            runController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
+          }
+        }, snapshot.config.deadlineMs);
+        runDeadlineTimer.unref?.();
+      }
+
+      const allocatedWorkspaces: WorkerWorkspace[] = [];
+      const workspaceMapByWorkerId = new Map<string, string>();
+      const repoDir = spec.worktreeIsolation?.repoDir;
+      const wantsWorktreeIsolation =
+        spec.worktreeIsolation?.enabled === true ||
+        snapshot.config.toolPermissions === "edit_isolated";
       let targetModel = spec.model ?? snapshot.config.fixedModel;
       const discovered = await runClient.discoverModels({ signal: runController.signal }).catch(() => []);
       if (!targetModel) {
@@ -243,15 +249,44 @@ export class HeadlessExperimentRunner {
         this.topology.setSessionSharedContext(rootSessionId, spec.sharedContext.trim());
       }
 
-      const wrapToolExecutor = (baseExec: SwarmToolExecutor): SwarmToolExecutor => {
+      const wrapToolExecutor = (
+        baseExec: SwarmToolExecutor,
+        toolDefs: ChatToolDefinition[],
+      ): SwarmToolExecutor => {
         if (!worktreeManager || !repoDir) return baseExec;
+        const toolMetaByName = new Map<
+          string,
+          { isShellTool: boolean; isPatchTool: boolean; workingDirKey?: "workdir" | "cwd" }
+        >();
+        for (const def of toolDefs) {
+          const name = def.function?.name?.trim().toLowerCase();
+          if (!name) continue;
+          const isShellTool = SHELL_TOOL_NAMES.has(name);
+          const isPatchTool = PATCH_TOOL_NAMES.has(name);
+          const workingDirKey = detectWorkingDirParam(def.function?.parameters);
+          toolMetaByName.set(name, { isShellTool, isPatchTool, workingDirKey });
+        }
         return async (ctx) => {
           const wtPath = ctx.worktreePath ?? workspaceMapByWorkerId.get(ctx.workerId);
           if (!wtPath) {
-            return baseExec(ctx);
+            throw new Error(
+              `Missing isolated worktree mapping for worker "${ctx.workerId}" under active worktree isolation (fail-closed).`,
+            );
+          }
+          const toolName = ctx.toolCall.function.name.trim().toLowerCase();
+          const meta = toolMetaByName.get(toolName) ?? {
+            isShellTool: SHELL_TOOL_NAMES.has(toolName),
+            isPatchTool: PATCH_TOOL_NAMES.has(toolName),
+          };
+          if ((meta.isShellTool || meta.isPatchTool) && !meta.workingDirKey) {
+            throw new Error(
+              `Tool "${ctx.toolCall.function.name}" is refused under worktree isolation because its schema declares neither "workdir" nor "cwd" (fail-closed).`,
+            );
           }
           const rewrittenArgs = rewriteToolArgsForWorktree(ctx.args, repoDir, wtPath, {
-            injectCwd: true,
+            ...(meta.workingDirKey ? { workingDirKey: meta.workingDirKey } : {}),
+            isShellTool: meta.isShellTool,
+            isPatchTool: meta.isPatchTool,
           });
           return baseExec({
             ...ctx,
@@ -416,11 +451,11 @@ export class HeadlessExperimentRunner {
                 resolvedTasks,
                 branchOffsets[branchIdx],
               );
-              const waveRes = await runClient.runSwarmWaves({
+              const waveRes = await activeClient.runSwarmWaves({
                 model: branchModel,
                 tasks: resolvedTasks,
                 tools: branch.tools,
-                executeTool: wrapToolExecutor(this.executeTool),
+                executeTool: wrapToolExecutor(this.executeTool, branch.tools),
                 workerWorkspaces: branchWorkspaces,
                 sharedContext: inherited.sharedContext,
                 maxTurns: branch.maxTurns ?? spec.maxTurns,
@@ -438,7 +473,7 @@ export class HeadlessExperimentRunner {
               runRecorder.setAgentState(branchSessionId, "done");
               return waveRes.results;
             }
-            const runRes = await runClient.runParallelSwarm({
+            const runRes = await activeClient.runParallelSwarm({
               model: branchModel,
               tasks: resolvedTasks,
               sharedContext: inherited.sharedContext,
@@ -482,7 +517,7 @@ export class HeadlessExperimentRunner {
             model: targetModel,
             tasks,
             tools: spec.tools,
-            executeTool: wrapToolExecutor(this.executeTool),
+            executeTool: wrapToolExecutor(this.executeTool, spec.tools),
             workerWorkspaces,
             sharedContext: spec.sharedContext,
             maxTurns: spec.maxTurns,
@@ -588,11 +623,13 @@ export class HeadlessExperimentRunner {
       if (runDeadlineTimer !== undefined) {
         clearTimeout(runDeadlineTimer);
       }
-      spec.signal?.removeEventListener("abort", onSpecAbort);
+      if (onSpecAbort) {
+        spec.signal?.removeEventListener("abort", onSpecAbort);
+      }
       if (worktreeManager) {
         await worktreeManager.cleanupAll().catch(() => undefined);
       }
-      runClient.detachResearchTelemetry();
+      runClient?.detachResearchTelemetry();
       this.isRunning = false;
     }
   }

@@ -1317,7 +1317,7 @@ export class CheepInfraClient {
           });
           masterController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
         }
-      } else if (runState?.deadlineAtMs === undefined) {
+      } else {
         deadlineTimer = setTimeout(() => {
           if (!masterController.signal.aborted) {
             this.recordFallback({
@@ -1326,7 +1326,7 @@ export class CheepInfraClient {
             });
             masterController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
           }
-        }, remainingDeadlineMs);
+        }, Math.max(1, remainingDeadlineMs));
         deadlineTimer.unref?.();
       }
     }

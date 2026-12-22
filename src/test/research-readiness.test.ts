@@ -12,8 +12,10 @@ import {
   GlobalConcurrencyBudget,
   WorkspaceIsolationManager,
   computeGeneralizedPrefixCeiling,
+  createExperimentRunState,
   createExperimentSnapshot,
   createHeadlessExperimentRunner,
+  detectWorkingDirParam,
   resolveConfig,
   rewriteToolArgsForWorktree,
   validateResearchEventLine,
@@ -1294,6 +1296,248 @@ describe("v0.6.0 research readiness suite", () => {
       );
       const out = await first;
       assert.equal(out.completedCount, 1);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("P1-shell: confines bash tool via schema-matched workdir, rejects unsupported shell/patch escapes & nested path escapes", async () => {
+    const repoDir = await initTempGitRepo();
+    const bashServer = http.createServer(async (req, res) => {
+      const url = req.url ?? "/";
+      if (req.method === "GET" && url.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "m1", status: "ready" }] }));
+        return;
+      }
+      if (req.method === "POST" && url.includes("/chat/completions")) {
+        const chunks: Buffer[] = [];
+        for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          messages?: Array<{ role: string; content: string | null }>;
+        };
+        const hasTool = body.messages?.some((m) => m.role === "tool");
+        const prompt = body.messages?.find((m) => m.role === "user")?.content ?? "";
+        res.writeHead(200, { "content-type": "application/json" });
+        if (!hasTool) {
+          res.end(
+            JSON.stringify({
+              id: "bash-call-1",
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: "tc_bash",
+                        type: "function",
+                        function: {
+                          name: "bash",
+                          arguments: JSON.stringify({ command: prompt }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 20, completion_tokens: 5 },
+            }),
+          );
+        } else {
+          res.end(
+            JSON.stringify({
+              id: "bash-done-1",
+              choices: [{ message: { role: "assistant", content: "done" } }],
+              usage: { prompt_tokens: 25, completion_tokens: 3 },
+            }),
+          );
+        }
+        return;
+      }
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((r) => bashServer.listen(0, "127.0.0.1", () => r()));
+    const bashUrl = `http://127.0.0.1:${(bashServer.address() as { port: number }).port}/v1`;
+    try {
+      // 1. OpenCode bash schema declaring ONLY { command, workdir } (ignores cwd!)
+      const bashWithWorkdir = {
+        type: "function" as const,
+        function: {
+          name: "bash",
+          parameters: {
+            type: "object",
+            properties: { command: { type: "string" }, workdir: { type: "string" } },
+          },
+        },
+      };
+      assert.equal(detectWorkingDirParam(bashWithWorkdir.function.parameters), "workdir");
+
+      let sawWorkdir: string | undefined;
+      let sawCwd: unknown;
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: bashUrl, autoLoad: false },
+        executeTool: async ({ args }) => {
+          const rec = args as { command: string; workdir?: string; cwd?: string };
+          sawWorkdir = rec.workdir;
+          sawCwd = rec.cwd;
+          assert.ok(rec.workdir, "workdir must be injected when schema declares workdir");
+          await writeFile(path.join(rec.workdir!, "bash-out.txt"), "from-bash-workdir\n", "utf8");
+          return { ok: true };
+        },
+      });
+      const out = await runner.run({
+        experiment: {
+          experimentId: "exp_bash_workdir",
+          assignedTreatment: "flat_swarm",
+          toolPermissions: "edit_isolated",
+        },
+        model: "m1",
+        tools: [bashWithWorkdir],
+        worktreeIsolation: { enabled: true, repoDir, applyToTarget: true },
+        tasks: [{ id: "bw1", title: "Bash workdir", prompt: "echo from-bash-workdir > bash-out.txt" }],
+      });
+      assert.ok(sawWorkdir && path.resolve(sawWorkdir) !== path.resolve(repoDir));
+      assert.equal(sawCwd, undefined);
+      assert.equal(out.workspaceIntegration?.integrated, true);
+      assert.equal(await readFile(path.join(repoDir, "bash-out.txt"), "utf8"), "from-bash-workdir\n");
+
+      // 2. Shell tool declaring NEITHER workdir nor cwd MUST be refused cleanly
+      const bashNoDir = {
+        type: "function" as const,
+        function: {
+          name: "bash",
+          parameters: { type: "object", properties: { command: { type: "string" } } },
+        },
+      };
+      let invokedUnsafe = false;
+      const unsafeRunner = createHeadlessExperimentRunner({
+        config: { baseUrl: bashUrl, autoLoad: false },
+        executeTool: async () => {
+          invokedUnsafe = true;
+          return { ok: true };
+        },
+      });
+      const unsafeOut = await unsafeRunner.run({
+        experiment: {
+          experimentId: "exp_bash_nodir",
+          assignedTreatment: "flat_swarm",
+          toolPermissions: "edit_isolated",
+        },
+        model: "m1",
+        tools: [bashNoDir],
+        worktreeIsolation: { enabled: true, repoDir, applyToTarget: true },
+        tasks: [{ id: "bu1", title: "Bash unsafe", prompt: "echo nope" }],
+      });
+      assert.equal(invokedUnsafe, false, "Shell tool without workdir/cwd must never execute");
+      assert.equal(unsafeOut.completedCount, 1);
+
+      // 3. Direct helper tests: nested edits, repoDir in command, ../ in command, patch header escape
+      const nested = rewriteToolArgsForWorktree(
+        { edits: [{ filePath: "sub/a.txt", text: "x" }] },
+        repoDir,
+        path.join(os.tmpdir(), "wt-test"),
+      ) as { edits: Array<{ filePath: string }> };
+      assert.equal(
+        nested.edits[0].filePath,
+        path.resolve(path.join(os.tmpdir(), "wt-test"), "sub/a.txt"),
+      );
+      assert.throws(
+        () =>
+          rewriteToolArgsForWorktree(
+            { command: `cat "${path.join(repoDir, "shared.txt")}"` },
+            repoDir,
+            path.join(os.tmpdir(), "wt-test"),
+            { workingDirKey: "workdir", isShellTool: true },
+          ),
+        /references real repository path/i,
+      );
+      assert.throws(
+        () =>
+          rewriteToolArgsForWorktree(
+            { command: "cat ../secret.txt" },
+            repoDir,
+            path.join(os.tmpdir(), "wt-test"),
+            { workingDirKey: "workdir", isShellTool: true },
+          ),
+        /parent directory traversal/i,
+      );
+      assert.throws(
+        () =>
+          rewriteToolArgsForWorktree(
+            { patch: "--- a/../escape.txt\n+++ b/../escape.txt\n" },
+            repoDir,
+            path.join(os.tmpdir(), "wt-test"),
+            { workingDirKey: "workdir", isPatchTool: true },
+          ),
+        /parent directory traversal/i,
+      );
+      assert.throws(
+        () =>
+          rewriteToolArgsForWorktree(
+            { command: "ls" },
+            repoDir,
+            path.join(os.tmpdir(), "wt-test"),
+            { isShellTool: true },
+          ),
+        /missing a supported working directory parameter/i,
+      );
+    } finally {
+      bashServer.closeAllConnections?.();
+      await new Promise<void>((r) => bashServer.close(() => r()));
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("NB-runner-reset: setup error inside HeadlessExperimentRunner.run() never bricks isRunning", async () => {
+    const backend = await startMockBackend({ delayMs: 2 });
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: backend.baseUrl, autoLoad: false },
+      });
+      await assert.rejects(
+        runner.run({
+          experiment: undefined as unknown as Parameters<typeof runner.run>[0]["experiment"],
+          model: "model-alpha",
+          tasks: [{ id: "t1", title: "T1", prompt: "hi" }],
+        }),
+      );
+      const okOut = await runner.run({
+        experiment: { experimentId: "exp_after_setup_err", assignedTreatment: "flat_swarm" },
+        model: "model-alpha",
+        tasks: [{ id: "t2", title: "T2", prompt: "recovered" }],
+      });
+      assert.equal(okOut.completedCount, 1);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("NB-direct-deadline: direct CheepInfraClient with runState.deadlineAtMs cancels mid-flight", async () => {
+    const backend = await startMockBackend({ delayMs: 350 });
+    try {
+      const client = new CheepInfraClient(
+        resolveConfig({ baseUrl: backend.baseUrl, autoLoad: false, requestTimeoutMs: 5000 }),
+      );
+      const snap = createExperimentSnapshot({
+        experimentId: "exp_direct_deadline",
+        assignedTreatment: "flat_swarm",
+        deadlineMs: 80,
+      });
+      const runState = createExperimentRunState(snap);
+      const t0 = Date.now();
+      const res = await client.runParallelSwarm({
+        model: "model-alpha",
+        tasks: [{ id: "d1", title: "Slow", prompt: "wait" }],
+        runState,
+      });
+      const elapsed = Date.now() - t0;
+      assert.equal(res.results[0]?.status, "cancelled");
+      assert.ok(elapsed < 300, `Expected mid-flight cancel < 300ms, got ${elapsed}ms`);
     } finally {
       await backend.close();
     }

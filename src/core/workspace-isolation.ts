@@ -82,7 +82,92 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
+export const SHELL_TOOL_NAMES = new Set(["bash", "shell", "exec", "sh", "terminal"]);
+export const PATCH_TOOL_NAMES = new Set(["patch", "apply_patch"]);
+
 const PATH_ARG_KEYS = new Set(["path", "filePath", "file_path", "file", "target", "cwd", "workdir", "directory"]);
+const SHELL_CMD_KEYS = new Set(["command", "cmd", "script"]);
+const PATCH_TEXT_KEYS = new Set(["patch", "patchText", "patch_text", "diff", "content"]);
+
+export function detectWorkingDirParam(
+  parameters: Record<string, unknown> | undefined,
+): "workdir" | "cwd" | undefined {
+  if (!parameters || typeof parameters !== "object") return undefined;
+  const props = parameters.properties;
+  if (!props || typeof props !== "object" || Array.isArray(props)) return undefined;
+  const propMap = props as Record<string, unknown>;
+  if ("workdir" in propMap) return "workdir";
+  if ("cwd" in propMap) return "cwd";
+  return undefined;
+}
+
+function normalizeForComparison(p: string): string {
+  const unified = p.replace(/\\/g, "/").replace(/\/+$/, "");
+  return process.platform === "win32" ? unified.toLowerCase() : unified;
+}
+
+function assertShellCommandConfined(command: string, repoResolved: string, key: string): void {
+  const normalizedCmd = normalizeForComparison(command);
+  const normalizedRepo = normalizeForComparison(repoResolved);
+  if (normalizedRepo && normalizedCmd.includes(normalizedRepo)) {
+    throw new Error(
+      `Shell tool argument "${key}" references real repository path outside isolated worktree (fail-closed).`,
+    );
+  }
+  if (/(^|[\s"'=/\\;()&|])\.\.($|[\s"'/\\;()&|])/.test(command)) {
+    throw new Error(
+      `Shell tool argument "${key}" contains parent directory traversal ".." outside isolated worktree (fail-closed).`,
+    );
+  }
+}
+
+function assertPatchTextConfined(patchText: string, worktreeResolved: string, key: string): void {
+  const lines = patchText.split(/\r?\n/);
+  for (const rawLine of lines) {
+    let candidate: string | undefined;
+    if (rawLine.startsWith("--- ") || rawLine.startsWith("+++ ")) {
+      candidate = rawLine.slice(4).trim();
+      if (candidate === "/dev/null") continue;
+      if (candidate.startsWith("a/") || candidate.startsWith("b/")) {
+        candidate = candidate.slice(2);
+      }
+    } else if (
+      rawLine.startsWith("*** Update File:") ||
+      rawLine.startsWith("*** Add File:") ||
+      rawLine.startsWith("*** Delete File:")
+    ) {
+      const colonIdx = rawLine.indexOf(":");
+      candidate = rawLine.slice(colonIdx + 1).trim();
+    }
+    if (!candidate) continue;
+    candidate = candidate.replace(/^"(.*)"$/, "$1").split("\t")[0].trim();
+    if (!candidate || candidate === "/dev/null") continue;
+
+    if (path.isAbsolute(candidate) || /^[a-zA-Z]:[\\/]/.test(candidate)) {
+      const resolved = path.resolve(candidate);
+      const rel = path.relative(worktreeResolved, resolved);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) {
+        throw new Error(
+          `Patch tool argument "${key}" targets absolute path outside isolated worktree: ${candidate}`,
+        );
+      }
+    } else {
+      const segments = candidate.split(/[\\/]+/);
+      if (segments.includes("..")) {
+        throw new Error(
+          `Patch tool argument "${key}" contains parent directory traversal ".." outside isolated worktree: ${candidate}`,
+        );
+      }
+      const resolved = path.resolve(worktreeResolved, candidate);
+      const rel = path.relative(worktreeResolved, resolved);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) {
+        throw new Error(
+          `Patch tool argument "${key}" escapes isolated worktree: ${candidate}`,
+        );
+      }
+    }
+  }
+}
 
 function rewriteSinglePath(rawValue: string, repoResolved: string, worktreeResolved: string, key: string): string {
   const trimmed = rawValue.trim();
@@ -115,32 +200,98 @@ function rewriteSinglePath(rawValue: string, repoResolved: string, worktreeResol
   throw new Error(`Tool argument "${key}" targets path outside isolated worktree: ${rawValue}`);
 }
 
+function rewriteValueRecursive(
+  value: unknown,
+  repoResolved: string,
+  worktreeResolved: string,
+  opts: { isShellTool?: boolean; isPatchTool?: boolean },
+  isTopLevel: boolean,
+): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      rewriteValueRecursive(item, repoResolved, worktreeResolved, opts, false),
+    );
+  }
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+  const src = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (PATH_ARG_KEYS.has(k) && typeof v === "string") {
+      out[k] = rewriteSinglePath(v, repoResolved, worktreeResolved, k);
+    } else if (opts.isShellTool && isTopLevel && SHELL_CMD_KEYS.has(k) && typeof v === "string") {
+      assertShellCommandConfined(v, repoResolved, k);
+      out[k] = v;
+    } else if (opts.isPatchTool && PATCH_TEXT_KEYS.has(k) && typeof v === "string") {
+      assertPatchTextConfined(v, worktreeResolved, k);
+      out[k] = v;
+    } else if (v && typeof v === "object") {
+      out[k] = rewriteValueRecursive(v, repoResolved, worktreeResolved, opts, false);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export interface RewriteToolArgsOptions {
+  /** Schema-declared working-directory parameter (`workdir` or `cwd`) to inject. */
+  workingDirKey?: "workdir" | "cwd";
+  /** Deprecated alias for `workingDirKey: "cwd"`. */
+  injectCwd?: boolean;
+  isShellTool?: boolean;
+  isPatchTool?: boolean;
+}
+
 /**
- * Rewrites file/directory path fields inside a worker's tool call arguments so
- * host tools operate strictly inside the worker's detached git worktree.
- * Throws if a path attempts to escape the worktree or target `repoDir` directly.
+ * Recursively rewrites file/directory path fields inside a worker's tool call
+ * arguments so host tools operate strictly inside the worker's detached git
+ * worktree. Fails closed on escapes, unsupported shell working-dir schemas,
+ * shell commands referencing `repoDir` or `..`, and escaping patch headers.
  */
 export function rewriteToolArgsForWorktree(
   args: unknown,
   repoDir: string,
   worktreePath: string,
-  opts?: { injectCwd?: boolean },
+  opts?: RewriteToolArgsOptions,
 ): unknown {
   const repoResolved = path.resolve(repoDir);
   const worktreeResolved = path.resolve(worktreePath);
+  const resolvedOpts = opts ?? {};
+  const workingDirKey = resolvedOpts.workingDirKey ?? (resolvedOpts.injectCwd ? "cwd" : undefined);
+
+  if (resolvedOpts.isShellTool && !workingDirKey) {
+    throw new Error(
+      "Shell tool is missing a supported working directory parameter (workdir/cwd) under worktree isolation (fail-closed).",
+    );
+  }
+
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     return args;
   }
-  const src = args as Record<string, unknown>;
-  const out: Record<string, unknown> = { ...src };
-  for (const [k, v] of Object.entries(src)) {
-    if (PATH_ARG_KEYS.has(k) && typeof v === "string") {
-      out[k] = rewriteSinglePath(v, repoResolved, worktreeResolved, k);
+
+  const out = rewriteValueRecursive(
+    args,
+    repoResolved,
+    worktreeResolved,
+    resolvedOpts,
+    true,
+  ) as Record<string, unknown>;
+
+  if (workingDirKey) {
+    if (typeof out[workingDirKey] !== "string") {
+      out[workingDirKey] = worktreeResolved;
+    } else {
+      out[workingDirKey] = rewriteSinglePath(
+        out[workingDirKey] as string,
+        repoResolved,
+        worktreeResolved,
+        workingDirKey,
+      );
     }
   }
-  if (opts?.injectCwd && typeof out.cwd !== "string" && typeof out.workdir !== "string") {
-    out.cwd = worktreeResolved;
-  }
+
   return out;
 }
 
