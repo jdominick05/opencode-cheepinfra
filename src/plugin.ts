@@ -15,6 +15,7 @@ import {
   computeHierarchicalCacheKey,
   computePrefixFingerprint,
   formatUsd,
+  linkAbortSignals,
   partitionSystemParts,
   resolveConfig,
   runIndependentVerification,
@@ -754,6 +755,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         for (const [tok, entry] of activePrimaryTokens.entries()) {
           if (entry.expiresAtMs <= now) {
             activePrimaryTokens.delete(tok);
+            const expiredLease = activeLeasesByToken.get(tok);
+            if (expiredLease) {
+              activeLeasesByToken.delete(tok);
+              expiredLease.release("timeout");
+            }
+            topology.endRequest(entry.sessionId, tok);
           }
         }
       };
@@ -1361,6 +1368,9 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             let acquiredLease: ConcurrencyLease | undefined;
             if (isPrimary) {
               const topoForLease = topology.getSessionContext(sessionId, { projectId });
+              if (topoForLease.depth >= 1 && telemetry.hasFrontierUsage()) {
+                telemetry.recordFrontierChildDelegation();
+              }
               try {
                 acquiredLease = await client.getConcurrencyBudget().acquire({
                   role: topoForLease.role,
@@ -1668,9 +1678,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
 
             const startMs =
               (input.request ? requestStartTimes.get(input.request) : undefined) ?? Date.now();
+            const activeLease =
+              trackedLease ?? (endToken ? activeLeasesByToken.get(endToken) : undefined);
+            activeLease?.touch();
             const originalResponse = input.response;
             const tappedResponse = tapResponseStream(originalResponse, {
               startMs,
+              onChunk: () => {
+                activeLease?.touch();
+              },
               onComplete: ({ ttftMs, usage, hasUsage, cheepinfra }) => {
                 endInflightOnce();
                 if (cheepinfra) {
@@ -1853,16 +1869,28 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             execute: async (rawInput, toolCtx) => {
               const parsed = parseSwarmInput(rawInput, config.requireVerification);
               const sessionId = String(toolCtx.sessionID);
-              await ensureSessionRegistered(sessionId);
+              if (!topology.hasSession(sessionId)) {
+                await ensureSessionRegistered(sessionId);
+              }
 
-              const limitCheck = topology.checkHierarchyLimits(sessionId, parsed.tasks.length, {
-                maxHierarchyDepth: config.maxHierarchyDepth,
-                maxHierarchyTasks: config.maxHierarchyTasks,
-              });
+              const limitCheck = topology.checkAndReserveHierarchyTasks(
+                sessionId,
+                parsed.tasks.length,
+                {
+                  maxHierarchyDepth: config.maxHierarchyDepth,
+                  maxHierarchyTasks: config.maxHierarchyTasks,
+                },
+              );
               if (!limitCheck.allowed) {
                 throw new Error(limitCheck.reason ?? "cheepinfra hierarchy limit exceeded.");
               }
 
+              let dispatched = false;
+              const reservedTasks = limitCheck.requestedTasks;
+              const runTreatment =
+                limitCheck.spawnDepth >= 2 ? "hierarchical_delegation" : "flat_swarm";
+
+              try {
               let models = client.getCachedModels();
               if (models.length === 0) {
                 models = await client.discoverModels({ signal: toolCtx.signal }).catch(() => []);
@@ -1931,24 +1959,31 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                       : "";
                   return id === "bash" || id === "shell" || name === "bash" || name === "shell";
                 });
+                const readExitCode = (obj: Record<string, unknown> | undefined): number | undefined => {
+                  if (!obj) return undefined;
+                  for (const key of ["exitCode", "exit_code", "code", "status", "exit"]) {
+                    const val = obj[key];
+                    if (typeof val === "number" && Number.isFinite(val)) {
+                      return Math.floor(val);
+                    }
+                  }
+                  return undefined;
+                };
                 const parseCommandResult = (rawOut: unknown): VerificationCommandResult => {
                   if (rawOut && typeof rawOut === "object" && !Array.isArray(rawOut)) {
                     const rec = rawOut as Record<string, unknown>;
                     const metaRec =
-                      rec.metadata && typeof rec.metadata === "object"
+                      rec.metadata && typeof rec.metadata === "object" && !Array.isArray(rec.metadata)
                         ? (rec.metadata as Record<string, unknown>)
                         : undefined;
-                    const exitCode =
-                      typeof rec.exitCode === "number" && Number.isFinite(rec.exitCode)
-                        ? Math.floor(rec.exitCode)
-                        : typeof rec.exit_code === "number" && Number.isFinite(rec.exit_code)
-                          ? Math.floor(rec.exit_code)
-                          : typeof rec.code === "number" && Number.isFinite(rec.code)
-                            ? Math.floor(rec.code)
-                            : typeof metaRec?.exit === "number" && Number.isFinite(metaRec.exit)
-                              ? Math.floor(metaRec.exit)
-                              : undefined;
                     const summaryText = formatRegisteredToolResult(rawOut).slice(0, 400).trim();
+                    if (rec.isError === true || rec.error || metaRec?.error) {
+                      return {
+                        passed: false,
+                        summary: summaryText || String(rec.error ?? metaRec?.error ?? "command failed"),
+                      };
+                    }
+                    const exitCode = readExitCode(rec) ?? readExitCode(metaRec);
                     if (exitCode !== undefined) {
                       return {
                         passed: exitCode === 0,
@@ -1956,16 +1991,32 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                         summary: summaryText || (exitCode === 0 ? "exited 0" : `exited ${exitCode}`),
                       };
                     }
-                    if (rec.isError === true || rec.error) {
+                    if (typeof rec.passed === "boolean") {
                       return {
-                        passed: false,
-                        summary: summaryText || String(rec.error ?? "command failed"),
+                        passed: rec.passed,
+                        summary: summaryText || (rec.passed ? "passed" : "failed"),
                       };
                     }
-                    return { passed: true, summary: summaryText || "command completed" };
+                    if (typeof rec.ok === "boolean") {
+                      return {
+                        passed: rec.ok,
+                        summary: summaryText || (rec.ok ? "ok" : "failed"),
+                      };
+                    }
+                    return {
+                      passed: false,
+                      summary: summaryText
+                        ? `Missing explicit exit code or pass status (fail-closed): ${summaryText}`
+                        : "Command output lacked an explicit exit code or pass status (fail-closed).",
+                    };
                   }
                   const summaryText = formatRegisteredToolResult(rawOut).slice(0, 400).trim();
-                  return { passed: true, summary: summaryText || "command completed" };
+                  return {
+                    passed: false,
+                    summary: summaryText
+                      ? `Unstructured command output without exit code (fail-closed): ${summaryText}`
+                      : "Command returned no exit code or structured pass status (fail-closed).",
+                  };
                 };
 
                 const report = await runIndependentVerification({
@@ -1982,23 +2033,61 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   toolTimeoutMs: parsed.toolTimeoutMs,
                   signal: toolCtx.signal,
                   executeCommand: shellTool
-                    ? async (command, { signal }) => {
-                        let execOut: unknown;
-                        if (typeof toolCtx.tool?.call === "function") {
-                          const invoked: unknown = toolCtx.tool.call(shellTool.id, { command });
-                          execOut = Effect.isEffect(invoked)
-                            ? await Effect.runPromise(
-                                invoked as Effect.Effect<unknown, unknown>,
-                                signal ? { signal } : undefined,
-                              )
-                            : await Promise.resolve(invoked);
-                        } else {
-                          execOut = await shellTool.execute(
-                            { command } as Parameters<typeof shellTool.execute>[0],
-                            { ...toolCtx, ...(signal ? { signal } : {}) },
-                          );
+                    ? async (command, { signal, timeoutMs }) => {
+                        const effectiveTimeoutMs = Math.max(10, Math.floor(timeoutMs));
+                        const timeoutMsg = `Verification command timed out after ${effectiveTimeoutMs}ms`;
+                        const { signal: linkedSignal, cleanup, didTimeout } = linkAbortSignals(
+                          signal,
+                          effectiveTimeoutMs,
+                          timeoutMsg,
+                        );
+                        try {
+                          const execOut = await new Promise<unknown>((resolve, reject) => {
+                            const onAbort = () => {
+                              reject(
+                                didTimeout()
+                                  ? new DOMException(timeoutMsg, "TimeoutError")
+                                  : new DOMException("Aborted", "AbortError"),
+                              );
+                            };
+                            if (linkedSignal.aborted) {
+                              onAbort();
+                              return;
+                            }
+                            linkedSignal.addEventListener("abort", onAbort, { once: true });
+                            Promise.resolve()
+                              .then(() => {
+                                if (typeof toolCtx.tool?.call === "function") {
+                                  const invoked: unknown = toolCtx.tool.call(shellTool.id, {
+                                    command,
+                                  });
+                                  return Effect.isEffect(invoked)
+                                    ? Effect.runPromise(
+                                        invoked as Effect.Effect<unknown, unknown>,
+                                        { signal: linkedSignal },
+                                      )
+                                    : Promise.resolve(invoked);
+                                }
+                                return shellTool.execute(
+                                  { command } as Parameters<typeof shellTool.execute>[0],
+                                  { ...toolCtx, signal: linkedSignal },
+                                );
+                              })
+                              .then(
+                                (val) => {
+                                  linkedSignal.removeEventListener("abort", onAbort);
+                                  resolve(val);
+                                },
+                                (err) => {
+                                  linkedSignal.removeEventListener("abort", onAbort);
+                                  reject(err);
+                                },
+                              );
+                          });
+                          return parseCommandResult(execOut);
+                        } finally {
+                          cleanup();
                         }
-                        return parseCommandResult(execOut);
                       }
                     : undefined,
                 });
@@ -2071,8 +2160,11 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   );
                 }
 
-                topology.reserveHierarchyTasks(sessionId, parsed.tasks.length);
+                dispatched = true;
                 telemetry.recordHierarchyDepth(limitCheck.spawnDepth);
+                if (limitCheck.currentDepth >= 1 && telemetry.hasFrontierUsage()) {
+                  telemetry.recordFrontierChildDelegation();
+                }
 
                 const waveResult = await client.runSwarmWaves({
                   model: targetModel,
@@ -2157,7 +2249,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 if (verification) {
                   waveResult.verification = verification;
                 }
-                waveResult.topologyTreatment = telemetry.getTopologyTreatment();
+                waveResult.topologyTreatment = runTreatment;
                 emitTelemetryUpdate(true);
 
                 return {
@@ -2214,8 +2306,11 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 };
               }
 
-              topology.reserveHierarchyTasks(sessionId, parsed.tasks.length);
+              dispatched = true;
               telemetry.recordHierarchyDepth(limitCheck.spawnDepth);
+              if (limitCheck.currentDepth >= 1 && telemetry.hasFrontierUsage()) {
+                telemetry.recordFrontierChildDelegation();
+              }
 
               const result = await client.runParallelSwarm({
                 model: targetModel,
@@ -2261,7 +2356,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               if (verification) {
                 result.verification = verification;
               }
-              result.topologyTreatment = telemetry.getTopologyTreatment();
+              result.topologyTreatment = runTreatment;
               emitTelemetryUpdate(true);
 
               return {
@@ -2310,6 +2405,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   ...(result.verification ? { verification: result.verification } : {}),
                 },
               };
+              } catch (err) {
+                if (!dispatched) {
+                  topology.releaseHierarchyTasks(sessionId, reservedTasks);
+                }
+                throw err;
+              }
             },
           });
 

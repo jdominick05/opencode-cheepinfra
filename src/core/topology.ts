@@ -516,6 +516,39 @@ export class SwarmTopologyTracker {
     return rootState.totalDelegatedTasks;
   }
 
+  /**
+   * Atomically checks depth & cumulative per-root task limits and reserves the
+   * requested task count in a single synchronous step when allowed. Never
+   * consumes budget when rejected.
+   */
+  checkAndReserveHierarchyTasks(
+    sessionId: string,
+    requestedTasks: number,
+    limits: { maxHierarchyDepth: number; maxHierarchyTasks: number },
+  ): HierarchyLimitCheckResult {
+    const check = this.checkHierarchyLimits(sessionId, requestedTasks, limits);
+    if (!check.allowed) {
+      return check;
+    }
+    this.reserveHierarchyTasks(sessionId, check.requestedTasks);
+    return check;
+  }
+
+  /**
+   * Releases previously reserved hierarchy tasks when pre-dispatch validation
+   * fails before any worker request is launched.
+   */
+  releaseHierarchyTasks(sessionId: string, count: number): number {
+    const id = sessionId.trim();
+    if (!id) return 0;
+    const rootSessionId = this.resolveRootSessionId(id);
+    const rootState = this.roots.get(rootSessionId);
+    if (!rootState) return 0;
+    const sub = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0));
+    rootState.totalDelegatedTasks = Math.max(0, rootState.totalDelegatedTasks - sub);
+    return rootState.totalDelegatedTasks;
+  }
+
   setSessionSharedContext(sessionId: string, sharedContext: string): void {
     const id = sessionId.trim();
     if (!id) return;

@@ -367,6 +367,7 @@ export function tapResponseStream(
   response: Response,
   opts: {
     startMs?: number;
+    onChunk?: () => void;
     onComplete: (result: ResponseTapResult) => void;
   },
 ): Response {
@@ -430,6 +431,11 @@ export function tapResponseStream(
           }
           // Enqueue immediately before inspection so zero buffering is introduced.
           controller.enqueue(value);
+          try {
+            opts.onChunk?.();
+          } catch {
+            // Chunk callbacks must never disrupt response streaming.
+          }
           try {
             inspector.feed(value, handleEvent);
           } catch {
@@ -506,6 +512,11 @@ export function tapResponseStream(
           return;
         }
         controller.enqueue(value);
+        try {
+          opts.onChunk?.();
+        } catch {
+          // Chunk callbacks must never disrupt response streaming.
+        }
         if (!overflowed) {
           if (totalBytes + value.byteLength <= MAX_JSON_INSPECT_BYTES) {
             chunks.push(value);

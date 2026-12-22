@@ -8,7 +8,7 @@ import type {
 } from "./types.js";
 
 const ESCALATION_FENCE_RE = /```cheepinfra-escalation\s*\r?\n([\s\S]*?)```/i;
-const VERIFICATION_FENCE_RE = /```cheepinfra-verification\s*\r?\n([\s\S]*?)```/i;
+const VERIFICATION_FENCE_GLOBAL_RE = /```cheepinfra-verification\s*\r?\n([\s\S]*?)```/gi;
 const JSON_FENCE_RE = /```json\s*\r?\n([\s\S]*?)```/gi;
 
 function asRecord(val: unknown): Record<string, unknown> | undefined {
@@ -199,8 +199,12 @@ function parseVerdictObject(
 }
 
 /**
- * Parses an independent verifier verdict block. Fail-closed: if the output is
- * malformed or lacks an explicit passing verdict, returns `{ passed: false }`.
+ * Parses an independent verifier verdict block. Fail-closed: only accepts an
+ * explicit ```` ```cheepinfra-verification ```` fenced block (taking the last
+ * matching block when quoted text precedes it) or a pure JSON-only response
+ * whose entire trimmed body parses as a verdict object. Generic ```` ```json ````
+ * blocks embedded inside prose are rejected so quoted worker output cannot
+ * spoof a passing verdict.
  */
 export function parseVerifierVerdict(text: string): {
   passed: boolean;
@@ -214,12 +218,21 @@ export function parseVerifierVerdict(text: string): {
     };
   }
 
-  const dedicatedMatch = text.match(VERIFICATION_FENCE_RE);
-  if (dedicatedMatch?.[1]) {
+  VERIFICATION_FENCE_GLOBAL_RE.lastIndex = 0;
+  let lastDedicated: string | undefined;
+  let match: RegExpExecArray | null;
+  while ((match = VERIFICATION_FENCE_GLOBAL_RE.exec(text)) !== null) {
+    lastDedicated = match[1];
+  }
+  if (lastDedicated !== undefined) {
     try {
-      const parsed = JSON.parse(dedicatedMatch[1].trim());
+      const parsed = JSON.parse(lastDedicated.trim());
       const verdict = parseVerdictObject(parsed);
       if (verdict) return verdict;
+      return {
+        passed: false,
+        summary: "cheepinfra-verification block lacked an explicit passed boolean or verdict (fail-closed).",
+      };
     } catch {
       return {
         passed: false,
@@ -228,17 +241,14 @@ export function parseVerifierVerdict(text: string): {
     }
   }
 
-  JSON_FENCE_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = JSON_FENCE_RE.exec(text)) !== null) {
-    const raw = match[1]?.trim();
-    if (!raw) continue;
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
     try {
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(trimmed);
       const verdict = parseVerdictObject(parsed);
       if (verdict) return verdict;
     } catch {
-      // Continue searching other JSON blocks.
+      // Fall through to fail-closed rejection below.
     }
   }
 

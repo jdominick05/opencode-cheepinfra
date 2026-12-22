@@ -30,6 +30,8 @@ export interface ConcurrencyLease {
   readonly acquiredAtMs: number;
   readonly waitedMs: number;
   readonly released: boolean;
+  /** Resets the inactivity safety watchdog timer while the lease remains active. */
+  touch(nextTimeoutMs?: number): void;
   release(reason?: ConcurrencyReleaseReason): void;
 }
 
@@ -126,9 +128,21 @@ export class GlobalConcurrencyBudget {
   private maxWaitMs = 0;
   private seqCounter = 0;
   private readonly waiters: WaiterEntry[] = [];
+  private readonly activeLeaseTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(maxActiveSequences: number = 8) {
     this.maxActive = Math.max(1, Math.floor(Number.isFinite(maxActiveSequences) ? maxActiveSequences : 8));
+  }
+
+  private syncLeaseTimerRefs(): void {
+    const hasWaiters = this.waiters.length > 0;
+    for (const timer of this.activeLeaseTimers) {
+      if (hasWaiters) {
+        timer.ref?.();
+      } else {
+        timer.unref?.();
+      }
+    }
   }
 
   getMaxActiveSequences(): number {
@@ -151,24 +165,47 @@ export class GlobalConcurrencyBudget {
 
     let released = false;
     let safetyTimer: ReturnType<typeof setTimeout> | undefined;
+    const defaultTimeoutMs =
+      typeof leaseTimeoutMs === "number" && Number.isFinite(leaseTimeoutMs) && leaseTimeoutMs > 0
+        ? Math.max(1, Math.floor(leaseTimeoutMs))
+        : undefined;
+
+    const clearSafetyTimer = (): void => {
+      if (safetyTimer !== undefined) {
+        clearTimeout(safetyTimer);
+        this.activeLeaseTimers.delete(safetyTimer);
+        safetyTimer = undefined;
+      }
+    };
 
     const release = (_reason?: ConcurrencyReleaseReason): void => {
       if (released) return;
       released = true;
-      if (safetyTimer !== undefined) {
-        clearTimeout(safetyTimer);
-        safetyTimer = undefined;
-      }
+      clearSafetyTimer();
       this.currentActive = Math.max(0, this.currentActive - 1);
       this.drainWaiters(true);
     };
 
-    if (typeof leaseTimeoutMs === "number" && Number.isFinite(leaseTimeoutMs) && leaseTimeoutMs > 0) {
+    const armSafetyTimer = (nextTimeoutMs?: number): void => {
+      if (released) return;
+      const ms =
+        typeof nextTimeoutMs === "number" && Number.isFinite(nextTimeoutMs) && nextTimeoutMs > 0
+          ? Math.max(1, Math.floor(nextTimeoutMs))
+          : defaultTimeoutMs;
+      clearSafetyTimer();
+      if (ms === undefined) return;
       safetyTimer = setTimeout(() => {
         release("timeout");
-      }, Math.max(1, Math.floor(leaseTimeoutMs)));
-      safetyTimer.unref?.();
-    }
+      }, ms);
+      this.activeLeaseTimers.add(safetyTimer);
+      if (this.waiters.length > 0) {
+        safetyTimer.ref?.();
+      } else {
+        safetyTimer.unref?.();
+      }
+    };
+
+    armSafetyTimer(defaultTimeoutMs);
 
     return {
       priority,
@@ -176,6 +213,9 @@ export class GlobalConcurrencyBudget {
       waitedMs,
       get released() {
         return released;
+      },
+      touch(nextTimeoutMs?: number) {
+        armSafetyTimer(nextTimeoutMs);
       },
       release,
     };
@@ -194,6 +234,7 @@ export class GlobalConcurrencyBudget {
       }
     }
     this.waiters.splice(insertIdx, 0, entry);
+    this.syncLeaseTimerRefs();
   }
 
   private drainWaiters(fromRelease: boolean): void {
@@ -217,6 +258,7 @@ export class GlobalConcurrencyBudget {
       }
       waiter.resolve(this.createLease(waiter.priority, waitedMs, waiter.leaseTimeoutMs));
     }
+    this.syncLeaseTimerRefs();
   }
 
   acquire(opts?: ConcurrencyAcquireOptions): Promise<ConcurrencyLease> {
@@ -247,6 +289,7 @@ export class GlobalConcurrencyBudget {
             this.waiters.splice(idx, 1);
           }
           opts.signal?.removeEventListener("abort", onAbort);
+          this.syncLeaseTimerRefs();
           reject(createAbortError(opts.signal));
         };
         entry.onAbort = onAbort;

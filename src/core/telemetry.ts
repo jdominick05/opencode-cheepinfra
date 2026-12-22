@@ -142,6 +142,7 @@ export class TelemetryTracker {
   private frontierPromptTokens = 0;
   private frontierCachedPromptTokens = 0;
   private frontierCompletionTokens = 0;
+  private hasFrontierChildDelegation = false;
   private lastEffectivePromptTokPerSec: number | null = null;
   private peakEffectivePromptTokPerSec: number | null = null;
   private lastFirstWaveCacheHitPct: number | null = null;
@@ -256,18 +257,20 @@ export class TelemetryTracker {
     this.lastUpdatedAt = new Date().toISOString();
   }
 
+  recordFrontierChildDelegation(): void {
+    this.hasFrontierChildDelegation = true;
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
+  hasFrontierUsage(): boolean {
+    return this.frontierRequests > 0;
+  }
+
   getTopologyTreatment(): TopologyTreatment {
-    if (
-      this.maxHierarchyDepthObserved >= 2 ||
-      (this.frontierRequests > 0 && (this.totalRequests > 0 || this.swarmRuns > 0))
-    ) {
+    if (this.maxHierarchyDepthObserved >= 2 || this.hasFrontierChildDelegation) {
       return "hierarchical_delegation";
     }
-    if (
-      this.swarmRuns > 0 ||
-      this.actualSimultaneousPeak >= 2 ||
-      this.requestedConcurrencyPeak >= 2
-    ) {
+    if (this.swarmRuns > 0 || this.maxHierarchyDepthObserved >= 1) {
       return "flat_swarm";
     }
     return "single_agent";

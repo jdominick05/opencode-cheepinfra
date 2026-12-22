@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { Effect, Schema } from "effect";
 import { Model, Provider, type Plugin } from "@opencode/plugin";
 import { runCli } from "../cli.js";
+import { GlobalConcurrencyBudget, tapResponseStream } from "../core/index.js";
 import { buildProviderModels, createCheepInfraPlugin, mapRequestKindToPhase } from "../plugin.js";
 
 interface CapturedRequest {
@@ -2289,6 +2290,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
           makeToolCtx("ses_root"),
         );
         assert.equal(rootRes.metadata.hierarchyDepth, 1);
+        assert.equal(rootRes.metadata.topologyTreatment, "flat_swarm");
         assert.equal(rootRes.metadata.inheritedSharedContext, false);
         const rootCacheKey = reqLog[0].body.prompt_cache_key;
 
@@ -2303,6 +2305,7 @@ describe("opencode-cheepinfra plugin & cli", () => {
           makeToolCtx("ses_child"),
         );
         assert.equal(childRes.metadata.hierarchyDepth, 2);
+        assert.equal(childRes.metadata.topologyTreatment, "hierarchical_delegation");
         assert.equal(childRes.metadata.inheritedSharedContext, true);
         assert.equal(childRes.metadata.verification?.status, "accepted");
         assert.equal(childRes.metadata.verification?.passed, true);
@@ -2411,6 +2414,279 @@ describe("opencode-cheepinfra plugin & cli", () => {
         assert.match(synthetics[0].text, /global budget:/);
         assert.match(synthetics[0].text, /frontier vs delegated:/);
         assert.match(synthetics[0].text, /verification:\*\* 1\/1 accepted \(100%\)/);
+      } finally {
+        await (cleanup as () => Promise<void>)();
+      }
+    } finally {
+      customServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => customServer.close(() => resolve()));
+    }
+  });
+
+  it("enforces fail-closed verification commands, command timeouts, atomic task reservation, treatment separation, and stream chunk lease touch", async () => {
+    const customServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (req.method === "GET" && url.pathname === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "reg-model",
+                cheepinfra: {
+                  status: "ready",
+                  swarm: { max_parallel_agents: 8, optimal_batch_sizes: [1, 4, 8] },
+                  prefix_cache: { supports_single_flight: true },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
+        const role = req.headers["x-cheepinfra-role"];
+        const reply =
+          role === "verifier"
+            ? '```cheepinfra-verification\n{"passed":true,"summary":"Verifier says ok"}\n```'
+            : "worker-done";
+        // Slight delay so concurrent sibling calls overlap cleanly.
+        await new Promise((r) => setTimeout(r, 25));
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            usage: { prompt_tokens: 100, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 50 } },
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(204).end();
+    });
+
+    await new Promise<void>((resolve) => customServer.listen(0, "127.0.0.1", resolve));
+    const customUrl = `http://127.0.0.1:${(customServer.address() as AddressInfo).port}/v1`;
+
+    try {
+      const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void; opts?: { providerID?: string } }>>();
+      const tools = new Map<string, any>();
+      const commands = new Map<string, any>();
+      const synthetics: any[] = [];
+      let shellMode: "ambiguous_obj" | "bare_string" | "hang" = "ambiguous_obj";
+
+      const mockCtx = {
+        location: { project: { id: "proj_reg" } },
+        options: { baseUrl: customUrl, maxHierarchyDepth: 2, maxHierarchyTasks: 3 },
+        provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID }),
+          hook: async (name: string, cb: any, opts?: { providerID?: string }) => {
+            const list = hooks.get(name) ?? [];
+            list.push({ cb, opts });
+            hooks.set(name, list);
+            return { dispose: async () => {} };
+          },
+          synthetic: async (payload: any) => {
+            synthetics.push(payload);
+          },
+        },
+        tool: {
+          list: async () => [
+            {
+              id: "bash",
+              name: "bash",
+              description: "Shell",
+              input: Schema.Struct({ command: Schema.String }),
+              execute: async () => ({ content: "unused" }),
+            },
+          ],
+          transform: async (cb: any) => {
+            cb({ add: (spec: any) => tools.set(spec.name, spec) });
+            return { dispose: async () => {} };
+          },
+          hook: async () => ({ dispose: async () => {} }),
+        },
+        command: {
+          transform: async (cb: any) => {
+            cb({ add: (spec: any) => commands.set(spec.name, spec) });
+            return { dispose: async () => {} };
+          },
+        },
+        event: {
+          subscribe: () => ({
+            [Symbol.asyncIterator]: () => ({
+              next: async () => ({ value: undefined, done: true }),
+              return: async () => ({ value: undefined, done: true }),
+            }),
+          }),
+        },
+      } as unknown as Plugin.Context;
+
+      const plugin = createCheepInfraPlugin({
+        baseUrl: customUrl,
+        maxHierarchyDepth: 2,
+        maxHierarchyTasks: 3,
+      });
+      const cleanup = await plugin.setup(mockCtx);
+      try {
+        // 1. Plain root-level provider alternation stays single_agent
+        const frontierResHook = hooks.get("http.response")?.find((h) => !h.opts?.providerID);
+        const cheepResHook = hooks.get("http.response")?.find((h) => h.opts?.providerID === "cheepinfra");
+        assert.ok(frontierResHook && cheepResHook);
+        const fIn = {
+          sessionID: "ses_alt",
+          model: { providerID: "anthropic", id: "claude" },
+          response: new Response(JSON.stringify({ usage: { input_tokens: 500, output_tokens: 50 } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        };
+        await frontierResHook.cb(fIn);
+        await fIn.response.text();
+        const cIn = {
+          sessionID: "ses_alt",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "reg-model" },
+          response: new Response(
+            JSON.stringify({ choices: [{ message: { content: "hi" } }], usage: { prompt_tokens: 100, completion_tokens: 10 } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        };
+        await cheepResHook.cb(cIn);
+        await cIn.response.text();
+        await commands.get("cheepinfra-status").execute({
+          sessionID: "ses_alt",
+          prompt: {},
+          delivery: "queue",
+        });
+        assert.match(synthetics[0].text, /topology treatment:\*\* `single_agent`/);
+
+        const swarmTool = tools.get("cheepinfra_swarm");
+        const makeToolCtx = (sessionID: string) => ({
+          sessionID,
+          signal: new AbortController().signal,
+          progress: async () => {},
+          tool: {
+            call: () => {
+              if (shellMode === "ambiguous_obj") {
+                return Effect.succeed({ content: "1 test failed" });
+              }
+              if (shellMode === "bare_string") {
+                return Effect.succeed("ok");
+              }
+              return new Promise(() => {
+                // intentionally hangs until timeout
+              });
+            },
+          },
+        });
+
+        // 2. Fail-closed command results: ambiguous object & bare string MUST reject even if verifier passes
+        shellMode = "ambiguous_obj";
+        const ambigRes = await swarmTool.execute(
+          {
+            tasks: [{ id: "t1", title: "T1", prompt: "go" }],
+            require_verification: true,
+            verification_commands: ["npm test"],
+          },
+          makeToolCtx("ses_alt"),
+        );
+        assert.equal(ambigRes.metadata.verification.status, "rejected");
+        assert.equal(ambigRes.metadata.verification.passed, false);
+        assert.equal(ambigRes.metadata.topologyTreatment, "flat_swarm");
+
+        shellMode = "bare_string";
+        const strRes = await swarmTool.execute(
+          {
+            tasks: [{ id: "t2", title: "T2", prompt: "go" }],
+            require_verification: true,
+            verification_commands: ["echo ok"],
+          },
+          makeToolCtx("ses_alt"),
+        );
+        assert.equal(strRes.metadata.verification.status, "rejected");
+        assert.equal(strRes.metadata.verification.passed, false);
+
+        // 3. Hanging verification command times out cleanly via tool_timeout_ms and fails closed
+        shellMode = "hang";
+        const hangStart = Date.now();
+        const hangRes = await swarmTool.execute(
+          {
+            tasks: [{ id: "t3", title: "T3", prompt: "go" }],
+            tool_timeout_ms: 100,
+            require_verification: true,
+            verification_commands: ["sleep 999"],
+          },
+          makeToolCtx("ses_alt"),
+        );
+        assert.equal(hangRes.metadata.verification.status, "rejected");
+        assert.equal(hangRes.metadata.verification.passed, false);
+        assert.match(hangRes.metadata.verification.checks[0].summary, /timed out/i);
+        assert.ok(Date.now() - hangStart < 2000, "Expected bounded timeout termination");
+
+        // 4. Atomic task budget enforcement: two parallel calls of 2 tasks each with cap=3 -> exactly 1 succeeds, 1 rejects
+        const settled = await Promise.allSettled([
+          swarmTool.execute(
+            { tasks: [{ title: "A1", prompt: "a1" }, { title: "A2", prompt: "a2" }] },
+            makeToolCtx("ses_atomic"),
+          ),
+          swarmTool.execute(
+            { tasks: [{ title: "B1", prompt: "b1" }, { title: "B2", prompt: "b2" }] },
+            makeToolCtx("ses_atomic"),
+          ),
+        ]);
+        const fulfilled = settled.filter((s) => s.status === "fulfilled");
+        const rejected = settled.filter((s) => s.status === "rejected");
+        assert.equal(fulfilled.length, 1, "Expected exactly one concurrent swarm call to succeed");
+        assert.equal(rejected.length, 1, "Expected exactly one concurrent swarm call to reject");
+        assert.match(String((rejected[0] as PromiseRejectedResult).reason), /task budget exceeded/i);
+
+        // 5. tapResponseStream onChunk fires per chunk and keeps leased slot alive past inactivity timeout
+        const budget = new GlobalConcurrencyBudget(1);
+        const heldLease = await budget.acquire({ role: "worker", leaseTimeoutMs: 45 });
+        let waiterWoke = false;
+        const waiterPromise = budget.acquire({ role: "worker" }).then((l) => {
+          waiterWoke = true;
+          return l;
+        });
+        const enc = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            for (let i = 0; i < 4; i += 1) {
+              await new Promise((r) => setTimeout(r, 20));
+              controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "x" } }] })}\n\n`));
+            }
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        let chunksSeen = 0;
+        const tapped = tapResponseStream(
+          new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+          {
+            onChunk: () => {
+              chunksSeen += 1;
+              heldLease.touch();
+              assert.equal(waiterWoke, false, "Waiter must stay blocked while stream emits chunks");
+            },
+            onComplete: () => {
+              heldLease.release("completed");
+            },
+          },
+        );
+        await tapped.text();
+        assert.ok(chunksSeen >= 4);
+        const woken = await waiterPromise;
+        assert.equal(waiterWoke, true);
+        woken.release("completed");
       } finally {
         await (cleanup as () => Promise<void>)();
       }

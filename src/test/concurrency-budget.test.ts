@@ -131,7 +131,7 @@ describe("GlobalConcurrencyBudget", () => {
     assert.equal(budget.snapshot().totalAcquires, 0);
   });
 
-  it("auto-releases leaked leases via unref'd safety timeout and wakes waiters", async () => {
+  it("auto-releases leaked leases via safety timeout and keeps event loop alive while waiters queue", async () => {
     const budget = new GlobalConcurrencyBudget(1);
     const leaked = await budget.acquire({ role: "worker", leaseTimeoutMs: 25 });
     let woke = false;
@@ -143,6 +143,30 @@ describe("GlobalConcurrencyBudget", () => {
     const next = await waiterPromise;
     assert.equal(woke, true);
     assert.equal(leaked.released, true);
+    assert.equal(budget.snapshot().slotReclamations, 1);
+    next.release("completed");
+    assert.equal(budget.snapshot().currentActive, 0);
+  });
+
+  it("resets the inactivity safety watchdog on lease.touch() so active leases keep their slot past leaseTimeoutMs", async () => {
+    const budget = new GlobalConcurrencyBudget(1);
+    const active = await budget.acquire({ role: "worker", leaseTimeoutMs: 40 });
+    let waiterAdmitted = false;
+    const waiterPromise = budget.acquire({ role: "worker" }).then((lease) => {
+      waiterAdmitted = true;
+      return lease;
+    });
+
+    for (let i = 0; i < 4; i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+      active.touch();
+      assert.equal(active.released, false);
+      assert.equal(waiterAdmitted, false);
+    }
+
+    active.release("completed");
+    const next = await waiterPromise;
+    assert.equal(waiterAdmitted, true);
     assert.equal(budget.snapshot().slotReclamations, 1);
     next.release("completed");
     assert.equal(budget.snapshot().currentActive, 0);

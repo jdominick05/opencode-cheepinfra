@@ -16,11 +16,12 @@ describe("research telemetry & 3-way treatment separation", () => {
     assert.equal(t.snapshot().topologyTreatment, "single_agent");
     assert.equal(t.snapshot().maxHierarchyDepthObserved, 0);
 
-    // Single request keeps single_agent
+    // Plain root-level provider alternation (frontier + solo cheepinfra, zero swarms/children) stays single_agent
     t.recordUsage({ promptTokens: 500, cachedTokens: 100, completionTokens: 50 });
+    t.recordFrontierUsage({ promptTokens: 400, cachedTokens: 0, completionTokens: 40 });
     assert.equal(t.snapshot().topologyTreatment, "single_agent");
 
-    // Flat swarm promotes to flat_swarm
+    // Flat swarm (depth 1) promotes to flat_swarm even after frontier usage
     t.recordSwarmRun({
       runId: "run_flat",
       executionPath: "runParallelSwarm",
@@ -84,8 +85,9 @@ describe("research telemetry & 3-way treatment separation", () => {
     assert.equal(flatSnap.prefixAmortization.lastEffectivePromptTokPerSec, 4000);
     assert.equal(flatSnap.prefixAmortization.lastFirstWaveCacheEfficiencyPct, 100);
 
-    // Depth 2 or frontier usage promotes to hierarchical_delegation
-    t.recordFrontierUsage({ promptTokens: 1500, cachedTokens: 500, completionTokens: 100 });
+    // Explicit frontier -> child delegation (or depth >= 2) promotes to hierarchical_delegation
+    t.recordFrontierUsage({ promptTokens: 1100, cachedTokens: 500, completionTokens: 60 });
+    t.recordFrontierChildDelegation();
     t.recordVerification({
       status: "rejected",
       passed: false,
@@ -95,7 +97,7 @@ describe("research telemetry & 3-way treatment separation", () => {
 
     const hierSnap = t.snapshot();
     assert.equal(hierSnap.topologyTreatment, "hierarchical_delegation");
-    assert.equal(hierSnap.frontierTokens.requests, 1);
+    assert.equal(hierSnap.frontierTokens.requests, 2);
     assert.equal(hierSnap.frontierTokens.promptTokens, 1500);
     assert.equal(hierSnap.frontierTokens.cachedPromptTokens, 500);
     assert.equal(hierSnap.frontierTokens.completionTokens, 100);
