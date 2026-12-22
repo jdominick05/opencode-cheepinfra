@@ -4,20 +4,30 @@ import type { Registration } from "@opencode/plugin/promise/registration";
 import { Effect, Schema, type Types } from "effect";
 import {
   CheepInfraClient,
+  PATCH_TOOL_NAMES,
+  SHELL_TOOL_NAMES,
   SWARM_PROTOCOL_VERSION,
   SwarmTopologyTracker,
   TelemetryTracker,
+  WorkspaceIsolationManager,
+  applyExperimentControlsToConfig,
   buildDelegationGuidance,
   buildSubagentSystemPrompt,
   buildSwarmRequestHeaders,
   buildSwarmSystemGuidance,
   canonicalizeToolMap,
   computeHierarchicalCacheKey,
+  computeIsolatedCacheKey,
   computePrefixFingerprint,
+  createExperimentSnapshot,
+  deduplicateTasks,
+  detectWorkingDirParam,
+  formatTenantScopedProjectId,
   formatUsd,
   linkAbortSignals,
   partitionSystemParts,
   resolveConfig,
+  rewriteToolArgsForWorktree,
   runIndependentVerification,
   stabilizeChatCompletionsPayload,
   tapResponseStream,
@@ -32,7 +42,11 @@ import {
   type SwarmTaskInput,
   type SwarmVerificationReport,
   type SwarmWaveRunResult,
+  type ToolPermissionProfile,
   type VerificationCommandResult,
+  type WorkerPatch,
+  type WorkerWorkspace,
+  type WorkspaceIntegrationReport,
 } from "./core/index.js";
 import { cheepinfraRpc } from "./rpc.js";
 
@@ -54,7 +68,48 @@ const DEFAULT_WAVE_TOOL_ALLOWLIST = new Set([
   "find",
   "websearch",
 ]);
+const EDIT_WAVE_TOOL_ALLOWLIST = new Set([
+  ...DEFAULT_WAVE_TOOL_ALLOWLIST,
+  "edit",
+  "write",
+  "patch",
+  "apply_patch",
+  "multiedit",
+  "bash",
+]);
 const RECURSIVE_TOOL_PATTERN = /^cheepinfra_/i;
+
+function resolveWaveToolAllowlist(opts: {
+  explicitTools?: string[];
+  permissionProfile: ToolPermissionProfile;
+  allowedTools?: readonly string[];
+  deniedTools?: readonly string[];
+}): Set<string> {
+  let base: Set<string>;
+  if (opts.explicitTools !== undefined) {
+    base = new Set(opts.explicitTools.map((n) => n.toLowerCase()));
+  } else if (opts.permissionProfile === "edit_isolated" || opts.permissionProfile === "full") {
+    base = new Set(EDIT_WAVE_TOOL_ALLOWLIST);
+  } else {
+    base = new Set(DEFAULT_WAVE_TOOL_ALLOWLIST);
+  }
+  if (opts.allowedTools && opts.allowedTools.length > 0) {
+    const expAllowed = new Set(opts.allowedTools.map((n) => n.toLowerCase()));
+    base = new Set([...base].filter((name) => expAllowed.has(name)));
+  }
+  if (opts.deniedTools && opts.deniedTools.length > 0) {
+    for (const denied of opts.deniedTools) {
+      base.delete(denied.toLowerCase());
+    }
+  }
+  // Always block recursive cheepinfra_* tools regardless of profile.
+  for (const name of [...base]) {
+    if (RECURSIVE_TOOL_PATTERN.test(name)) {
+      base.delete(name);
+    }
+  }
+  return base;
+}
 
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
   if (map.has(key)) {
@@ -440,10 +495,13 @@ function formatModelsTable(models: NormalizedModel[], baseUrl: string): string {
 function parseSwarmInput(
   raw: unknown,
   defaultRequireVerification: boolean = false,
+  defaultToolPermissions: ToolPermissionProfile = "read_only",
 ): {
   tasks: SwarmTaskInput[];
   mode: "single_shot" | "waves";
   tools?: string[];
+  toolPermissions: ToolPermissionProfile;
+  workspaceIsolation: boolean;
   maxTurns: number;
   toolTimeoutMs: number;
   sharedContext?: string;
@@ -530,10 +588,33 @@ function parseSwarmInput(
       ? obj.verification_prompt.trim()
       : undefined;
 
+  const rawToolPermissions =
+    typeof obj.tool_permissions === "string" ? obj.tool_permissions.trim().toLowerCase() : undefined;
+  let toolPermissions: ToolPermissionProfile = defaultToolPermissions;
+  if (rawToolPermissions !== undefined) {
+    if (
+      rawToolPermissions === "read_only" ||
+      rawToolPermissions === "edit_isolated" ||
+      rawToolPermissions === "full"
+    ) {
+      toolPermissions = rawToolPermissions;
+    } else {
+      throw new Error(
+        `Invalid tool_permissions "${String(obj.tool_permissions)}": expected "read_only", "edit_isolated", or "full".`,
+      );
+    }
+  }
+  const workspaceIsolation =
+    typeof obj.workspace_isolation === "boolean"
+      ? obj.workspace_isolation
+      : toolPermissions === "edit_isolated";
+
   return {
     tasks,
     mode,
     ...(tools !== undefined ? { tools } : {}),
+    toolPermissions,
+    workspaceIsolation,
     maxTurns,
     toolTimeoutMs,
     sharedContext: typeof obj.shared_context === "string" ? obj.shared_context : undefined,
@@ -728,13 +809,22 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
   return Plugin.define({
     id: "cheepinfra",
     async setup(ctx) {
-      const config = mergeConfigOverrides(
+      const rawMergedConfig = mergeConfigOverrides(
         resolveConfig(ctx.options as Record<string, unknown>, process.env),
         overrides,
       );
+      const experimentSnapshot = rawMergedConfig.experiment
+        ? createExperimentSnapshot(rawMergedConfig.experiment)
+        : undefined;
+      const config = experimentSnapshot
+        ? applyExperimentControlsToConfig(rawMergedConfig, experimentSnapshot)
+        : rawMergedConfig;
       const telemetry = new TelemetryTracker();
       const topology = new SwarmTopologyTracker();
       const client = new CheepInfraClient(config, telemetry);
+      if (experimentSnapshot) {
+        client.setExperimentSnapshot(experimentSnapshot);
+      }
       telemetry.attachConcurrencyBudget(client.getConcurrencyBudget());
       const registrations: Registration[] = [];
       const requestStartTimes = new WeakMap<Request, number>();
@@ -856,7 +946,18 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         }
       };
 
-      const projectId = ctx.location.project.id;
+      const projectId = formatTenantScopedProjectId(
+        ctx.location.project.id,
+        experimentSnapshot?.config.tenantId,
+        experimentSnapshot?.config.experimentId,
+      );
+      const expCacheSharing = experimentSnapshot?.config.cacheControls.cacheSharing !== false;
+      const expCachePinning = experimentSnapshot?.config.cacheControls.cachePinning !== false;
+      const expPrefixInheritance =
+        experimentSnapshot?.config.cacheControls.prefixInheritance !== false;
+      const delegationDisabled =
+        experimentSnapshot?.config.assignedTreatment === "single_agent" ||
+        experimentSnapshot?.config.delegationEnabled === false;
       let reqTokenSeq = 0;
       let disposed = false;
       const eventController = new AbortController();
@@ -1250,7 +1351,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       registrations.push(
         await ctx.session.hook("context", async (input) => {
           if (String(input.model.providerID) === config.providerId) return;
-          if (!config.injectDelegationGuidance) return;
+          if (!config.injectDelegationGuidance || delegationDisabled) return;
           const sessionId = String(input.sessionID);
           if (topology.getNode(sessionId)?.parentId) return;
           const alreadyInjected = input.system.some(
@@ -1331,16 +1432,27 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               }
             }
 
-            const pinTtlS = isPrimary ? topo.adaptivePinTtlS : 0;
-            const affinityToken = client.getAffinityToken(`${modelId}\0${topo.rootSessionId}`);
+            const pinTtlS = isPrimary && expCachePinning ? topo.adaptivePinTtlS : 0;
+            const affinityToken = expCacheSharing
+              ? client.getAffinityToken(`${modelId}\0${topo.rootSessionId}`)
+              : undefined;
+            const effectiveCacheKey = expCacheSharing
+              ? cacheKey
+              : computeIsolatedCacheKey({
+                  experimentId: experimentSnapshot?.experimentId,
+                  runId: matchedTokenRef || sessionId,
+                  workerId: sessionId,
+                });
             const extHeaders = buildSwarmRequestHeaders({
               sendExtensionHeaders: config.sendExtensionHeaders,
               phase: mapRequestKindToPhase(input.kind),
               sessionId,
-              cacheKey,
+              cacheKey: effectiveCacheKey,
               batchHint: topo.batchHint,
-              swarmId: topo.isSwarmCohort ? topo.swarmId : (active?.swarmId ?? topo.swarmId),
-              ...(topo.isSwarmCohort
+              ...(expCacheSharing
+                ? { swarmId: topo.isSwarmCohort ? topo.swarmId : (active?.swarmId ?? topo.swarmId) }
+                : {}),
+              ...(expCacheSharing && topo.isSwarmCohort
                 ? {
                     rootSessionId: topo.rootSessionId,
                     branchKey: topo.branchKey,
@@ -1350,7 +1462,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   }
                 : {}),
               role: topo.role,
-              ...(cachedPrefix
+              ...(expCacheSharing && cachedPrefix
                 ? {
                     prefixHash: cachedPrefix.prefixHash,
                     prefixBytes: cachedPrefix.prefixBytes,
@@ -1391,6 +1503,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               try {
                 acquiredLease = await client.getConcurrencyBudget().acquire({
                   role: topoForLease.role,
+                  ...(input.model?.id ? { modelId: String(input.model.id) } : {}),
                   swarmSize: topoForLease.swarmSize,
                   swarmRemaining: topoForLease.swarmRemaining,
                   sessionId,
@@ -1807,9 +1920,8 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               properties: {
                 tasks: {
                   type: "array",
-                  description: "Independent subtasks to run in parallel in a single batch.",
+                  description: "Independent subtasks to run in parallel (bounded by maxHierarchyTasks).",
                   minItems: 1,
-                  maxItems: 32,
                   items: {
                     type: "object",
                     properties: {
@@ -1831,6 +1943,17 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   items: { type: "string" },
                   description:
                     'Optional allowlist of registered OpenCode tool names to expose inside mode="waves". Defaults to read-only workspace tools (read, glob, grep, list, ls, search, find, websearch). cheepinfra_* tools are always blocked.',
+                },
+                tool_permissions: {
+                  type: "string",
+                  enum: ["read_only", "edit_isolated", "full"],
+                  description:
+                    'Tool permission profile for mode="waves" (default "read_only"). "edit_isolated" and "full" enable edit/write/patch/apply_patch/multiedit/bash through the host tool runner while keeping cheepinfra_* blocked.',
+                },
+                workspace_isolation: {
+                  type: "boolean",
+                  description:
+                    'When true (default when tool_permissions="edit_isolated"), isolate concurrent edits in detached git worktrees and integrate patches cleanly after completion.',
                 },
                 max_turns: {
                   type: "integer",
@@ -1885,7 +2008,16 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               required: ["tasks"],
             },
             execute: async (rawInput, toolCtx) => {
-              const parsed = parseSwarmInput(rawInput, config.requireVerification);
+              if (delegationDisabled) {
+                throw new Error(
+                  `Delegation is disabled under assignedTreatment="${experimentSnapshot?.config.assignedTreatment ?? "single_agent"}".`,
+                );
+              }
+              const parsed = parseSwarmInput(
+                rawInput,
+                config.requireVerification,
+                experimentSnapshot?.config.toolPermissions ?? "read_only",
+              );
               const sessionId = String(toolCtx.sessionID);
               if (!topology.hasSession(sessionId)) {
                 await ensureSessionRegistered(sessionId);
@@ -1932,7 +2064,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               const inheritedCtx = topology.resolveInheritedSharedContext(
                 sessionId,
                 parsed.sharedContext,
-                parsed.inheritSharedContext,
+                expPrefixInheritance ? parsed.inheritSharedContext : false,
               );
               const resolvedSharedContext = inheritedCtx.sharedContext;
               if (resolvedSharedContext) {
@@ -2116,16 +2248,20 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               if (parsed.mode === "waves") {
                 const listedTools =
                   typeof ctx.tool?.list === "function" ? await ctx.tool.list() : [];
-                const allowSet =
-                  parsed.tools !== undefined
-                    ? new Set(parsed.tools.map((name) => name.toLowerCase()))
-                    : DEFAULT_WAVE_TOOL_ALLOWLIST;
+                const allowSet = resolveWaveToolAllowlist({
+                  explicitTools: parsed.tools,
+                  permissionProfile: parsed.toolPermissions,
+                  allowedTools: experimentSnapshot?.config.allowedTools,
+                  deniedTools: experimentSnapshot?.config.deniedTools,
+                });
                 const availableNonRecursive: string[] = [];
                 const bridgedDefs: ChatToolDefinition[] = [];
                 const bridgedMap = new Map<
                   string,
                   (typeof listedTools)[number]
                 >();
+                const bridgedParamsMap = new Map<string, Record<string, unknown>>();
+                const refusedForIsolation: string[] = [];
 
                 for (const registered of listedTools) {
                   const rawId = typeof registered.id === "string" ? registered.id.trim() : "";
@@ -2150,7 +2286,16 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   if (!params) continue;
                   const lookupKey = effectiveName.toLowerCase();
                   if (bridgedMap.has(lookupKey)) continue;
+                  if (
+                    parsed.workspaceIsolation &&
+                    (SHELL_TOOL_NAMES.has(lookupKey) || PATCH_TOOL_NAMES.has(lookupKey)) &&
+                    !detectWorkingDirParam(params)
+                  ) {
+                    refusedForIsolation.push(effectiveName);
+                    continue;
+                  }
                   bridgedMap.set(lookupKey, registered);
+                  bridgedParamsMap.set(lookupKey, params);
                   bridgedDefs.push({
                     type: "function",
                     function: {
@@ -2173,8 +2318,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                     availableNonRecursive.length > 0
                       ? `[${availableNonRecursive.join(", ")}]`
                       : "(none)";
+                  const refusedDesc =
+                    refusedForIsolation.length > 0
+                      ? `; refused under workspace_isolation (missing workdir/cwd param): [${refusedForIsolation.join(", ")}]`
+                      : "";
                   throw new Error(
-                    `cheepinfra_swarm mode="waves" resolved zero compatible JSON-schema tools (${requestedDesc}; available non-recursive tools: ${availableDesc}).`,
+                    `cheepinfra_swarm mode="waves" resolved zero compatible JSON-schema tools (${requestedDesc}; available non-recursive tools: ${availableDesc}${refusedDesc}).`,
                   );
                 }
 
@@ -2184,10 +2333,42 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   telemetry.recordFrontierChildDelegation();
                 }
 
+                let workspaceIntegration: WorkspaceIntegrationReport | undefined;
+                let worktreeManager: WorkspaceIsolationManager | undefined;
+                let isolationRepoDir: string | undefined;
+                const allocatedWorkspaces: WorkerWorkspace[] = [];
+                const workerWorkspaces = new Map<string, string>();
+                if (parsed.workspaceIsolation) {
+                  isolationRepoDir =
+                    (ctx.location as { directory?: string; worktree?: string; project?: { directory?: string } })
+                      .worktree ??
+                    (ctx.location as { directory?: string }).directory ??
+                    process.cwd();
+                  worktreeManager = new WorkspaceIsolationManager({ repoDir: isolationRepoDir });
+                  // Fail closed before dispatching modifying workers into a non-git directory.
+                  await worktreeManager.verifyGitRepo();
+                }
+
+                try {
+                const normalizedTasks = deduplicateTasks(parsed.tasks);
+                if (worktreeManager) {
+                  for (let i = 0; i < normalizedTasks.length; i += 1) {
+                    const t = normalizedTasks[i];
+                    const ws = await worktreeManager.createWorkerWorkspace({
+                      workerId: t.id,
+                      taskIndex: i,
+                      taskTitle: t.title,
+                    });
+                    allocatedWorkspaces.push(ws);
+                    workerWorkspaces.set(t.id, ws.worktreePath);
+                  }
+                }
+
                 const waveResult = await client.runSwarmWaves({
                   model: targetModel,
-                  tasks: parsed.tasks,
+                  tasks: normalizedTasks,
                   tools: bridgedDefs,
+                  workerWorkspaces,
                   sharedContext: resolvedSharedContext,
                   maxTurns: parsed.maxTurns,
                   toolTimeoutMs: parsed.toolTimeoutMs,
@@ -2198,7 +2379,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   cacheKey,
                   affinityToken: rootAffinityToken,
                   signal: toolCtx.signal,
-                  executeTool: async ({ toolCall, args, parseError, signal }) => {
+                  executeTool: async ({ workerId, toolCall, args, parseError, worktreePath, signal }) => {
                     const toolName = toolCall.function.name;
                     if (parseError) {
                       return JSON.stringify({ error: `Invalid tool arguments: ${parseError}` });
@@ -2208,15 +2389,50 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                         error: `Tool "${toolName}" is blocked to prevent recursive swarm execution.`,
                       });
                     }
-                    const matchedTool = bridgedMap.get(toolName.toLowerCase());
+                    const lookupKey = toolName.toLowerCase();
+                    const matchedTool = bridgedMap.get(lookupKey);
                     if (!matchedTool) {
                       return JSON.stringify({
                         error: `Tool "${toolName}" is not permitted in cheepinfra_swarm waves.`,
                       });
                     }
+                    let effectiveArgs = args;
+                    if (worktreeManager && isolationRepoDir) {
+                      const effectiveWorktreePath = worktreePath ?? workerWorkspaces.get(workerId);
+                      if (!effectiveWorktreePath) {
+                        throw new Error(
+                          `Missing isolated worktree mapping for worker "${workerId}" under workspace_isolation (fail-closed).`,
+                        );
+                      }
+                      const isShellTool = SHELL_TOOL_NAMES.has(lookupKey);
+                      const isPatchTool = PATCH_TOOL_NAMES.has(lookupKey);
+                      const workingDirKey = detectWorkingDirParam(bridgedParamsMap.get(lookupKey));
+                      if ((isShellTool || isPatchTool) && !workingDirKey) {
+                        return JSON.stringify({
+                          error: `Tool "${toolName}" is refused under workspace_isolation because its schema declares neither "workdir" nor "cwd" (fail-closed).`,
+                        });
+                      }
+                      try {
+                        effectiveArgs = rewriteToolArgsForWorktree(
+                          args,
+                          isolationRepoDir,
+                          effectiveWorktreePath,
+                          {
+                            ...(workingDirKey ? { workingDirKey } : {}),
+                            isShellTool,
+                            isPatchTool,
+                          },
+                        );
+                      } catch (err) {
+                        return JSON.stringify({
+                          error: err instanceof Error ? err.message : String(err),
+                        });
+                      }
+                    }
+                    const activeWt = worktreePath ?? workerWorkspaces.get(workerId);
                     let execOut: unknown;
                     if (typeof toolCtx.tool?.call === "function") {
-                      const invoked: unknown = toolCtx.tool.call(matchedTool.id, args);
+                      const invoked: unknown = toolCtx.tool.call(matchedTool.id, effectiveArgs);
                       execOut = Effect.isEffect(invoked)
                         ? await Effect.runPromise(
                             invoked as Effect.Effect<unknown, unknown>,
@@ -2225,8 +2441,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                         : await Promise.resolve(invoked);
                     } else {
                       execOut = await matchedTool.execute(
-                        args as Parameters<typeof matchedTool.execute>[0],
-                        { ...toolCtx, signal },
+                        effectiveArgs as Parameters<typeof matchedTool.execute>[0],
+                        {
+                          ...toolCtx,
+                          ...(activeWt ? { cwd: activeWt, directory: activeWt } : {}),
+                          signal,
+                        },
                       );
                     }
                     return formatRegisteredToolResult(execOut);
@@ -2254,6 +2474,16 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   },
                 });
 
+                if (worktreeManager) {
+                  const capturedPatches: WorkerPatch[] = [];
+                  for (const ws of allocatedWorkspaces) {
+                    capturedPatches.push(await worktreeManager.captureWorkerPatch(ws));
+                  }
+                  workspaceIntegration = await worktreeManager.integratePatches(capturedPatches, {
+                    expectedWorkerCount: allocatedWorkspaces.length,
+                  });
+                }
+
                 waveResult.inheritedSharedContext = inheritedCtx.inherited;
                 waveResult.hierarchyDepth = limitCheck.spawnDepth;
                 const workerSummary = waveResult.results
@@ -2270,8 +2500,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 waveResult.topologyTreatment = runTreatment;
                 emitTelemetryUpdate(true);
 
+                const worktreeSummaryLine = workspaceIntegration
+                  ? `\n- **workspace isolation:** \`${workspaceIntegration.integrated ? "integrated" : "conflict"}\` (${workspaceIntegration.mergedFiles.length} merged · ${workspaceIntegration.conflicts.length} conflict(s))`
+                  : "";
+
                 return {
-                  content: formatSwarmWaveMarkdown(waveResult, telemetry),
+                  content: `${formatSwarmWaveMarkdown(waveResult, telemetry)}${worktreeSummaryLine}`,
                   metadata: {
                     runId: waveResult.runId,
                     executionPath: waveResult.executionPath,
@@ -2312,6 +2546,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                     inheritedSharedContext: waveResult.inheritedSharedContext,
                     hierarchyDepth: waveResult.hierarchyDepth,
                     topologyTreatment: waveResult.topologyTreatment,
+                    toolPermissions: parsed.toolPermissions,
                     effectivePromptTokPerSec: waveResult.effectivePromptTokPerSec ?? null,
                     firstWaveCacheHitPct: waveResult.firstWaveCacheHitPct ?? null,
                     firstWaveTheoreticalMaxCachePct:
@@ -2319,9 +2554,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                     firstWaveCacheEfficiencyPct: waveResult.firstWaveCacheEfficiencyPct ?? null,
                     escalationNeeded: Boolean(waveResult.escalationNeeded),
                     escalations: waveResult.escalations ?? [],
-                    ...(waveResult.verification ? { verification: waveResult.verification } : {}),
+                    ...(verification ? { verification } : {}),
+                    ...(workspaceIntegration ? { workspaceIntegration } : {}),
                   },
                 };
+                } finally {
+                  if (worktreeManager) {
+                    await worktreeManager.cleanupAll().catch(() => undefined);
+                  }
+                }
               }
 
               dispatched = true;

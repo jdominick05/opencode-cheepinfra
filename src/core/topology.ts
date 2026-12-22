@@ -659,6 +659,15 @@ export class SwarmTopologyTracker {
     return undefined;
   }
 
+  reset(): void {
+    this.nodes.clear();
+    this.roots.clear();
+    this.inflightByRoot.clear();
+    this.inflightOrderBySession.clear();
+    this.sharedContextBySession.clear();
+    this.anonymousReqSeq = 0;
+  }
+
   getSessionContext(
     sessionId: string,
     opts?: {

@@ -4,13 +4,26 @@ import {
   type AutoBatchObservation,
   type AutoBatchRecommendation,
 } from "./auto-batch.js";
-import { computePrefixCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
+import {
+  computeIsolatedCacheKey,
+  computePrefixCacheKey,
+  createRunId,
+  deduplicateTasks,
+} from "./cache-key.js";
 import {
   GlobalConcurrencyBudget,
   type ConcurrencyLease,
   type ConcurrencyReleaseReason,
 } from "./concurrency-budget.js";
+import {
+  createExperimentSnapshot,
+  formatTenantScopedProjectId,
+  type ExperimentConfigSnapshot,
+  type ExperimentFallbackEvent,
+  type UnsupportedControlNotice,
+} from "./experiment.js";
 import { computePrefixAmortization, extractSwarmEscalations } from "./hierarchy.js";
+import type { ResearchTelemetryRecorder } from "./research-telemetry.js";
 import {
   LIVE_PROGRESS_TICK_MS,
   buildLiveSwarmSnapshot,
@@ -524,6 +537,7 @@ type WaveWorkerOutcome =
       status: number;
       retryAfterMs?: number;
       recommendedBatch?: number;
+      isSeedStripRetry?: boolean;
     };
 
 export interface WarmPrefixOptions {
@@ -571,6 +585,15 @@ export class CheepInfraClient {
   private readonly affinityTokens = new Map<string, string>();
   private readonly autoBatch = new AutoBatchOptimizer();
   private readonly concurrencyBudget: GlobalConcurrencyBudget;
+  private readonly baseGlobalCap: number;
+  private readonly basePerModelCaps: Record<string, number>;
+  private readonly baseAutoBatchEnabled: boolean;
+  private researchTelemetry?: ResearchTelemetryRecorder;
+  private unsubscribeBudgetListener?: () => void;
+  private experimentSnapshot?: ExperimentConfigSnapshot;
+  private readonly unsupportedControls: UnsupportedControlNotice[] = [];
+  private readonly unsupportedControlKeys = new Set<string>();
+  private readonly fallbackEvents: ExperimentFallbackEvent[] = [];
   private experimentalAutoBatchTps: boolean;
   private prefixWarmUnsupported = false;
   private swarmReleaseUnsupported = false;
@@ -583,9 +606,127 @@ export class CheepInfraClient {
     this.config = config;
     this.telemetry = telemetry;
     this.fetchImpl = fetchImpl;
-    this.concurrencyBudget = new GlobalConcurrencyBudget(config.globalMaxActiveSequences);
-    this.experimentalAutoBatchTps = Boolean(config.experimentalAutoBatchTps);
+    this.baseGlobalCap = config.globalMaxActiveSequences;
+    this.basePerModelCaps = { ...(config.perModelMaxActiveSequences ?? {}) };
+    this.baseAutoBatchEnabled = Boolean(config.experimentalAutoBatchTps);
+    this.concurrencyBudget = new GlobalConcurrencyBudget(
+      config.globalMaxActiveSequences,
+      config.perModelMaxActiveSequences,
+    );
+    this.experimentalAutoBatchTps = this.baseAutoBatchEnabled;
+    if (config.experiment) {
+      this.setExperimentSnapshot(createExperimentSnapshot(config.experiment));
+    }
     this.telemetry.attachConcurrencyBudget?.(this.concurrencyBudget);
+  }
+
+  private restoreBaseControls(): void {
+    this.experimentSnapshot = undefined;
+    this.experimentalAutoBatchTps = this.baseAutoBatchEnabled;
+    this.concurrencyBudget.clearModelMaxActiveSequences();
+    this.concurrencyBudget.setMaxActiveSequences(this.baseGlobalCap);
+    for (const [modelId, cap] of Object.entries(this.basePerModelCaps)) {
+      this.concurrencyBudget.setModelMaxActiveSequences(modelId, cap);
+    }
+  }
+
+  attachResearchTelemetry(recorder: ResearchTelemetryRecorder): () => void {
+    this.detachResearchTelemetry();
+    this.researchTelemetry = recorder;
+    recorder.setBudgetSnapshotProvider(() => this.concurrencyBudget.snapshot());
+    this.unsubscribeBudgetListener = this.concurrencyBudget.subscribe((event) => {
+      recorder.recordBudgetTransition(event);
+    });
+    return () => this.detachResearchTelemetry();
+  }
+
+  detachResearchTelemetry(): void {
+    if (this.unsubscribeBudgetListener) {
+      this.unsubscribeBudgetListener();
+      this.unsubscribeBudgetListener = undefined;
+    }
+    this.researchTelemetry = undefined;
+  }
+
+  setExperimentSnapshot(snapshot: ExperimentConfigSnapshot | undefined): void {
+    this.restoreBaseControls();
+    this.experimentSnapshot = snapshot;
+    if (!snapshot) return;
+    if (snapshot.config.fixedGlobalConcurrencyCap !== undefined) {
+      this.concurrencyBudget.setMaxActiveSequences(snapshot.config.fixedGlobalConcurrencyCap);
+    }
+    if (snapshot.config.perModelConcurrencyCaps) {
+      for (const [modelId, cap] of Object.entries(snapshot.config.perModelConcurrencyCaps)) {
+        this.concurrencyBudget.setModelMaxActiveSequences(modelId, cap);
+      }
+    }
+    if (snapshot.config.adaptiveBatching === false) {
+      this.experimentalAutoBatchTps = false;
+    }
+  }
+
+  getExperimentSnapshot(): ExperimentConfigSnapshot | undefined {
+    return this.experimentSnapshot;
+  }
+
+  recordUnsupportedControl(notice: UnsupportedControlNotice): void {
+    const key = `${notice.control}::${notice.reason}`;
+    if (!this.unsupportedControlKeys.has(key)) {
+      this.unsupportedControlKeys.add(key);
+      this.unsupportedControls.push({ ...notice });
+    }
+    this.researchTelemetry?.recordUnsupportedControl(notice);
+  }
+
+  recordFallback(event: {
+    kind: string;
+    detail: string;
+    from?: unknown;
+    to?: unknown;
+  }): void {
+    const full: ExperimentFallbackEvent = {
+      tsIso: new Date().toISOString(),
+      elapsedMs: 0,
+      kind: event.kind,
+      detail: event.detail,
+      ...(event.from !== undefined ? { from: event.from } : {}),
+      ...(event.to !== undefined ? { to: event.to } : {}),
+    };
+    this.fallbackEvents.push(full);
+    this.researchTelemetry?.recordFallback(full);
+  }
+
+  getUnsupportedControls(): UnsupportedControlNotice[] {
+    return this.unsupportedControls.map((n) => ({ ...n }));
+  }
+
+  getFallbackEvents(): ExperimentFallbackEvent[] {
+    return this.fallbackEvents.map((e) => ({ ...e }));
+  }
+
+  /**
+   * Fully resets client runtime state (caches, affinity tokens, auto-batch
+   * history, recommended batches, unsupported-endpoint flags, concurrency
+   * budget, telemetry, and research telemetry) for zero cross-run bleed-through.
+   */
+  reset(opts?: { keepModels?: boolean }): void {
+    if (!opts?.keepModels) {
+      this.cachedModels = [];
+      this.cachedAtMs = 0;
+    }
+    this.inflightLoads.clear();
+    this.recommendedBatchByModel.clear();
+    this.affinityTokens.clear();
+    this.autoBatch.clear();
+    this.prefixWarmUnsupported = false;
+    this.swarmReleaseUnsupported = false;
+    this.unsupportedControls.length = 0;
+    this.unsupportedControlKeys.clear();
+    this.fallbackEvents.length = 0;
+    this.restoreBaseControls();
+    this.concurrencyBudget.reset();
+    this.telemetry.reset();
+    this.researchTelemetry?.reset();
   }
 
   getConcurrencyBudget(): GlobalConcurrencyBudget {
@@ -869,6 +1010,20 @@ export class CheepInfraClient {
         if (m.swarm.recommendedBatchSize !== undefined) {
           this.observeRecommendedBatch(m.id, m.swarm.recommendedBatchSize);
         }
+        const enforceDiscovered =
+          this.experimentSnapshot?.config.enforceDiscoveredModelCaps ??
+          this.config.enforceDiscoveredModelCaps ??
+          false;
+        if (enforceDiscovered && m.swarm.maxParallelAgents >= 1) {
+          const explicitCap =
+            this.experimentSnapshot?.config.perModelConcurrencyCaps?.[m.id] ??
+            this.config.perModelMaxActiveSequences?.[m.id];
+          const effectiveModelCap =
+            explicitCap !== undefined
+              ? Math.min(explicitCap, m.swarm.maxParallelAgents)
+              : m.swarm.maxParallelAgents;
+          this.concurrencyBudget.setModelMaxActiveSequences(m.id, effectiveModelCap);
+        }
       }
       return this.getCachedModels();
     } finally {
@@ -1018,43 +1173,89 @@ export class CheepInfraClient {
     const runId = createRunId();
 
     const modelMeta = this.cachedModels.find((m) => m.id === opts.model);
-    const maxAgents = Math.max(
-      1,
-      Math.min(
-        modelMeta?.swarm.maxParallelAgents ?? this.config.maxSwarmAgentsCap,
-        this.config.maxSwarmAgentsCap,
-      ),
+    const expCfg = this.experimentSnapshot?.config ?? this.config.experiment;
+    const cacheSharing = expCfg?.cacheControls?.cacheSharing !== false;
+    const cachePinning = expCfg?.cacheControls?.cachePinning !== false;
+    const barrierOverride = expCfg?.cacheControls?.prefixBarrier ?? "auto";
+    const adaptiveBatching = expCfg?.adaptiveBatching !== false;
+    const configuredSeed =
+      typeof opts.seed === "number" && Number.isFinite(opts.seed)
+        ? Math.floor(opts.seed)
+        : typeof expCfg?.seed === "number" && Number.isFinite(expCfg.seed)
+          ? Math.floor(expCfg.seed)
+          : undefined;
+    const effectiveMaxTokens = opts.maxTokens ?? expCfg?.maxOutputTokens;
+    const effectiveTemperature = opts.temperature ?? expCfg?.temperature;
+    const scopedProjectId = formatTenantScopedProjectId(
+      this.config.providerId,
+      expCfg?.tenantId,
+      expCfg?.experimentId,
     );
-    const tasks = deduplicateTasks(opts.tasks, maxAgents);
+
+    // Never truncate submitted tasks by concurrency or physical batch capacity!
+    const tasks = deduplicateTasks(opts.tasks);
     if (tasks.length === 0) {
       throw new Error("cheepinfra swarm requires at least one task with a non-empty prompt.");
     }
 
     const batchSize = tasks.length;
-    const effort = (opts.effort ?? this.config.defaultEffort ?? modelMeta?.defaultEffort)?.toLowerCase();
+    this.researchTelemetry?.recordRequestedConcurrency(batchSize);
+    const resolvedDepth =
+      opts.hierarchyDepth !== undefined
+        ? opts.hierarchyDepth
+        : opts.role === "solo"
+          ? 0
+          : 1;
+    if (opts.role === "solo") {
+      // Solo sequential calls keep observedTreatment === "single_agent" naturally.
+    } else if (opts.role === "verifier") {
+      // Verifier passes must never promote flat_swarm to hierarchical_delegation.
+      if (resolvedDepth >= 2) {
+        this.researchTelemetry?.recordHierarchicalDelegationObserved();
+      }
+    } else {
+      this.researchTelemetry?.recordSwarmRunObserved(resolvedDepth);
+    }
+    const effort = (
+      opts.effort ??
+      expCfg?.reasoningEffort ??
+      this.config.defaultEffort ??
+      modelMeta?.defaultEffort
+    )?.toLowerCase();
     const sessionId = opts.sessionId ?? runId;
     const swarmId = opts.swarmId ?? createSwarmId();
-    const cacheKey =
-      opts.cacheKey ?? computePrefixCacheKey(this.config.providerId, sessionId, opts.sharedContext);
+    const cacheKey = cacheSharing
+      ? opts.cacheKey ??
+        computePrefixCacheKey(scopedProjectId, sessionId, opts.sharedContext)
+      : computeIsolatedCacheKey({
+          experimentId: expCfg?.experimentId,
+          runId,
+          workerId: "cohort_disabled",
+        });
     const swarmScopeKey = `${opts.model}\0${swarmId}`;
     const sessionScopeKey = `${opts.model}\0${sessionId}`;
-    let activeAffinityToken =
-      opts.affinityToken ??
-      this.getAffinityToken(swarmScopeKey) ??
-      this.getAffinityToken(sessionScopeKey);
+    let activeAffinityToken = cacheSharing
+      ? opts.affinityToken ??
+        this.getAffinityToken(swarmScopeKey) ??
+        this.getAffinityToken(sessionScopeKey)
+      : undefined;
     const recordAffinity = (token: string | undefined) => {
-      if (!token) return;
+      if (!token || !cacheSharing) return;
       activeAffinityToken = token;
       this.observeAffinityToken(swarmScopeKey, token);
       if (opts.sessionId) {
         this.observeAffinityToken(sessionScopeKey, token);
       }
     };
-    if (opts.affinityToken) {
+    if (opts.affinityToken && cacheSharing) {
       recordAffinity(opts.affinityToken);
     }
-    const requestedPinTtlS = opts.pinTtlS ?? this.config.defaultSwarmPinTtlS;
-    const pinTtlS = clampPinTtlS(requestedPinTtlS, modelMeta?.prefixCache?.maxPinTtlS);
+    const requestedPinTtlS = cachePinning
+      ? opts.pinTtlS ?? this.config.defaultSwarmPinTtlS
+      : 0;
+    const pinTtlS = cachePinning
+      ? clampPinTtlS(requestedPinTtlS, modelMeta?.prefixCache?.maxPinTtlS)
+      : 0;
 
     if (this.config.autoLoad) {
       opts.onProgress?.({
@@ -1083,7 +1284,9 @@ export class CheepInfraClient {
     }
 
     const masterController = new AbortController();
+    const runState = opts.runState;
     const onParentAbort = () => masterController.abort(opts.signal?.reason);
+    const onRunStateAbort = () => masterController.abort(runState?.signal?.reason);
     if (opts.signal) {
       if (opts.signal.aborted) {
         masterController.abort(opts.signal.reason);
@@ -1091,10 +1294,102 @@ export class CheepInfraClient {
         opts.signal.addEventListener("abort", onParentAbort, { once: true });
       }
     }
+    if (runState?.signal) {
+      if (runState.signal.aborted) {
+        masterController.abort(runState.signal.reason);
+      } else {
+        runState.signal.addEventListener("abort", onRunStateAbort, { once: true });
+      }
+    }
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const remainingDeadlineMs =
+      runState?.deadlineAtMs !== undefined
+        ? runState.deadlineAtMs - Date.now()
+        : expCfg?.deadlineMs && expCfg.deadlineMs > 0
+          ? expCfg.deadlineMs
+          : undefined;
+    if (remainingDeadlineMs !== undefined) {
+      if (remainingDeadlineMs <= 0) {
+        if (!masterController.signal.aborted) {
+          this.recordFallback({
+            kind: "experiment_deadline_exceeded",
+            detail: `Experiment deadline already elapsed before dispatch.`,
+          });
+          masterController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
+        }
+      } else {
+        deadlineTimer = setTimeout(() => {
+          if (!masterController.signal.aborted) {
+            this.recordFallback({
+              kind: "experiment_deadline_exceeded",
+              detail: `Experiment deadline of ${remainingDeadlineMs}ms elapsed.`,
+            });
+            masterController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
+          }
+        }, Math.max(1, remainingDeadlineMs));
+        deadlineTimer.unref?.();
+      }
+    }
+    let localSeedRejected = false;
+    let localSeedUnconfirmed = false;
+    let localPromptTokens = 0;
+    let localCompletionTokens = 0;
+    let tokenBudgetExceeded = Boolean(runState?.budgetExceededReason);
+    if (tokenBudgetExceeded && !masterController.signal.aborted) {
+      masterController.abort(new DOMException(runState!.budgetExceededReason!, "AbortError"));
+    }
+    const maxPromptBudget = expCfg?.maxPromptTokensBudget;
+    const maxTotalBudget = expCfg?.maxTotalTokensBudget;
+    const isSeedRejected = () => (runState ? runState.seedRejectedByServer : localSeedRejected);
+    const markSeedRejected = () => {
+      const first = !isSeedRejected();
+      if (runState) runState.seedRejectedByServer = true;
+      localSeedRejected = true;
+      return first;
+    };
+    const isSeedUnconfirmed = () =>
+      runState ? runState.seedUnconfirmedNoticed : localSeedUnconfirmed;
+    const markSeedUnconfirmed = () => {
+      if (runState) runState.seedUnconfirmedNoticed = true;
+      localSeedUnconfirmed = true;
+    };
+    const addBudgetUsage = (p: number, c: number) => {
+      localPromptTokens += p;
+      localCompletionTokens += c;
+      if (runState) {
+        runState.promptTokensUsed += p;
+        runState.totalTokensUsed += p + c;
+      }
+    };
+    const checkTokenBudget = () => {
+      if (tokenBudgetExceeded) return;
+      const usedPrompt = runState ? runState.promptTokensUsed : localPromptTokens;
+      const usedTotal = runState
+        ? runState.totalTokensUsed
+        : localPromptTokens + localCompletionTokens;
+      if (maxPromptBudget !== undefined && usedPrompt > maxPromptBudget) {
+        tokenBudgetExceeded = true;
+        if (runState) runState.budgetExceededReason = "token_budget_exceeded";
+        this.recordFallback({
+          kind: "token_budget_exceeded",
+          detail: `Prompt tokens (${usedPrompt}) exceeded maxPromptTokensBudget (${maxPromptBudget}).`,
+        });
+        masterController.abort(new DOMException("token_budget_exceeded", "AbortError"));
+      } else if (maxTotalBudget !== undefined && usedTotal > maxTotalBudget) {
+        tokenBudgetExceeded = true;
+        if (runState) runState.budgetExceededReason = "token_budget_exceeded";
+        this.recordFallback({
+          kind: "token_budget_exceeded",
+          detail: `Total tokens (${usedTotal}) exceeded maxTotalTokensBudget (${maxTotalBudget}).`,
+        });
+        masterController.abort(new DOMException("token_budget_exceeded", "AbortError"));
+      }
+    };
 
     let completedCount = 0;
     const sharedPrefix = opts.sharedContext?.trim();
-    const prefixFingerprint = sharedPrefix ? computePrefixFingerprint(sharedPrefix) : undefined;
+    const prefixFingerprint =
+      cacheSharing && sharedPrefix ? computePrefixFingerprint(sharedPrefix) : undefined;
     let barrierMode: PrefixBarrierMode = "none";
     const finalResults: Array<SwarmTaskResult | undefined> = new Array(batchSize);
     const queue: PendingSwarmTask[] = tasks.map((task, idx) => ({
@@ -1103,19 +1398,31 @@ export class CheepInfraClient {
       attempts: 0,
     }));
 
-    const autoBatchEnabled = this.experimentalAutoBatchTps;
+    const autoBatchEnabled = adaptiveBatching && this.experimentalAutoBatchTps;
     const autoBatchRec = autoBatchEnabled
       ? this.getAutoBatchRecommendation(opts.model)
       : undefined;
     const liveTracker = createLiveAutoBatchTracker(autoBatchRec);
-    const hintedBatch =
-      autoBatchRec?.targetBatchSize ??
-      this.recommendedBatchByModel.get(opts.model) ??
-      modelMeta?.swarm.recommendedBatchSize;
+    const fixedWaveCap =
+      !adaptiveBatching && expCfg?.fixedGlobalConcurrencyCap
+        ? Math.max(1, expCfg.fixedGlobalConcurrencyCap)
+        : !adaptiveBatching
+          ? Math.max(1, this.config.globalMaxActiveSequences)
+          : undefined;
+    const hintedBatch = adaptiveBatching
+      ? autoBatchRec?.targetBatchSize ??
+        this.recommendedBatchByModel.get(opts.model) ??
+        modelMeta?.swarm.recommendedBatchSize
+      : fixedWaveCap;
     let currentWaveSize =
       hintedBatch !== undefined
         ? Math.max(1, Math.min(batchSize, hintedBatch))
         : batchSize;
+    const waveCapCeiling = Math.max(
+      batchSize,
+      this.config.maxSwarmAgentsCap,
+      modelMeta?.swarm.maxParallelAgents ?? 1,
+    );
     let waveCount = 0;
     let peakWaveSize = 0;
     let peakSucceededWaveSize = 0;
@@ -1124,6 +1431,9 @@ export class CheepInfraClient {
     let firstWavePromptTokens = 0;
     let firstWaveCachedTokens = 0;
     let firstWaveWorkerCount = 0;
+    const firstWaveWorkerPrompts: number[] = [];
+    const firstWaveWorkerCached: number[] = [];
+    const firstWaveAlignedTokens: number[] = [];
     let currentPhase: "loading" | "warming" | "swarm" | "done" = "swarm";
     let currentWaveId = "w_1";
     let currentWaveBatchSize = currentWaveSize;
@@ -1227,6 +1537,8 @@ export class CheepInfraClient {
       // 3-tier anti-thundering-herd shared-prefix warmup selection
       // Precedence: Path A (coalesce) -> Path B (explicit warm) -> Path C (leader-stagger)
       if (
+        cacheSharing &&
+        barrierOverride !== "none" &&
         sharedPrefix &&
         prefixFingerprint &&
         batchSize >= 2 &&
@@ -1234,11 +1546,13 @@ export class CheepInfraClient {
       ) {
         const supportsSingleFlight =
           this.config.sendExtensionHeaders &&
-          modelMeta?.prefixCache?.supportsSingleFlight === true;
+          modelMeta?.prefixCache?.supportsSingleFlight === true &&
+          barrierOverride !== "warm";
         const supportsWarm =
           this.config.sendExtensionHeaders &&
           modelMeta?.prefixCache?.supportsPrefixWarm === true &&
-          !this.prefixWarmUnsupported;
+          !this.prefixWarmUnsupported &&
+          barrierOverride !== "coalesce";
 
         if (supportsSingleFlight) {
           barrierMode = "coalesce";
@@ -1261,10 +1575,28 @@ export class CheepInfraClient {
             recordAffinity(warmRes.affinityToken);
           } else {
             barrierMode = "none";
+            this.recordFallback({
+              kind: "prefix_warm_fallback",
+              detail: "Prefix warmup request failed or was unsupported; falling back to barrierMode=none.",
+              from: "warm",
+              to: "none",
+            });
           }
         } else {
           barrierMode = "none";
         }
+      } else if (!cacheSharing || barrierOverride === "none") {
+        barrierMode = "none";
+      }
+
+      for (const task of tasks) {
+        this.researchTelemetry?.spawnAgent({
+          agentId: task.id,
+          parentAgentId: sessionId,
+          rootSessionId: opts.sessionId ?? sessionId,
+          depth: resolvedDepth,
+          role: opts.role ?? "worker",
+        });
       }
 
       let prefixKnownWarm = barrierMode === "warm" || barrierMode === "coalesce";
@@ -1290,6 +1622,7 @@ export class CheepInfraClient {
         if (wave.length > peakWaveSize) peakWaveSize = wave.length;
 
         const useLeaderStagger =
+          cacheSharing &&
           !prefixKnownWarm &&
           wave.length >= 2 &&
           Boolean(sharedPrefix) &&
@@ -1380,6 +1713,16 @@ export class CheepInfraClient {
 
               const workerStart = Date.now();
               const indexStr = `${originalIndex + 1}/${batchSize}`;
+              const workerCacheKey = cacheSharing
+                ? cacheKey
+                : computeIsolatedCacheKey({
+                    experimentId: expCfg?.experimentId,
+                    runId,
+                    workerId: task.id,
+                    turn: 1,
+                    attempt: attempts,
+                  });
+              const useSeed = configuredSeed !== undefined && !isSeedRejected();
               const messages: Array<{ role: "system" | "user"; content: string }> = [];
               if (sharedPrefix) {
                 messages.push({ role: "system", content: sharedPrefix });
@@ -1391,11 +1734,12 @@ export class CheepInfraClient {
                 messages,
                 stream: true,
                 stream_options: { include_usage: true },
-                prompt_cache_key: cacheKey,
+                prompt_cache_key: workerCacheKey,
               };
               if (effort) payload.reasoning_effort = effort;
-              if (typeof opts.maxTokens === "number") payload.max_tokens = opts.maxTokens;
-              if (typeof opts.temperature === "number") payload.temperature = opts.temperature;
+              if (typeof effectiveMaxTokens === "number") payload.max_tokens = effectiveMaxTokens;
+              if (typeof effectiveTemperature === "number") payload.temperature = effectiveTemperature;
+              if (useSeed) payload.seed = configuredSeed;
 
               const { signal: reqSignal, cleanup } = linkAbortSignals(
                 masterController.signal,
@@ -1420,6 +1764,10 @@ export class CheepInfraClient {
               let queueDepth: number | undefined;
               let physicalBatchOccupancy: number | undefined;
               let compiledBatchBucket: number | undefined;
+              let backendRequestId: string | undefined;
+              let responseId: string | undefined;
+              let responseSystemFingerprint: string | undefined;
+              let seedAppliedHeader: boolean | undefined;
               let streamMeta: CheepInfraStreamMeta | undefined;
               let countedInflight = false;
               let lease: ConcurrencyLease | undefined;
@@ -1434,26 +1782,32 @@ export class CheepInfraClient {
                   batchHint: wave.length,
                   agentIndex: indexStr,
                   sessionId,
-                  cacheKey,
-                  swarmId,
+                  cacheKey: workerCacheKey,
+                  ...(cacheSharing ? { swarmId } : {}),
                   waveId,
                   swarmSize: wave.length,
                   swarmRemaining: waveRemaining,
                   role: opts.role ?? "worker",
-                  ...(prefixFingerprint
+                  ...(cacheSharing && prefixFingerprint
                     ? {
                         prefixHash: prefixFingerprint.prefixHash,
                         prefixBytes: prefixFingerprint.prefixBytes,
                         prefixBoundaryMsg: 0,
                       }
                     : {}),
-                  prefixBarrier: barrierMode,
-                  ...(activeAffinityToken ? { affinityToken: activeAffinityToken } : {}),
+                  prefixBarrier: cacheSharing ? barrierMode : "none",
+                  ...(cacheSharing && activeAffinityToken
+                    ? { affinityToken: activeAffinityToken }
+                    : {}),
                   pinTtlS,
                 });
 
+                this.researchTelemetry?.setAgentState(task.id, "blocked_budget", {
+                  detail: opts.model,
+                });
                 lease = await this.concurrencyBudget.acquire({
                   role: opts.role ?? "worker",
+                  modelId: opts.model,
                   swarmSize: batchSize,
                   swarmRemaining: waveRemaining,
                   sessionId,
@@ -1467,6 +1821,20 @@ export class CheepInfraClient {
                 if (activeInflight > peakSimultaneousAgents) {
                   peakSimultaneousAgents = activeInflight;
                 }
+                this.researchTelemetry?.recordActualSimultaneous(activeInflight);
+                this.researchTelemetry?.setAgentState(task.id, "warming");
+                this.researchTelemetry?.recordRequestStart({
+                  agentId: task.id,
+                  role: opts.role ?? "worker",
+                  provider: "cheepinfra",
+                  model: opts.model,
+                  attempt: attempts,
+                  turn: 1,
+                  cacheKey: workerCacheKey,
+                  swarmId,
+                  waveId,
+                  ...(useSeed ? { seed: configuredSeed } : {}),
+                });
                 tracker.state = "warming";
                 tracker.startedAtMs = workerStart;
                 tracker.streamedChars = 0;
@@ -1487,6 +1855,8 @@ export class CheepInfraClient {
                 const parsedHeaders = parseSwarmResponseHeaders(resp.headers);
                 reportedBatchSize = parsedHeaders.batchSize;
                 recommendedBatch = parsedHeaders.recommendedBatchSize;
+                backendRequestId = parsedHeaders.requestId;
+                seedAppliedHeader = parsedHeaders.seedApplied;
                 if (recommendedBatch !== undefined) {
                   this.observeRecommendedBatch(opts.model, recommendedBatch);
                 }
@@ -1506,6 +1876,46 @@ export class CheepInfraClient {
                 }
 
                 if (!resp.ok) {
+                  if (resp.status === 400 && useSeed) {
+                    const errBody = await resp.text().catch(() => "");
+                    if (/seed/i.test(errBody)) {
+                      const firstRejection = markSeedRejected();
+                      leaseReleaseReason = "retry";
+                      if (firstRejection) {
+                        this.recordUnsupportedControl({
+                          control: "seed",
+                          requested: configuredSeed,
+                          reason: "backend_rejected_seed_parameter",
+                        });
+                        this.recordFallback({
+                          kind: "seed_stripped_retry",
+                          detail: "Backend rejected seed parameter with HTTP 400; retrying without seed.",
+                          from: configuredSeed,
+                          to: null,
+                        });
+                      }
+                      this.researchTelemetry?.recordRequestOutcome({
+                        agentId: task.id,
+                        role: opts.role ?? "worker",
+                        provider: "cheepinfra",
+                        model: opts.model,
+                        status: "retry",
+                        attempt: attempts,
+                        httpStatus: resp.status,
+                        durationMs: Math.max(1, Date.now() - workerStart),
+                        backendRequestId,
+                        error: "seed_rejected_400",
+                      });
+                      return {
+                        kind: "retry",
+                        entry,
+                        status: resp.status,
+                        isSeedStripRetry: true,
+                        ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                      };
+                    }
+                    throw new Error(`HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 200)}` : ""}`);
+                  }
                   if (
                     RETRYABLE_HTTP_STATUSES.has(resp.status) &&
                     attempts < this.config.maxRetries &&
@@ -1517,6 +1927,18 @@ export class CheepInfraClient {
                       resp.headers.get("retry-after"),
                       this.config.retryMaxDelayMs,
                     );
+                    this.researchTelemetry?.recordRequestOutcome({
+                      agentId: task.id,
+                      role: opts.role ?? "worker",
+                      provider: "cheepinfra",
+                      model: opts.model,
+                      status: "retry",
+                      attempt: attempts,
+                      httpStatus: resp.status,
+                      durationMs: Math.max(1, Date.now() - workerStart),
+                      backendRequestId,
+                      error: `HTTP ${resp.status}`,
+                    });
                     return {
                       kind: "retry",
                       entry,
@@ -1540,6 +1962,8 @@ export class CheepInfraClient {
                   let sawDone = false;
 
                   const onEvent = (evt: {
+                    id?: string;
+                    systemFingerprint?: string;
                     firstToken: boolean;
                     contentDelta: string;
                     reasoningDelta: string;
@@ -1555,14 +1979,29 @@ export class CheepInfraClient {
                       sawDone = true;
                       return;
                     }
+                    if (evt.id && !responseId) {
+                      responseId = evt.id;
+                    }
+                    if (evt.systemFingerprint && !responseSystemFingerprint) {
+                      responseSystemFingerprint = evt.systemFingerprint;
+                    }
                     if (evt.firstToken) {
                       prefixKnownWarm = true;
                       if (ttftMs === null) {
                         ttftMs = Math.max(0, Date.now() - workerStart);
                         tracker.ttftMs = ttftMs;
+                        this.researchTelemetry?.recordRequestTtft({
+                          agentId: task.id,
+                          role: opts.role ?? "worker",
+                          model: opts.model,
+                          ttftMs,
+                          backendRequestId: backendRequestId ?? responseId,
+                          responseId,
+                        });
                       }
                       if (tracker.state !== "streaming") {
                         tracker.state = "streaming";
+                        this.researchTelemetry?.setAgentState(task.id, "streaming");
                         emitLiveProgress("swarm", wave.length, `Streaming ${task.title}…`);
                       }
                       if (isLeader) {
@@ -1606,6 +2045,16 @@ export class CheepInfraClient {
                   inspector.finish(onEvent);
                 } else {
                   const jsonBody = asRecord(await resp.json());
+                  if (typeof jsonBody.id === "string" && jsonBody.id.trim() && !responseId) {
+                    responseId = jsonBody.id.trim();
+                  }
+                  if (
+                    typeof jsonBody.system_fingerprint === "string" &&
+                    jsonBody.system_fingerprint.trim() &&
+                    !responseSystemFingerprint
+                  ) {
+                    responseSystemFingerprint = jsonBody.system_fingerprint.trim();
+                  }
                   prefixKnownWarm = true;
                   if (isLeader) {
                     signalLeaderReady?.();
@@ -1651,6 +2100,16 @@ export class CheepInfraClient {
                 queueDepth = mergedMeta.queueDepth;
                 physicalBatchOccupancy = mergedMeta.physicalBatchOccupancy;
                 compiledBatchBucket = mergedMeta.compiledBatchBucket;
+                const finalBackendRequestId = backendRequestId ?? responseId;
+
+                if (useSeed && !responseSystemFingerprint && seedAppliedHeader !== true && !isSeedUnconfirmed()) {
+                  markSeedUnconfirmed();
+                  this.recordUnsupportedControl({
+                    control: "seed",
+                    requested: configuredSeed,
+                    reason: "backend_did_not_confirm_seed_determinism",
+                  });
+                }
 
                 const durationMs = Math.max(1, Date.now() - workerStart);
                 prefixKnownWarm = true;
@@ -1666,6 +2125,26 @@ export class CheepInfraClient {
                 tracker.promptTokens = promptTokens;
                 tracker.cachedTokens = cachedTokens;
                 tracker.currentTurnExactTokens = completionTokens;
+                this.researchTelemetry?.recordRequestOutcome({
+                  agentId: task.id,
+                  role: opts.role ?? "worker",
+                  provider: "cheepinfra",
+                  model: opts.model,
+                  status: "ok",
+                  attempt: attempts,
+                  httpStatus: resp.status,
+                  durationMs,
+                  ttftMs,
+                  backendRequestId: finalBackendRequestId,
+                  responseId,
+                  promptTokens,
+                  cachedTokens,
+                  completionTokens,
+                  serverBatchSize: reportedBatchSize,
+                  physicalBatchOccupancy,
+                  compiledBatchBucket,
+                });
+                this.researchTelemetry?.setAgentState(task.id, "done");
                 emitLiveProgress(
                   "swarm",
                   wave.length,
@@ -1702,13 +2181,16 @@ export class CheepInfraClient {
                     ...(queueDepth !== undefined ? { queueDepth } : {}),
                     ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
                     ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+                    ...(finalBackendRequestId ? { backendRequestId: finalBackendRequestId } : {}),
+                    ...(responseId ? { responseId } : {}),
                     ...(attempts > 0 ? { retries: attempts } : {}),
                   },
                 };
               } catch (err) {
                 const durationMs = Math.max(1, Date.now() - workerStart);
-                const cancelled = isAbortError(err, opts.signal);
+                const cancelled = isAbortError(err, masterController.signal) || isAbortError(err, opts.signal);
                 leaseReleaseReason = cancelled ? "abort" : "error";
+                const finalBackendRequestId = backendRequestId ?? responseId;
                 completedCount += 1;
                 tracker.state = cancelled ? "cancelled" : "error";
                 tracker.error = err instanceof Error ? err.message : String(err);
@@ -1718,6 +2200,28 @@ export class CheepInfraClient {
                 tracker.promptTokens = promptTokens;
                 tracker.cachedTokens = cachedTokens;
                 tracker.currentTurnExactTokens = completionTokens;
+                this.researchTelemetry?.recordRequestOutcome({
+                  agentId: task.id,
+                  role: opts.role ?? "worker",
+                  provider: "cheepinfra",
+                  model: opts.model,
+                  status: cancelled ? "cancelled" : "error",
+                  attempt: attempts,
+                  durationMs,
+                  ttftMs,
+                  backendRequestId: finalBackendRequestId,
+                  responseId,
+                  promptTokens,
+                  cachedTokens,
+                  completionTokens,
+                  serverBatchSize: reportedBatchSize,
+                  physicalBatchOccupancy,
+                  compiledBatchBucket,
+                  error: tracker.error,
+                });
+                this.researchTelemetry?.setAgentState(task.id, cancelled ? "cancelled" : "error", {
+                  detail: tracker.error,
+                });
                 emitLiveProgress(
                   "swarm",
                   wave.length,
@@ -1756,6 +2260,8 @@ export class CheepInfraClient {
                     ...(queueDepth !== undefined ? { queueDepth } : {}),
                     ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
                     ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+                    ...(finalBackendRequestId ? { backendRequestId: finalBackendRequestId } : {}),
+                    ...(responseId ? { responseId } : {}),
                     ...(attempts > 0 ? { retries: attempts } : {}),
                   },
                 };
@@ -1792,9 +2298,19 @@ export class CheepInfraClient {
           }
           if (outcome.kind === "done") {
             finalResults[outcome.originalIndex] = outcome.result;
+            addBudgetUsage(outcome.result.promptTokens, outcome.result.completionTokens);
+            checkTokenBudget();
             if (waveCount === 1) {
               firstWavePromptTokens += outcome.result.promptTokens;
               firstWaveCachedTokens += outcome.result.cachedTokens;
+              firstWaveWorkerPrompts.push(outcome.result.promptTokens);
+              firstWaveWorkerCached.push(outcome.result.cachedTokens);
+              if (
+                outcome.result.prefixAlignedTokens !== undefined &&
+                outcome.result.prefixAlignedTokens > 0
+              ) {
+                firstWaveAlignedTokens.push(outcome.result.prefixAlignedTokens);
+              }
             }
             if (outcome.result.status === "ok") {
               succeededInWave += 1;
@@ -1809,9 +2325,20 @@ export class CheepInfraClient {
 
         if (observedRecBatch !== undefined) {
           const prevWaveSize = currentWaveSize;
-          currentWaveSize = Math.max(1, Math.min(maxAgents, observedRecBatch));
-          if (autoBatchEnabled && currentWaveSize < prevWaveSize) {
-            liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+          if (!adaptiveBatching) {
+            if (observedRecBatch < prevWaveSize) {
+              this.recordFallback({
+                kind: "recommended_batch_ignored_fixed_cap",
+                detail: `Server recommended batch ${observedRecBatch} < fixed wave cap ${prevWaveSize}; keeping fixed wave cap because adaptiveBatching=false.`,
+                from: prevWaveSize,
+                to: observedRecBatch,
+              });
+            }
+          } else {
+            currentWaveSize = Math.max(1, Math.min(waveCapCeiling, observedRecBatch));
+            if (autoBatchEnabled && currentWaveSize < prevWaveSize) {
+              liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+            }
           }
         }
 
@@ -1859,6 +2386,14 @@ export class CheepInfraClient {
           if (sawSaturation && (observedRecBatch === undefined || observedRecBatch >= wave.length)) {
             const steppedDown = stepDownWaveSize(wave.length, modelMeta);
             if (steppedDown < currentWaveSize) {
+              if (!adaptiveBatching) {
+                this.recordFallback({
+                  kind: "saturation_stepdown",
+                  detail: `Saturation (429/503) forced stepdown from ${currentWaveSize} to ${steppedDown} despite adaptiveBatching=false.`,
+                  from: currentWaveSize,
+                  to: steppedDown,
+                });
+              }
               currentWaveSize = steppedDown;
               this.observeRecommendedBatch(opts.model, currentWaveSize);
               if (autoBatchEnabled) {
@@ -1882,7 +2417,7 @@ export class CheepInfraClient {
             resetLiveWorkerForRetry(trackers[item.entry.originalIndex]);
             return {
               ...item.entry,
-              attempts: item.entry.attempts + 1,
+              attempts: item.isSeedStripRetry ? item.entry.attempts : item.entry.attempts + 1,
             };
           });
           queue.unshift(...requeued);
@@ -1970,13 +2505,31 @@ export class CheepInfraClient {
           : undefined;
 
       const escalations = extractSwarmEscalations(results);
+      if (escalations.length > 0) {
+        this.researchTelemetry?.recordEscalation(escalations.length);
+      }
       const amortization = computePrefixAmortization({
         totalPromptTokens,
         durationMs: totalDurationMs,
         firstWavePromptTokens,
         firstWaveCachedTokens,
         firstWaveWorkerCount,
+        ...(firstWaveWorkerPrompts.length >= 2
+          ? {
+              workerPromptTokens: firstWaveWorkerPrompts,
+              workerCachedTokens: firstWaveWorkerCached,
+              ...(firstWaveAlignedTokens.length > 0
+                ? { measuredAlignedTokens: firstWaveAlignedTokens }
+                : {}),
+            }
+          : {}),
       });
+      if (amortization.generalizedPrefixCeiling) {
+        this.researchTelemetry?.recordPrefixCeiling(amortization.generalizedPrefixCeiling);
+      }
+      if (estimatedInputSavingsUsd !== undefined) {
+        this.researchTelemetry?.recordEstimatedInputSavingsUsd(estimatedInputSavingsUsd);
+      }
 
       const runResult: SwarmRunResult = {
         runId,
@@ -2016,6 +2569,9 @@ export class CheepInfraClient {
         firstWaveCacheHitPct: amortization.firstWaveCacheHitPct,
         firstWaveTheoreticalMaxCachePct: amortization.firstWaveTheoreticalMaxCachePct,
         firstWaveCacheEfficiencyPct: amortization.firstWaveCacheEfficiencyPct,
+        ...(amortization.generalizedPrefixCeiling
+          ? { generalizedPrefixCeiling: amortization.generalizedPrefixCeiling }
+          : {}),
         results,
       };
       this.telemetry.recordSwarmRun(runResult, modelMeta?.pricing);
@@ -2025,10 +2581,14 @@ export class CheepInfraClient {
       emitLiveProgress("done", effectiveWaveSize, `Finished ${batchSize} parallel subagents`, "done");
       return runResult;
     } finally {
+      if (deadlineTimer !== undefined) {
+        clearTimeout(deadlineTimer);
+      }
       if (tickTimer !== undefined) {
         clearInterval(tickTimer);
       }
       opts.signal?.removeEventListener("abort", onParentAbort);
+      runState?.signal?.removeEventListener("abort", onRunStateAbort);
       if (this.config.sendExtensionHeaders && opts.ephemeral !== false) {
         void this.completeSwarm(swarmId, {
           reason: masterController.signal.aborted ? "cancelled" : "completed",
@@ -2046,6 +2606,10 @@ export class CheepInfraClient {
       {
         config: this.config,
         telemetry: this.telemetry,
+        researchTelemetry: this.researchTelemetry,
+        experimentSnapshot: this.experimentSnapshot,
+        recordFallback: (event) => this.recordFallback(event),
+        recordUnsupportedControl: (notice) => this.recordUnsupportedControl(notice),
         concurrencyBudget: this.concurrencyBudget,
         fetchImpl: this.fetchImpl,
         getCachedModel: (modelId) => this.cachedModels.find((m) => m.id === modelId),

@@ -50,6 +50,8 @@ export interface ParsedSwarmResponseHeaders {
   stragglerBoosted?: boolean;
   physicalBatchOccupancy?: number;
   compiledBatchBucket?: number;
+  requestId?: string;
+  seedApplied?: boolean;
 }
 
 export function createSwarmId(): string {
@@ -274,6 +276,11 @@ export function parseSwarmResponseHeaders(
     getHeaderValue(headers, "x-cheepinfra-batch-bucket") ??
       getHeaderValue(headers, "x-cheepinfra-compiled-batch-bucket"),
   );
+  const rawRequestId =
+    getHeaderValue(headers, "x-cheepinfra-request-id")?.trim() ??
+    getHeaderValue(headers, "x-request-id")?.trim();
+  const requestId = rawRequestId && rawRequestId.length > 0 ? rawRequestId : undefined;
+  const seedApplied = parseBoolFlag(getHeaderValue(headers, "x-cheepinfra-seed-applied"));
 
   return {
     ...(cacheStatus !== undefined ? { cacheStatus } : {}),
@@ -289,6 +296,8 @@ export function parseSwarmResponseHeaders(
     ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
     ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
     ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(seedApplied !== undefined ? { seedApplied } : {}),
   };
 }
 

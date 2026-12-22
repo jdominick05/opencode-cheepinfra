@@ -1,3 +1,4 @@
+import type { ExperimentRunState } from "./experiment.js";
 import type {
   PrefixAmortizationMetrics,
   SwarmEscalation,
@@ -266,11 +267,146 @@ function round2(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+export type PrefixProvenance =
+  | "measured_server_aligned"
+  | "configured_tokens"
+  | "estimated_byte_ratio"
+  | "identical_prompt_assumed"
+  | "unavailable";
+
+export interface GeneralizedPrefixCeiling {
+  workerCount: number;
+  totalPromptTokens: number;
+  totalCachedTokens: number;
+  sharedPrefixTokens: number | null;
+  sharedPrefixProvenance: PrefixProvenance;
+  actualCacheHitPct: number | null;
+  theoreticalMaxCacheHitPct: number | null;
+  identicalPromptCeilingPct: number | null;
+  cacheEfficiencyPct: number | null;
+}
+
+export interface ComputeGeneralizedPrefixCeilingOptions {
+  workerPromptTokens: number[];
+  workerCachedTokens: number[];
+  measuredAlignedTokens?: number[];
+  configuredSharedPrefixTokens?: number;
+  prefixByteRatios?: number[];
+}
+
+/**
+ * Computes the generalized first-wave theoretical prefix-cache hit ceiling:
+ *
+ *   H_max = ((N - 1) * S) / sum(P_i) * 100
+ *
+ * where `S` is determined with explicit provenance precedence:
+ *   1. `measured_server_aligned` — backend-reported aligned prefix tokens
+ *   2. `configured_tokens` — explicitly configured shared prefix token count
+ *   3. `estimated_byte_ratio` — derived from prefix/total byte ratios
+ *   4. `identical_prompt_assumed` — fallback `S = min(P_i)`, recovering `(N-1)/N`
+ *      identically when all workers share equal prompt lengths.
+ */
+export function computeGeneralizedPrefixCeiling(
+  opts: ComputeGeneralizedPrefixCeilingOptions,
+): GeneralizedPrefixCeiling {
+  const prompts = opts.workerPromptTokens
+    .filter((v) => typeof v === "number" && Number.isFinite(v) && v >= 0)
+    .map((v) => Math.floor(v));
+  const cached = opts.workerCachedTokens
+    .filter((v) => typeof v === "number" && Number.isFinite(v) && v >= 0)
+    .map((v) => Math.floor(v));
+  const N = prompts.length;
+  const totalPromptTokens = prompts.reduce((a, b) => a + b, 0);
+  const totalCachedTokens = cached.reduce(
+    (sum, c, idx) => sum + (prompts[idx] !== undefined ? Math.min(prompts[idx], c) : c),
+    0,
+  );
+  const actualCacheHitPct =
+    totalPromptTokens > 0
+      ? round2(Math.min(100, Math.max(0, (totalCachedTokens / totalPromptTokens) * 100)))
+      : null;
+
+  if (N < 2 || totalPromptTokens <= 0) {
+    return {
+      workerCount: N,
+      totalPromptTokens,
+      totalCachedTokens,
+      sharedPrefixTokens: null,
+      sharedPrefixProvenance: "unavailable",
+      actualCacheHitPct,
+      theoreticalMaxCacheHitPct: null,
+      identicalPromptCeilingPct: null,
+      cacheEfficiencyPct: null,
+    };
+  }
+
+  const positivePrompts = prompts.filter((p) => p > 0);
+  const minPrompt = positivePrompts.length > 0 ? Math.min(...positivePrompts) : 0;
+
+  let sharedPrefixTokens: number | null = null;
+  let sharedPrefixProvenance: PrefixProvenance = "unavailable";
+
+  const measured = (opts.measuredAlignedTokens ?? []).filter(
+    (v) => typeof v === "number" && Number.isFinite(v) && v > 0,
+  );
+  if (measured.length > 0) {
+    const meanAligned = measured.reduce((a, b) => a + b, 0) / measured.length;
+    sharedPrefixTokens = Math.min(minPrompt, Math.round(meanAligned));
+    sharedPrefixProvenance = "measured_server_aligned";
+  } else if (
+    typeof opts.configuredSharedPrefixTokens === "number" &&
+    Number.isFinite(opts.configuredSharedPrefixTokens) &&
+    opts.configuredSharedPrefixTokens > 0
+  ) {
+    sharedPrefixTokens = Math.min(minPrompt, Math.round(opts.configuredSharedPrefixTokens));
+    sharedPrefixProvenance = "configured_tokens";
+  } else if (opts.prefixByteRatios && opts.prefixByteRatios.length > 0) {
+    const estimates: number[] = [];
+    for (let i = 0; i < Math.min(prompts.length, opts.prefixByteRatios.length); i += 1) {
+      const ratio = opts.prefixByteRatios[i];
+      if (typeof ratio === "number" && Number.isFinite(ratio) && ratio > 0 && ratio <= 1) {
+        estimates.push(prompts[i] * ratio);
+      }
+    }
+    if (estimates.length > 0) {
+      sharedPrefixTokens = Math.min(minPrompt, Math.round(Math.min(...estimates)));
+      sharedPrefixProvenance = "estimated_byte_ratio";
+    }
+  }
+
+  if (sharedPrefixTokens === null) {
+    sharedPrefixTokens = minPrompt;
+    sharedPrefixProvenance = "identical_prompt_assumed";
+  }
+
+  const identicalPromptCeilingPct = round2(((N - 1) / N) * 100);
+  const theoreticalMaxCacheHitPct =
+    sharedPrefixTokens > 0
+      ? round2(Math.min(100, Math.max(0, (((N - 1) * sharedPrefixTokens) / totalPromptTokens) * 100)))
+      : 0;
+  const cacheEfficiencyPct =
+    actualCacheHitPct !== null && theoreticalMaxCacheHitPct > 0
+      ? round2((actualCacheHitPct / theoreticalMaxCacheHitPct) * 100)
+      : null;
+
+  return {
+    workerCount: N,
+    totalPromptTokens,
+    totalCachedTokens,
+    sharedPrefixTokens,
+    sharedPrefixProvenance,
+    actualCacheHitPct,
+    theoreticalMaxCacheHitPct,
+    identicalPromptCeilingPct,
+    cacheEfficiencyPct,
+  };
+}
+
 /**
  * Computes prefix amortization telemetry for a swarm run:
  * - effective prompt tok/s = totalPromptTokens / (durationMs / 1000)
  * - first-wave cache hit % = firstWaveCachedTokens / firstWavePromptTokens * 100
- * - first-wave theoretical max cache % = (N - 1) / N * 100 for N >= 2
+ * - first-wave theoretical max cache % = generalized ceiling (recovering (N - 1) / N * 100 for identical prompts)
  * - first-wave cache efficiency % = actual / theoretical * 100
  */
 export function computePrefixAmortization(input: {
@@ -279,11 +415,40 @@ export function computePrefixAmortization(input: {
   firstWavePromptTokens: number;
   firstWaveCachedTokens: number;
   firstWaveWorkerCount: number;
-}): PrefixAmortizationMetrics {
+  workerPromptTokens?: number[];
+  workerCachedTokens?: number[];
+  measuredAlignedTokens?: number[];
+  configuredSharedPrefixTokens?: number;
+  prefixByteRatios?: number[];
+}): PrefixAmortizationMetrics & { generalizedPrefixCeiling?: GeneralizedPrefixCeiling } {
   const effectivePromptTokPerSec =
     input.totalPromptTokens > 0 && input.durationMs > 0
       ? round1(input.totalPromptTokens / (input.durationMs / 1000))
       : null;
+
+  const hasPerWorkerArrays =
+    Array.isArray(input.workerPromptTokens) &&
+    input.workerPromptTokens.length > 0 &&
+    Array.isArray(input.workerCachedTokens) &&
+    input.workerCachedTokens.length > 0;
+
+  if (hasPerWorkerArrays) {
+    const ceiling = computeGeneralizedPrefixCeiling({
+      workerPromptTokens: input.workerPromptTokens!,
+      workerCachedTokens: input.workerCachedTokens!,
+      measuredAlignedTokens: input.measuredAlignedTokens,
+      configuredSharedPrefixTokens: input.configuredSharedPrefixTokens,
+      prefixByteRatios: input.prefixByteRatios,
+    });
+    return {
+      effectivePromptTokPerSec,
+      firstWaveCacheHitPct: ceiling.actualCacheHitPct,
+      firstWaveTheoreticalMaxCachePct: ceiling.theoreticalMaxCacheHitPct,
+      firstWaveCacheEfficiencyPct: ceiling.cacheEfficiencyPct,
+      generalizedPrefixCeiling: ceiling,
+    };
+  }
+
   const firstWaveCacheHitPct =
     input.firstWavePromptTokens > 0
       ? round2((Math.min(input.firstWavePromptTokens, input.firstWaveCachedTokens) / input.firstWavePromptTokens) * 100)
@@ -333,6 +498,8 @@ export interface RunIndependentVerificationOptions {
   verificationPrompt?: string;
   executeCommand?: VerificationCommandExecutor;
   toolTimeoutMs?: number;
+  hierarchyDepth?: number;
+  runState?: ExperimentRunState;
   signal?: AbortSignal;
 }
 
@@ -437,6 +604,8 @@ export async function runIndependentVerification(
       affinityToken: opts.affinityToken,
       role: "verifier",
       ephemeral: false,
+      ...(opts.hierarchyDepth !== undefined ? { hierarchyDepth: opts.hierarchyDepth } : {}),
+      ...(opts.runState ? { runState: opts.runState } : {}),
       signal: opts.signal,
     });
     const first = verifierRun.results[0];

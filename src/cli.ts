@@ -7,13 +7,17 @@ import { fileURLToPath } from "node:url";
 import {
   CheepInfraClient,
   SWARM_PROTOCOL_VERSION,
+  createHeadlessExperimentRunner,
   resolveConfig,
+  validateResearchEventLine,
+  validateResearchReceipt,
+  type HeadlessExperimentSpec,
 } from "./core/index.js";
 
 const PLUGIN_PACKAGE = "opencode-cheepinfra";
 const DEFAULT_BASE_URL = "https://api.cheepinfra.com/v1";
 const DEFAULT_API_KEY_ENV = "CHEEPINFRA_API_KEY";
-const VERSION = "0.5.0";
+const VERSION = "0.6.0";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -23,9 +27,14 @@ export interface CliIo {
 
 interface ParsedArgs {
   command?: string;
+  subcommand?: string;
   baseUrl?: string;
+  apiKey?: string;
   apiKeyEnv?: string;
   configPath?: string;
+  outDir?: string;
+  receiptPath?: string;
+  eventsPath?: string;
   experimentalAutoBatchTps: boolean;
   global: boolean;
   dryRun: boolean;
@@ -57,6 +66,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       out.baseUrl = argv[++i];
     } else if (arg.startsWith("--base-url=")) {
       out.baseUrl = arg.slice("--base-url=".length);
+    } else if (arg === "--api-key" && i + 1 < argv.length) {
+      out.apiKey = argv[++i];
+    } else if (arg.startsWith("--api-key=")) {
+      out.apiKey = arg.slice("--api-key=".length);
     } else if (arg === "--api-key-env" && i + 1 < argv.length) {
       out.apiKeyEnv = argv[++i];
     } else if (arg.startsWith("--api-key-env=")) {
@@ -65,8 +78,22 @@ function parseArgs(argv: string[]): ParsedArgs {
       out.configPath = argv[++i];
     } else if (arg.startsWith("--config=")) {
       out.configPath = arg.slice("--config=".length);
+    } else if (arg === "--out-dir" && i + 1 < argv.length) {
+      out.outDir = argv[++i];
+    } else if (arg.startsWith("--out-dir=")) {
+      out.outDir = arg.slice("--out-dir=".length);
+    } else if (arg === "--receipt" && i + 1 < argv.length) {
+      out.receiptPath = argv[++i];
+    } else if (arg.startsWith("--receipt=")) {
+      out.receiptPath = arg.slice("--receipt=".length);
+    } else if (arg === "--events" && i + 1 < argv.length) {
+      out.eventsPath = argv[++i];
+    } else if (arg.startsWith("--events=")) {
+      out.eventsPath = arg.slice("--events=".length);
     } else if (!arg.startsWith("-") && !out.command) {
       out.command = arg;
+    } else if (!arg.startsWith("-") && out.command === "experiment" && !out.subcommand) {
+      out.subcommand = arg;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -81,6 +108,8 @@ function helpText(): string {
     "usage:",
     "  opencode-cheepinfra init [--base-url <url>] [--api-key-env <ENV>] [--experimental-auto-batch-tps] [--config <path> | --global] [--dry-run]",
     "  opencode-cheepinfra doctor [--base-url <url>] [--api-key-env <ENV>]",
+    "  opencode-cheepinfra experiment run --config <path> [--out-dir <dir>] [--base-url <url>] [--api-key <key>]",
+    "  opencode-cheepinfra experiment validate --receipt <path> [--events <path>]",
     "  opencode-cheepinfra --help | --version",
     "",
     "defaults:",
@@ -316,6 +345,110 @@ async function runDoctor(args: ParsedArgs, io: CliIo): Promise<number> {
   }
 }
 
+async function runExperimentRun(args: ParsedArgs, io: CliIo): Promise<number> {
+  if (!args.configPath) {
+    io.stderr("Error: experiment run requires --config <path>\n");
+    return 1;
+  }
+  const specRaw = await readFile(path.resolve(args.configPath), "utf8");
+  const spec = JSON.parse(specRaw) as HeadlessExperimentSpec;
+  if (!spec || typeof spec !== "object" || !spec.experiment) {
+    io.stderr("Error: experiment config JSON must contain an `experiment` object.\n");
+    return 1;
+  }
+  const apiKeyEnv = (args.apiKeyEnv ?? DEFAULT_API_KEY_ENV).trim() || DEFAULT_API_KEY_ENV;
+  const cfg = resolveConfig(
+    {
+      ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
+      ...(args.apiKey ? { apiKey: args.apiKey } : {}),
+      apiKeyEnv,
+    },
+    io.env,
+  );
+  const runner = createHeadlessExperimentRunner({
+    config: cfg,
+    pluginVersion: VERSION,
+  });
+  const output = await runner.run(spec);
+  let exported: { configPath: string; eventsPath: string; receiptPath: string } | undefined;
+  if (args.outDir) {
+    exported = await runner.exportResults(output, args.outDir);
+  }
+  io.stdout(
+    `${JSON.stringify(
+      {
+        experimentId: output.experimentId,
+        configHash: output.configHash,
+        assignedTreatment: output.receipt.assignedTreatment,
+        observedTreatment: output.receipt.observedTreatment,
+        completedCount: output.completedCount,
+        failedCount: output.failedCount,
+        cancelledCount: output.cancelledCount,
+        totalRequests: output.receipt.measured.totalRequests,
+        ...(exported ? { exported } : {}),
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  return output.failedCount > 0 || output.verification?.passed === false ? 1 : 0;
+}
+
+async function runExperimentValidate(args: ParsedArgs, io: CliIo): Promise<number> {
+  if (!args.receiptPath) {
+    io.stderr("Error: experiment validate requires --receipt <path>\n");
+    return 1;
+  }
+  const errors: string[] = [];
+  const receiptRaw = await readFile(path.resolve(args.receiptPath), "utf8");
+  const receiptObj = JSON.parse(receiptRaw) as unknown;
+  const receiptCheck = validateResearchReceipt(receiptObj);
+  if (!receiptCheck.valid) {
+    errors.push(...receiptCheck.errors.map((e) => `receipt: ${e}`));
+  }
+
+  let eventLinesChecked = 0;
+  if (args.eventsPath) {
+    const eventsRaw = await readFile(path.resolve(args.eventsPath), "utf8");
+    const lines = eventsRaw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const receiptRec =
+      receiptObj && typeof receiptObj === "object" && !Array.isArray(receiptObj)
+        ? (receiptObj as Record<string, unknown>)
+        : undefined;
+    for (let i = 0; i < lines.length; i += 1) {
+      eventLinesChecked += 1;
+      const lineCheck = validateResearchEventLine(lines[i]);
+      if (!lineCheck.valid) {
+        errors.push(...lineCheck.errors.map((e) => `events[${i + 1}]: ${e}`));
+      } else if (receiptRec) {
+        const evt = JSON.parse(lines[i]) as {
+          type?: string;
+          experimentId?: string;
+          data?: Record<string, unknown>;
+        };
+        if (evt.experimentId && receiptRec.experimentId && evt.experimentId !== receiptRec.experimentId) {
+          errors.push(
+            `events[${i + 1}]: experimentId "${evt.experimentId}" does not match receipt "${String(receiptRec.experimentId)}"`,
+          );
+        }
+        if (evt.type === "experiment.end" && evt.data?.observedTreatment !== undefined) {
+          if (evt.data.observedTreatment !== receiptRec.observedTreatment) {
+            errors.push(
+              `events[${i + 1}]: experiment.end observedTreatment "${String(evt.data.observedTreatment)}" does not match receipt "${String(receiptRec.observedTreatment)}"`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  const valid = errors.length === 0;
+  io.stdout(
+    `${JSON.stringify({ valid, eventLinesChecked, errors }, null, 2)}\n`,
+  );
+  return valid ? 0 : 1;
+}
+
 export async function runCli(
   argv: string[],
   customIo?: Partial<CliIo>,
@@ -349,6 +482,16 @@ export async function runCli(
     }
     if (args.command === "doctor") {
       return await runDoctor(args, io);
+    }
+    if (args.command === "experiment") {
+      if (args.subcommand === "run") {
+        return await runExperimentRun(args, io);
+      }
+      if (args.subcommand === "validate") {
+        return await runExperimentValidate(args, io);
+      }
+      io.stderr(`Unknown experiment subcommand: ${args.subcommand ?? "(missing)"}\n\n${helpText()}`);
+      return 1;
     }
     io.stderr(`Unknown command: ${args.command}\n\n${helpText()}`);
     return 1;

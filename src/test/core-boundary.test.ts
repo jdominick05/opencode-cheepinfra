@@ -30,7 +30,16 @@ function hasUtf8Bom(buf: Buffer): boolean {
 describe("standalone core boundary & release hygiene", () => {
   it("src/core contains zero @opencode/ and zero effect imports", async () => {
     const files = await collectTsFiles(srcCoreDir);
-    assert.ok(files.length >= 10, `Expected core source files under ${srcCoreDir}`);
+    assert.ok(files.length >= 14, `Expected core source files under ${srcCoreDir}`);
+    const names = new Set(files.map((f) => path.basename(f)));
+    for (const required of [
+      "experiment.ts",
+      "workspace-isolation.ts",
+      "research-telemetry.ts",
+      "headless-runner.ts",
+    ]) {
+      assert.ok(names.has(required), `Expected src/core/${required} to be scanned`);
+    }
 
     const violations: string[] = [];
     for (const file of files) {
@@ -50,7 +59,7 @@ describe("standalone core boundary & release hygiene", () => {
     );
   });
 
-  it("package.json, package-lock.json, and gui/plugin.toml have no UTF-8 BOM and match cli --version (0.5.0)", async () => {
+  it("package.json, package-lock.json, and gui/plugin.toml have no UTF-8 BOM and match cli --version (0.6.0)", async () => {
     const pkgPath = path.join(repoRoot, "package.json");
     const lockPath = path.join(repoRoot, "package-lock.json");
     const tomlPath = path.join(repoRoot, "gui", "plugin.toml");
@@ -71,10 +80,10 @@ describe("standalone core boundary & release hygiene", () => {
     const toml = tomlBuf.toString("utf8");
     const tomlVersionMatch = toml.match(/^version\s*=\s*"([^"]+)"/m);
 
-    assert.equal(pkg.version, "0.5.0");
-    assert.equal(lock.version, "0.5.0");
-    assert.equal(lock.packages?.[""]?.version, "0.5.0");
-    assert.equal(tomlVersionMatch?.[1], "0.5.0");
+    assert.equal(pkg.version, "0.6.0");
+    assert.equal(lock.version, "0.6.0");
+    assert.equal(lock.packages?.[""]?.version, "0.6.0");
+    assert.equal(tomlVersionMatch?.[1], "0.6.0");
 
     let stdout = "";
     let stderr = "";
@@ -89,6 +98,6 @@ describe("standalone core boundary & release hygiene", () => {
     });
     assert.equal(code, 0);
     assert.equal(stderr, "");
-    assert.equal(stdout, "0.5.0\n");
+    assert.equal(stdout, "0.6.0\n");
   });
 });
