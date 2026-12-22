@@ -178,6 +178,25 @@ describe("SSE tool-call delta accumulation", () => {
     assert.equal("toolCallDeltas" in plainEvt, false);
   });
 
+  it("handles incremental, repeat-full-name, and cumulative-prefix function.name chunks", () => {
+    const acc = new ToolCallAccumulator();
+    // Incremental fragment provider (OpenAI / vLLM / DeepSeek)
+    acc.addDeltas([{ index: 0, id: "c0", function: { name: "get_", arguments: "{" } }]);
+    acc.addDeltas([{ index: 0, function: { name: "weather", arguments: "}" } }]);
+    // Repeat-full-name provider
+    acc.addDeltas([{ index: 1, id: "c1", function: { name: "get_weather", arguments: "{" } }]);
+    acc.addDeltas([{ index: 1, function: { name: "get_weather", arguments: "}" } }]);
+    // Cumulative-prefix provider
+    acc.addDeltas([{ index: 2, id: "c2", function: { name: "get_", arguments: "{" } }]);
+    acc.addDeltas([{ index: 2, function: { name: "get_weather", arguments: "}" } }]);
+
+    assert.deepEqual(acc.finalize(), [
+      { id: "c0", type: "function", function: { name: "get_weather", arguments: "{}" } },
+      { id: "c1", type: "function", function: { name: "get_weather", arguments: "{}" } },
+      { id: "c2", type: "function", function: { name: "get_weather", arguments: "{}" } },
+    ]);
+  });
+
   it("extracts tool_calls from non-streaming message objects", () => {
     const calls = extractMessageToolCalls({
       role: "assistant",
@@ -677,6 +696,31 @@ describe("CheepInfraClient.runSwarmWaves integration", () => {
       assert.equal(res.results[0].toolCallsExecuted, 1);
       assert.equal(res.results[0].lastToolCalls?.length, 1);
       assert.equal(res.results[0].lastToolCalls?.[0].function.name, "grep_code");
+
+      // Returned messages must remain replay-safe (every trailing tool_call has a tool response).
+      const msgs = res.results[0].messages;
+      let lastAssistantIdx = -1;
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        if (
+          msgs[i].role === "assistant" &&
+          Array.isArray(msgs[i].tool_calls) &&
+          (msgs[i].tool_calls?.length ?? 0) > 0
+        ) {
+          lastAssistantIdx = i;
+          break;
+        }
+      }
+      assert.ok(lastAssistantIdx >= 0);
+      const trailingIds = new Set(
+        (msgs[lastAssistantIdx].tool_calls ?? []).map((tc) => tc.id),
+      );
+      const followingToolIds = new Set(
+        msgs
+          .slice(lastAssistantIdx + 1)
+          .filter((m) => m.role === "tool" && typeof m.tool_call_id === "string")
+          .map((m) => m.tool_call_id as string),
+      );
+      assert.deepEqual(followingToolIds, trailingIds);
     } finally {
       await server.close();
     }

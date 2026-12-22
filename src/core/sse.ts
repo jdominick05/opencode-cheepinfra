@@ -185,7 +185,17 @@ export class ToolCallAccumulator {
       }
       if (delta.function) {
         if (typeof delta.function.name === "string" && delta.function.name.length > 0) {
-          entry.name += delta.function.name;
+          const fnName = delta.function.name;
+          if (!entry.name) {
+            entry.name = fnName;
+          } else if (fnName === entry.name) {
+            // Repeat-full-name provider; keep existing name unchanged.
+          } else if (fnName.startsWith(entry.name)) {
+            // Cumulative-prefix provider; adopt the fuller name.
+            entry.name = fnName;
+          } else {
+            entry.name += fnName;
+          }
         }
         if (typeof delta.function.arguments === "string" && delta.function.arguments.length > 0) {
           entry.arguments += delta.function.arguments;
