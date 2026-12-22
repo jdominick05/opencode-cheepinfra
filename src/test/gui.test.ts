@@ -54,7 +54,7 @@ describe("Desktop GUI plugin (./gui-experimental, Contract 1.22)", () => {
     }
     assert.equal(manifest.id, "cheepinfra");
     assert.equal(manifest.contract, "1.22");
-    assert.equal(manifest.version, "0.5.0");
+    assert.equal(manifest.version, "0.6.0");
     assert.equal(manifest.entry, "init.js");
     assert.deepEqual(manifest.capabilities, ["server-rpc"]);
 

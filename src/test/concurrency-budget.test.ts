@@ -185,4 +185,30 @@ describe("GlobalConcurrencyBudget", () => {
     l2.release("completed");
     assert.equal(budget.snapshot().currentActive, 0);
   });
+
+  it("emits timestamped transition events and resets cleanly ignoring stale releases", async () => {
+    const events: string[] = [];
+    const budget = new GlobalConcurrencyBudget(2, { "m-strict": 1 });
+    const unsub = budget.subscribe((evt) => {
+      events.push(evt.type);
+    });
+    const stale = await budget.acquire({ modelId: "m-strict", role: "worker" });
+    const queuedPromise = budget.acquire({ modelId: "m-strict", role: "worker" });
+    assert.equal(budget.snapshot().currentQueued, 1);
+    assert.equal(budget.getEffectiveModelCap("m-strict"), 1);
+
+    budget.reset();
+    await assert.rejects(queuedPromise, /reset/i);
+    // Late release from pre-reset lease must be ignored safely
+    stale.release("completed");
+    unsub();
+
+    const snap = budget.snapshot();
+    assert.equal(snap.currentActive, 0);
+    assert.equal(snap.currentQueued, 0);
+    assert.equal(snap.totalAcquires, 0);
+    assert.equal(events.includes("acquire"), true);
+    assert.equal(events.includes("enqueue"), true);
+    assert.equal(events.includes("abort"), true);
+  });
 });

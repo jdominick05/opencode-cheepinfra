@@ -808,6 +808,59 @@ export class TelemetryTracker {
     this.lastUpdatedAt = new Date().toISOString();
   }
 
+  reset(): void {
+    this.totalRequests = 0;
+    this.swarmRuns = 0;
+    this.totalSubagents = 0;
+    this.requestedConcurrencyPeak = 0;
+    this.requestedConcurrencyLast = 0;
+    this.actualSimultaneousPeak = 0;
+    this.actualSimultaneousLast = 0;
+    this.serverBatchPeak = null;
+    this.serverBatchLast = null;
+    this.occupancyPeak = null;
+    this.occupancyLast = null;
+    this.occupancySum = 0;
+    this.occupancySamples = 0;
+    this.lastCompiledBatchBucket = null;
+    this.recommendedBatchSize = null;
+    this.promptTokens = 0;
+    this.cachedPromptTokens = 0;
+    this.completionTokens = 0;
+    this.ttftSumMs = 0;
+    this.ttftSamples = 0;
+    this.barrierSamplesMs.length = 0;
+    this.stragglerRatioSamples.length = 0;
+    this.stragglerBoostCount = 0;
+    this.prefixAlignedTokens = 0;
+    this.prefixUnalignedTokens = 0;
+    this.lastQueueDepth = null;
+    this.peakQueueDepth = null;
+    this.cacheStatusCounts = { hit: 0, partial: 0, miss: 0, coalesced: 0 };
+    this.coalescedWaitSumMs = 0;
+    this.coalescedWaitSamples = 0;
+    this.lastPinGrantedS = null;
+    this.lastUpdatedAt = null;
+    this.usageByModel.clear();
+    this.lastBudgetSnapshot = undefined;
+    this.maxHierarchyDepthObserved = 0;
+    this.escalations = 0;
+    this.verificationRuns = 0;
+    this.verificationAccepted = 0;
+    this.verificationRejected = 0;
+    this.frontierRequests = 0;
+    this.frontierPromptTokens = 0;
+    this.frontierCachedPromptTokens = 0;
+    this.frontierCompletionTokens = 0;
+    this.hasFrontierChildDelegation = false;
+    this.lastEffectivePromptTokPerSec = null;
+    this.peakEffectivePromptTokPerSec = null;
+    this.lastFirstWaveCacheHitPct = null;
+    this.lastFirstWaveTheoreticalMaxCachePct = null;
+    this.lastFirstWaveCacheEfficiencyPct = null;
+    this.peakFirstWaveCacheEfficiencyPct = null;
+  }
+
   snapshot(models?: NormalizedModel[]): SessionTelemetrySnapshot {
     const cacheHitPct =
       this.promptTokens > 0
@@ -873,6 +926,9 @@ export class TelemetryTracker {
             slotReclamations: 0,
             avgQueueWaitMs: 0,
             maxQueueWaitMs: 0,
+            perModelActive: {},
+            perModelPeak: {},
+            perModelCaps: {},
           };
     const frontierTotal = this.frontierPromptTokens + this.frontierCompletionTokens;
     const delegatedTotal = this.promptTokens + this.completionTokens;

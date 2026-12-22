@@ -1,6 +1,8 @@
 import type { ChatToolCall } from "./sse.js";
 import type { AutoBatchObjective, AutoBatchReason } from "./auto-batch.js";
 import type { ConcurrencyBudgetSnapshot } from "./concurrency-budget.js";
+import type { ResearchExperimentConfig } from "./experiment.js";
+import type { GeneralizedPrefixCeiling } from "./hierarchy.js";
 
 export type TopologyTreatment = "single_agent" | "flat_swarm" | "hierarchical_delegation";
 
@@ -36,6 +38,7 @@ export interface PrefixAmortizationMetrics {
   firstWaveCacheHitPct: number | null;
   firstWaveTheoreticalMaxCachePct: number | null;
   firstWaveCacheEfficiencyPct: number | null;
+  generalizedPrefixCeiling?: GeneralizedPrefixCeiling;
 }
 
 export type LiveSwarmWorkerState =
@@ -201,6 +204,9 @@ export interface CheepInfraPluginConfig {
   defaultSwarmPinTtlS: number;
   releaseTimeoutMs: number;
   globalMaxActiveSequences: number;
+  perModelMaxActiveSequences?: Record<string, number>;
+  enforceDiscoveredModelCaps?: boolean;
+  experiment?: ResearchExperimentConfig;
   maxHierarchyDepth: number;
   maxHierarchyTasks: number;
   requireVerification: boolean;
@@ -238,6 +244,8 @@ export interface SwarmTaskResult {
   queueDepth?: number;
   physicalBatchOccupancy?: number;
   compiledBatchBucket?: number;
+  backendRequestId?: string;
+  responseId?: string;
 }
 
 export interface SwarmProgressUpdate {
@@ -259,6 +267,7 @@ export interface SwarmRunOptions {
   effort?: string;
   maxTokens?: number;
   temperature?: number;
+  seed?: number;
   sessionId?: string;
   cacheKey?: string;
   swarmId?: string;
@@ -306,6 +315,7 @@ export interface SwarmRunResult {
   firstWaveCacheHitPct?: number | null;
   firstWaveTheoreticalMaxCachePct?: number | null;
   firstWaveCacheEfficiencyPct?: number | null;
+  generalizedPrefixCeiling?: GeneralizedPrefixCeiling;
   inheritedSharedContext?: boolean;
   hierarchyDepth?: number;
   topologyTreatment?: TopologyTreatment;
@@ -370,6 +380,7 @@ export interface SwarmWaveRunOptions {
   effort?: string;
   maxTokens?: number;
   temperature?: number;
+  seed?: number;
   sessionId?: string;
   swarmId?: string;
   role?: SwarmRole;
@@ -436,6 +447,7 @@ export interface SwarmWaveRunResult {
   firstWaveCacheHitPct?: number | null;
   firstWaveTheoreticalMaxCachePct?: number | null;
   firstWaveCacheEfficiencyPct?: number | null;
+  generalizedPrefixCeiling?: GeneralizedPrefixCeiling;
   inheritedSharedContext?: boolean;
   hierarchyDepth?: number;
   topologyTreatment?: TopologyTreatment;
@@ -546,6 +558,19 @@ function readPosInt(val: unknown, fallback: number, min = 1): number {
   return Math.max(min, Math.floor(num));
 }
 
+function readModelCapsMap(val: unknown): Record<string, number> | undefined {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    const id = k.trim();
+    const num = typeof v === "number" ? v : typeof v === "string" ? Number(v) : Number.NaN;
+    if (id && Number.isFinite(num) && num >= 1) {
+      out[id] = Math.floor(num);
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
 }
@@ -578,6 +603,16 @@ export function resolveConfig(
   )?.toLowerCase();
   const experimentalAutoBatchObjective: AutoBatchObjective =
     rawObjective === "agg_tps" ? "agg_tps" : "tasks_per_hour";
+
+  const perModelMaxActiveSequences = readModelCapsMap(raw.perModelMaxActiveSequences);
+  const enforceDiscoveredModelCaps =
+    raw.enforceDiscoveredModelCaps !== undefined
+      ? readBool(raw.enforceDiscoveredModelCaps, false)
+      : undefined;
+  const rawExperiment =
+    raw.experiment && typeof raw.experiment === "object" && !Array.isArray(raw.experiment)
+      ? (raw.experiment as ResearchExperimentConfig)
+      : undefined;
 
   return {
     providerId,
@@ -612,6 +647,9 @@ export function resolveConfig(
       8,
       1,
     ),
+    ...(perModelMaxActiveSequences ? { perModelMaxActiveSequences } : {}),
+    ...(enforceDiscoveredModelCaps !== undefined ? { enforceDiscoveredModelCaps } : {}),
+    ...(rawExperiment ? { experiment: rawExperiment } : {}),
     maxHierarchyDepth: readPosInt(
       raw.maxHierarchyDepth ?? env.CHEEPINFRA_MAX_HIERARCHY_DEPTH,
       2,

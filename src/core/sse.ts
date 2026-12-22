@@ -27,6 +27,8 @@ export interface ChatToolCall {
 }
 
 export interface ParsedSseEvent {
+  id?: string;
+  systemFingerprint?: string;
   firstToken: boolean;
   contentDelta: string;
   reasoningDelta: string;
@@ -37,6 +39,8 @@ export interface ParsedSseEvent {
 }
 
 export interface ResponseTapResult {
+  responseId?: string;
+  systemFingerprint?: string;
   ttftMs: number | null;
   usage: ParsedUsage;
   hasUsage: boolean;
@@ -302,10 +306,17 @@ export function parseSseDataLine(rawLine: string): ParsedSseEvent | null {
     toolCallDeltas = parseToolCallDeltas(delta.tool_calls);
   }
 
+  const id = typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : undefined;
+  const systemFingerprint =
+    typeof parsed.system_fingerprint === "string" && parsed.system_fingerprint.trim()
+      ? parsed.system_fingerprint.trim()
+      : undefined;
   const messageRec = asRecord(parsed.message);
   const usage = extractUsage(parsed.usage) ?? extractUsage(messageRec.usage);
   const cheepinfra = parseCheepInfraStreamMeta(parsed.cheepinfra);
   return {
+    ...(id ? { id } : {}),
+    ...(systemFingerprint ? { systemFingerprint } : {}),
     firstToken,
     contentDelta,
     reasoningDelta,
@@ -380,6 +391,8 @@ export function tapResponseStream(
   const startMs = opts.startMs ?? Date.now();
   const upstreamReader = response.body.getReader();
   let finalized = false;
+  let responseId: string | undefined;
+  let systemFingerprint: string | undefined;
   let ttftMs: number | null = null;
   let usage: ParsedUsage = {};
   let hasUsage = false;
@@ -390,6 +403,8 @@ export function tapResponseStream(
     finalized = true;
     try {
       opts.onComplete({
+        ...(responseId ? { responseId } : {}),
+        ...(systemFingerprint ? { systemFingerprint } : {}),
         ttftMs,
         usage,
         hasUsage,
@@ -403,6 +418,12 @@ export function tapResponseStream(
   if (isSse) {
     const inspector = new SseStreamInspector();
     const handleEvent = (evt: ParsedSseEvent) => {
+      if (evt.id && !responseId) {
+        responseId = evt.id;
+      }
+      if (evt.systemFingerprint && !systemFingerprint) {
+        systemFingerprint = evt.systemFingerprint;
+      }
       if (evt.firstToken && ttftMs === null) {
         ttftMs = Math.max(0, Date.now() - startMs);
       }
@@ -480,6 +501,16 @@ export function tapResponseStream(
         offset += ch.length;
       }
       const parsed = asRecord(JSON.parse(new TextDecoder().decode(merged)));
+      if (typeof parsed.id === "string" && parsed.id.trim() && !responseId) {
+        responseId = parsed.id.trim();
+      }
+      if (
+        typeof parsed.system_fingerprint === "string" &&
+        parsed.system_fingerprint.trim() &&
+        !systemFingerprint
+      ) {
+        systemFingerprint = parsed.system_fingerprint.trim();
+      }
       const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
       if (choices.length > 0) {
         const msg = asRecord(asRecord(choices[0]).message);

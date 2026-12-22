@@ -1,11 +1,24 @@
 import type { AutoBatchObservation, AutoBatchRecommendation } from "./auto-batch.js";
-import { computeBranchKey, computeHierarchicalCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
+import {
+  computeBranchKey,
+  computeHierarchicalCacheKey,
+  computeIsolatedCacheKey,
+  createRunId,
+  deduplicateTasks,
+} from "./cache-key.js";
 import type {
   ConcurrencyLease,
   ConcurrencyReleaseReason,
   GlobalConcurrencyBudget,
 } from "./concurrency-budget.js";
+import {
+  formatTenantScopedProjectId,
+  type ExperimentConfigSnapshot,
+  type ExperimentFallbackEvent,
+  type UnsupportedControlNotice,
+} from "./experiment.js";
 import { computePrefixAmortization, extractSwarmEscalations } from "./hierarchy.js";
+import type { ResearchTelemetryRecorder } from "./research-telemetry.js";
 import {
   LIVE_PROGRESS_TICK_MS,
   buildLiveSwarmSnapshot,
@@ -280,11 +293,17 @@ export interface SwarmWaveSchedulerRequestMeta {
   queueDepth?: number;
   physicalBatchOccupancy?: number;
   compiledBatchBucket?: number;
+  backendRequestId?: string;
+  responseId?: string;
 }
 
 export interface SwarmWaveSchedulerDeps {
   config: CheepInfraPluginConfig;
   telemetry: TelemetryTracker;
+  researchTelemetry?: ResearchTelemetryRecorder;
+  experimentSnapshot?: ExperimentConfigSnapshot;
+  recordFallback?: (event: Omit<ExperimentFallbackEvent, "tsIso" | "elapsedMs">) => void;
+  recordUnsupportedControl?: (notice: UnsupportedControlNotice) => void;
   concurrencyBudget?: GlobalConcurrencyBudget;
   fetchImpl: typeof fetch;
   getCachedModel: (modelId: string) => NormalizedModel | undefined;
@@ -398,6 +417,8 @@ type TurnWorkerOutcome =
       queueDepth?: number;
       physicalBatchOccupancy?: number;
       compiledBatchBucket?: number;
+      backendRequestId?: string;
+      responseId?: string;
     }
   | {
       kind: "retry";
@@ -421,14 +442,39 @@ export async function runMultiTurnSwarmWaves(
   const runId = createRunId();
 
   const modelMeta = deps.getCachedModel(opts.model);
-  const maxAgents = Math.max(
-    1,
-    Math.min(
-      modelMeta?.swarm.maxParallelAgents ?? deps.config.maxSwarmAgentsCap,
-      deps.config.maxSwarmAgentsCap,
-    ),
+  const expCfg = deps.experimentSnapshot?.config ?? deps.config.experiment;
+  const cacheSharing = expCfg?.cacheControls?.cacheSharing !== false;
+  const cachePinning = expCfg?.cacheControls?.cachePinning !== false;
+  const barrierOverride = expCfg?.cacheControls?.prefixBarrier ?? "auto";
+  const adaptiveBatching = expCfg?.adaptiveBatching !== false;
+  const configuredSeed =
+    typeof opts.seed === "number" && Number.isFinite(opts.seed)
+      ? Math.floor(opts.seed)
+      : typeof expCfg?.seed === "number" && Number.isFinite(expCfg.seed)
+        ? Math.floor(expCfg.seed)
+        : undefined;
+  const effectiveMaxTokens = opts.maxTokens ?? expCfg?.maxOutputTokens;
+  const effectiveTemperature = opts.temperature ?? expCfg?.temperature;
+  const scopedProjectId = formatTenantScopedProjectId(
+    deps.config.providerId,
+    expCfg?.tenantId,
+    expCfg?.experimentId,
   );
-  const tasks = deduplicateTasks(opts.tasks, maxAgents);
+  const emitFallback = (event: { kind: string; detail: string; from?: unknown; to?: unknown }) => {
+    deps.recordFallback?.(event);
+    if (!deps.recordFallback) {
+      deps.researchTelemetry?.recordFallback(event);
+    }
+  };
+  const emitUnsupported = (notice: UnsupportedControlNotice) => {
+    deps.recordUnsupportedControl?.(notice);
+    if (!deps.recordUnsupportedControl) {
+      deps.researchTelemetry?.recordUnsupportedControl(notice);
+    }
+  };
+
+  // Preserve 100% of submitted valid tasks — never truncate by concurrency or batch capacity!
+  const tasks = deduplicateTasks(opts.tasks);
   if (tasks.length === 0) {
     throw new Error("cheepinfra swarm waves require at least one task with a non-empty prompt.");
   }
@@ -443,8 +489,11 @@ export async function runMultiTurnSwarmWaves(
       : DEFAULT_TOOL_TIMEOUT_MS;
 
   const batchSize = tasks.length;
+  deps.researchTelemetry?.recordRequestedConcurrency(batchSize);
+  deps.researchTelemetry?.recordSwarmRunObserved(1);
   const effort = (
     opts.effort ??
+    expCfg?.reasoningEffort ??
     deps.config.defaultEffort ??
     modelMeta?.defaultEffort
   )?.toLowerCase();
@@ -466,39 +515,48 @@ export async function runMultiTurnSwarmWaves(
     prefixParts.push(`tools:${JSON.stringify(canonicalTools)}`);
   }
   const prefixText = prefixParts.join("\n\0\n");
-  const prefixFingerprint = prefixText ? computePrefixFingerprint(prefixText) : undefined;
-  const prefixBoundaryMsg = sharedPrefix ? 0 : undefined;
+  const prefixFingerprint =
+    cacheSharing && prefixText ? computePrefixFingerprint(prefixText) : undefined;
+  const prefixBoundaryMsg = cacheSharing && sharedPrefix ? 0 : undefined;
 
-  const cacheKey =
-    opts.cacheKey ??
-    computeHierarchicalCacheKey({
-      projectId: deps.config.providerId,
-      rootSessionId: sessionId,
-      sessionId,
-      canonicalPrefix: prefixText || undefined,
-      isSwarmCohort: true,
-    }).cacheKey;
+  const cacheKey = cacheSharing
+    ? opts.cacheKey ??
+      computeHierarchicalCacheKey({
+        projectId: scopedProjectId,
+        rootSessionId: sessionId,
+        sessionId,
+        canonicalPrefix: prefixText || undefined,
+        isSwarmCohort: true,
+      }).cacheKey
+    : computeIsolatedCacheKey({
+        experimentId: expCfg?.experimentId,
+        runId,
+        workerId: "cohort_disabled",
+      });
 
   const swarmScopeKey = `${opts.model}\0${swarmId}`;
   const sessionScopeKey = `${opts.model}\0${sessionId}`;
-  let activeAffinityToken =
-    opts.affinityToken ??
-    deps.getAffinityToken(swarmScopeKey) ??
-    deps.getAffinityToken(sessionScopeKey);
+  let activeAffinityToken = cacheSharing
+    ? opts.affinityToken ??
+      deps.getAffinityToken(swarmScopeKey) ??
+      deps.getAffinityToken(sessionScopeKey)
+    : undefined;
   const recordAffinity = (token: string | undefined) => {
-    if (!token) return;
+    if (!token || !cacheSharing) return;
     activeAffinityToken = token;
     deps.observeAffinityToken(swarmScopeKey, token);
     if (opts.sessionId) {
       deps.observeAffinityToken(sessionScopeKey, token);
     }
   };
-  if (opts.affinityToken) {
+  if (opts.affinityToken && cacheSharing) {
     recordAffinity(opts.affinityToken);
   }
 
-  const basePinTtlS = opts.pinTtlS ?? deps.config.defaultSwarmPinTtlS;
-  let currentPinTtlS = clampPinTtlS(basePinTtlS, modelMeta?.prefixCache?.maxPinTtlS);
+  const basePinTtlS = cachePinning ? opts.pinTtlS ?? deps.config.defaultSwarmPinTtlS : 0;
+  let currentPinTtlS = cachePinning
+    ? clampPinTtlS(basePinTtlS, modelMeta?.prefixCache?.maxPinTtlS)
+    : 0;
 
   if (deps.config.autoLoad) {
     opts.onProgress?.({
@@ -541,6 +599,46 @@ export async function runMultiTurnSwarmWaves(
       opts.signal.addEventListener("abort", onParentAbort, { once: true });
     }
   }
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  if (expCfg?.deadlineMs && expCfg.deadlineMs > 0) {
+    deadlineTimer = setTimeout(() => {
+      if (!masterController.signal.aborted) {
+        emitFallback({
+          kind: "experiment_deadline_exceeded",
+          detail: `Experiment deadline of ${expCfg.deadlineMs}ms elapsed.`,
+        });
+        masterController.abort(new DOMException("experiment_deadline_exceeded", "TimeoutError"));
+      }
+    }, expCfg.deadlineMs);
+    deadlineTimer.unref?.();
+  }
+  let seedRejectedByServer = false;
+  let cumulativePromptTokens = 0;
+  let cumulativeCompletionTokens = 0;
+  let tokenBudgetExceeded = false;
+  const maxPromptBudget = expCfg?.maxPromptTokensBudget;
+  const maxTotalBudget = expCfg?.maxTotalTokensBudget;
+  const checkTokenBudget = () => {
+    if (tokenBudgetExceeded) return;
+    if (maxPromptBudget !== undefined && cumulativePromptTokens > maxPromptBudget) {
+      tokenBudgetExceeded = true;
+      emitFallback({
+        kind: "token_budget_exceeded",
+        detail: `Prompt tokens (${cumulativePromptTokens}) exceeded maxPromptTokensBudget (${maxPromptBudget}).`,
+      });
+      masterController.abort(new DOMException("token_budget_exceeded", "AbortError"));
+    } else if (
+      maxTotalBudget !== undefined &&
+      cumulativePromptTokens + cumulativeCompletionTokens > maxTotalBudget
+    ) {
+      tokenBudgetExceeded = true;
+      emitFallback({
+        kind: "token_budget_exceeded",
+        detail: `Total tokens (${cumulativePromptTokens + cumulativeCompletionTokens}) exceeded maxTotalTokensBudget (${maxTotalBudget}).`,
+      });
+      masterController.abort(new DOMException("token_budget_exceeded", "AbortError"));
+    }
+  };
 
   const workers: WorkerState[] = tasks.map((task, idx) => {
     const initialMessages: ChatMessage[] = [];
@@ -605,21 +703,36 @@ export async function runMultiTurnSwarmWaves(
   let firstWavePromptTokens = 0;
   let firstWaveCachedTokens = 0;
   let firstWaveWorkerCount = 0;
+  const firstWaveWorkerPrompts: number[] = [];
+  const firstWaveWorkerCached: number[] = [];
+  const firstWaveAlignedTokens: number[] = [];
   const turnSummaries: SwarmWaveTurnSummary[] = [];
   const requestMeta: SwarmWaveSchedulerRequestMeta[] = [];
 
-  const autoBatchEnabled = deps.isExperimentalAutoBatchTpsEnabled?.() ?? false;
+  const autoBatchEnabled = adaptiveBatching && (deps.isExperimentalAutoBatchTpsEnabled?.() ?? false);
   const autoBatchRec =
     autoBatchEnabled && deps.getAutoBatchRecommendation
       ? deps.getAutoBatchRecommendation(opts.model)
       : undefined;
   const liveTracker = createLiveAutoBatchTracker(autoBatchRec);
-  const hintedBatch =
-    autoBatchRec?.targetBatchSize ??
-    deps.getRecommendedBatch(opts.model) ??
-    modelMeta?.swarm.recommendedBatchSize;
+  const fixedWaveCap =
+    !adaptiveBatching && expCfg?.fixedGlobalConcurrencyCap
+      ? Math.max(1, expCfg.fixedGlobalConcurrencyCap)
+      : !adaptiveBatching
+        ? Math.max(1, deps.config.globalMaxActiveSequences)
+        : undefined;
+  const hintedBatch = adaptiveBatching
+    ? autoBatchRec?.targetBatchSize ??
+      deps.getRecommendedBatch(opts.model) ??
+      modelMeta?.swarm.recommendedBatchSize
+    : fixedWaveCap;
   let currentWaveSize =
     hintedBatch !== undefined ? Math.max(1, Math.min(batchSize, hintedBatch)) : batchSize;
+  const waveCapCeiling = Math.max(
+    batchSize,
+    deps.config.maxSwarmAgentsCap,
+    modelMeta?.swarm.maxParallelAgents ?? 1,
+  );
 
   const getSettledCount = () => workers.reduce((acc, w) => acc + (w.settled ? 1 : 0), 0);
 
@@ -706,6 +819,8 @@ export async function runMultiTurnSwarmWaves(
     // 3-tier anti-thundering-herd warmup on Turn 1
     // Precedence: Path A (coalesce) -> Path B (/v1/prefix/warm) -> Path C (leader-stagger)
     if (
+      cacheSharing &&
+      barrierOverride !== "none" &&
       prefixText &&
       prefixFingerprint &&
       batchSize >= 2 &&
@@ -713,11 +828,13 @@ export async function runMultiTurnSwarmWaves(
     ) {
       const supportsSingleFlight =
         deps.config.sendExtensionHeaders &&
-        modelMeta?.prefixCache?.supportsSingleFlight === true;
+        modelMeta?.prefixCache?.supportsSingleFlight === true &&
+        barrierOverride !== "warm";
       const supportsWarm =
         deps.config.sendExtensionHeaders &&
         modelMeta?.prefixCache?.supportsPrefixWarm === true &&
-        !deps.isPrefixWarmUnsupported();
+        !deps.isPrefixWarmUnsupported() &&
+        barrierOverride !== "coalesce";
 
       if (supportsSingleFlight) {
         barrierMode = "coalesce";
@@ -751,10 +868,28 @@ export async function runMultiTurnSwarmWaves(
           recordAffinity(warmRes.affinityToken);
         } else {
           barrierMode = "none";
+          emitFallback({
+            kind: "prefix_warm_fallback",
+            detail: "Prefix warmup request failed or was unsupported; falling back to barrierMode=none.",
+            from: "warm",
+            to: "none",
+          });
         }
       } else {
         barrierMode = "none";
       }
+    } else if (!cacheSharing || barrierOverride === "none") {
+      barrierMode = "none";
+    }
+
+    for (const w of workers) {
+      deps.researchTelemetry?.spawnAgent({
+        agentId: w.id,
+        parentAgentId: sessionId,
+        rootSessionId: opts.sessionId ?? sessionId,
+        depth: 1,
+        role: opts.role ?? "worker",
+      });
     }
 
     let prefixKnownWarm = barrierMode === "warm" || barrierMode === "coalesce";
@@ -799,6 +934,7 @@ export async function runMultiTurnSwarmWaves(
         if (wave.length > peakWaveSize) peakWaveSize = wave.length;
 
         const useLeaderStagger =
+          cacheSharing &&
           !prefixKnownWarm &&
           wave.length >= 2 &&
           Boolean(prefixText) &&
@@ -877,19 +1013,30 @@ export async function runMultiTurnSwarmWaves(
 
               const workerStart = Date.now();
               const indexStr = `${worker.originalIndex + 1}/${batchSize}`;
+              const workerCacheKey = cacheSharing
+                ? cacheKey
+                : computeIsolatedCacheKey({
+                    experimentId: expCfg?.experimentId,
+                    runId,
+                    workerId: worker.id,
+                    turn,
+                    attempt: attempts,
+                  });
+              const useSeed = configuredSeed !== undefined && !seedRejectedByServer;
               const payload: Record<string, unknown> = {
                 model: opts.model,
                 messages: worker.messages,
                 stream: true,
                 stream_options: { include_usage: true },
-                prompt_cache_key: cacheKey,
+                prompt_cache_key: workerCacheKey,
               };
               if (canonicalTools.length > 0) {
                 payload.tools = canonicalTools;
               }
               if (effort) payload.reasoning_effort = effort;
-              if (typeof opts.maxTokens === "number") payload.max_tokens = opts.maxTokens;
-              if (typeof opts.temperature === "number") payload.temperature = opts.temperature;
+              if (typeof effectiveMaxTokens === "number") payload.max_tokens = effectiveMaxTokens;
+              if (typeof effectiveTemperature === "number") payload.temperature = effectiveTemperature;
+              if (useSeed) payload.seed = configuredSeed;
 
               const { signal: reqSignal, cleanup } = linkAbortSignals(
                 masterController.signal,
@@ -916,6 +1063,10 @@ export async function runMultiTurnSwarmWaves(
               let queueDepth: number | undefined;
               let physicalBatchOccupancy: number | undefined;
               let compiledBatchBucket: number | undefined;
+              let backendRequestId: string | undefined;
+              let responseId: string | undefined;
+              let responseSystemFingerprint: string | undefined;
+              let seedAppliedHeader: boolean | undefined;
               let streamMeta: CheepInfraStreamMeta | undefined;
               let countedInflight = false;
               let lease: ConcurrencyLease | undefined;
@@ -930,28 +1081,34 @@ export async function runMultiTurnSwarmWaves(
                   batchHint: wave.length,
                   agentIndex: indexStr,
                   sessionId,
-                  cacheKey,
-                  swarmId,
+                  cacheKey: workerCacheKey,
+                  ...(cacheSharing ? { swarmId } : {}),
                   branchKey: worker.branchKey,
                   waveId,
                   swarmSize: activeCount,
                   swarmRemaining: activeCount,
                   role: opts.role ?? "worker",
-                  ...(prefixFingerprint
+                  ...(cacheSharing && prefixFingerprint
                     ? {
                         prefixHash: prefixFingerprint.prefixHash,
                         prefixBytes: prefixFingerprint.prefixBytes,
                         ...(prefixBoundaryMsg !== undefined ? { prefixBoundaryMsg } : {}),
                       }
                     : {}),
-                  prefixBarrier: barrierMode,
-                  ...(activeAffinityToken ? { affinityToken: activeAffinityToken } : {}),
+                  prefixBarrier: cacheSharing ? barrierMode : "none",
+                  ...(cacheSharing && activeAffinityToken
+                    ? { affinityToken: activeAffinityToken }
+                    : {}),
                   pinTtlS: currentPinTtlS,
                 });
 
                 if (deps.concurrencyBudget) {
+                  deps.researchTelemetry?.setAgentState(worker.id, "blocked_budget", {
+                    detail: opts.model,
+                  });
                   lease = await deps.concurrencyBudget.acquire({
                     role: opts.role ?? "worker",
+                    modelId: opts.model,
                     swarmSize: batchSize,
                     swarmRemaining: activeCount,
                     sessionId,
@@ -969,6 +1126,20 @@ export async function runMultiTurnSwarmWaves(
                 if (activeInflight > turnPeakSimultaneous) {
                   turnPeakSimultaneous = activeInflight;
                 }
+                deps.researchTelemetry?.recordActualSimultaneous(activeInflight);
+                deps.researchTelemetry?.setAgentState(worker.id, "warming");
+                deps.researchTelemetry?.recordRequestStart({
+                  agentId: worker.id,
+                  role: opts.role ?? "worker",
+                  provider: "cheepinfra",
+                  model: opts.model,
+                  attempt: attempts,
+                  turn,
+                  cacheKey: workerCacheKey,
+                  swarmId,
+                  waveId,
+                  ...(useSeed ? { seed: configuredSeed } : {}),
+                });
                 tracker.state = "warming";
                 tracker.activeTool = undefined;
                 tracker.turn = turn;
@@ -998,6 +1169,8 @@ export async function runMultiTurnSwarmWaves(
                 const parsedHeaders = parseSwarmResponseHeaders(resp.headers);
                 reportedBatchSize = parsedHeaders.batchSize;
                 recommendedBatch = parsedHeaders.recommendedBatchSize;
+                backendRequestId = parsedHeaders.requestId;
+                seedAppliedHeader = parsedHeaders.seedApplied;
                 if (recommendedBatch !== undefined) {
                   deps.observeRecommendedBatch(opts.model, recommendedBatch);
                 }
@@ -1017,6 +1190,46 @@ export async function runMultiTurnSwarmWaves(
                 }
 
                 if (!resp.ok) {
+                  if (resp.status === 400 && useSeed) {
+                    const errBody = await resp.text().catch(() => "");
+                    if (/seed/i.test(errBody)) {
+                      const firstRejection = !seedRejectedByServer;
+                      seedRejectedByServer = true;
+                      leaseReleaseReason = "retry";
+                      if (firstRejection) {
+                        emitUnsupported({
+                          control: "seed",
+                          requested: configuredSeed,
+                          reason: "backend_rejected_seed_parameter",
+                        });
+                        emitFallback({
+                          kind: "seed_stripped_retry",
+                          detail: "Backend rejected seed parameter with HTTP 400; retrying without seed.",
+                          from: configuredSeed,
+                          to: null,
+                        });
+                      }
+                      deps.researchTelemetry?.recordRequestOutcome({
+                        agentId: worker.id,
+                        role: opts.role ?? "worker",
+                        provider: "cheepinfra",
+                        model: opts.model,
+                        status: "retry",
+                        attempt: attempts,
+                        httpStatus: resp.status,
+                        durationMs: Math.max(1, Date.now() - workerStart),
+                        backendRequestId,
+                        error: "seed_rejected_400",
+                      });
+                      return {
+                        kind: "retry",
+                        entry,
+                        status: resp.status,
+                        ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                      };
+                    }
+                    throw new Error(`HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 200)}` : ""}`);
+                  }
                   if (
                     RETRYABLE_HTTP_STATUSES.has(resp.status) &&
                     attempts < deps.config.maxRetries &&
@@ -1028,6 +1241,18 @@ export async function runMultiTurnSwarmWaves(
                       resp.headers.get("retry-after"),
                       deps.config.retryMaxDelayMs,
                     );
+                    deps.researchTelemetry?.recordRequestOutcome({
+                      agentId: worker.id,
+                      role: opts.role ?? "worker",
+                      provider: "cheepinfra",
+                      model: opts.model,
+                      status: "retry",
+                      attempt: attempts,
+                      httpStatus: resp.status,
+                      durationMs: Math.max(1, Date.now() - workerStart),
+                      backendRequestId,
+                      error: `HTTP ${resp.status}`,
+                    });
                     return {
                       kind: "retry",
                       entry,
@@ -1052,6 +1277,8 @@ export async function runMultiTurnSwarmWaves(
                   let sawDone = false;
 
                   const onEvent = (evt: {
+                    id?: string;
+                    systemFingerprint?: string;
                     firstToken: boolean;
                     contentDelta: string;
                     reasoningDelta: string;
@@ -1073,14 +1300,29 @@ export async function runMultiTurnSwarmWaves(
                       sawDone = true;
                       return;
                     }
+                    if (evt.id && !responseId) {
+                      responseId = evt.id;
+                    }
+                    if (evt.systemFingerprint && !responseSystemFingerprint) {
+                      responseSystemFingerprint = evt.systemFingerprint;
+                    }
                     if (evt.firstToken) {
                       prefixKnownWarm = true;
                       if (ttftMs === null) {
                         ttftMs = Math.max(0, Date.now() - workerStart);
                         tracker.ttftMs = ttftMs;
+                        deps.researchTelemetry?.recordRequestTtft({
+                          agentId: worker.id,
+                          role: opts.role ?? "worker",
+                          model: opts.model,
+                          ttftMs,
+                          backendRequestId: backendRequestId ?? responseId,
+                          responseId,
+                        });
                       }
                       if (tracker.state !== "streaming") {
                         tracker.state = "streaming";
+                        deps.researchTelemetry?.setAgentState(worker.id, "streaming");
                         emitWaveProgress(
                           "wave",
                           turn,
@@ -1143,6 +1385,16 @@ export async function runMultiTurnSwarmWaves(
                   toolCalls = toolAcc.finalize();
                 } else {
                   const jsonBody = asRecord(await resp.json());
+                  if (typeof jsonBody.id === "string" && jsonBody.id.trim() && !responseId) {
+                    responseId = jsonBody.id.trim();
+                  }
+                  if (
+                    typeof jsonBody.system_fingerprint === "string" &&
+                    jsonBody.system_fingerprint.trim() &&
+                    !responseSystemFingerprint
+                  ) {
+                    responseSystemFingerprint = jsonBody.system_fingerprint.trim();
+                  }
                   prefixKnownWarm = true;
                   if (isLeader) {
                     signalLeaderReady?.();
@@ -1189,9 +1441,38 @@ export async function runMultiTurnSwarmWaves(
                 queueDepth = mergedMeta.queueDepth;
                 physicalBatchOccupancy = mergedMeta.physicalBatchOccupancy;
                 compiledBatchBucket = mergedMeta.compiledBatchBucket;
+                const finalBackendRequestId = backendRequestId ?? responseId;
+
+                if (useSeed && !responseSystemFingerprint && seedAppliedHeader !== true) {
+                  emitUnsupported({
+                    control: "seed",
+                    requested: configuredSeed,
+                    reason: "backend_did_not_confirm_seed_determinism",
+                  });
+                }
 
                 const durationMs = Math.max(1, Date.now() - workerStart);
                 prefixKnownWarm = true;
+
+                deps.researchTelemetry?.recordRequestOutcome({
+                  agentId: worker.id,
+                  role: opts.role ?? "worker",
+                  provider: "cheepinfra",
+                  model: opts.model,
+                  status: "ok",
+                  attempt: attempts,
+                  httpStatus: resp.status,
+                  durationMs,
+                  ttftMs,
+                  backendRequestId: finalBackendRequestId,
+                  responseId,
+                  promptTokens,
+                  cachedTokens,
+                  completionTokens,
+                  serverBatchSize: reportedBatchSize,
+                  physicalBatchOccupancy,
+                  compiledBatchBucket,
+                });
 
                 return {
                   kind: "done",
@@ -1219,11 +1500,33 @@ export async function runMultiTurnSwarmWaves(
                   ...(queueDepth !== undefined ? { queueDepth } : {}),
                   ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
                   ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+                  ...(finalBackendRequestId ? { backendRequestId: finalBackendRequestId } : {}),
+                  ...(responseId ? { responseId } : {}),
                 };
               } catch (err) {
                 const durationMs = Math.max(1, Date.now() - workerStart);
-                const cancelled = isAbortError(err, opts.signal);
+                const cancelled = isAbortError(err, masterController.signal) || isAbortError(err, opts.signal);
                 leaseReleaseReason = cancelled ? "abort" : "error";
+                const finalBackendRequestId = backendRequestId ?? responseId;
+                deps.researchTelemetry?.recordRequestOutcome({
+                  agentId: worker.id,
+                  role: opts.role ?? "worker",
+                  provider: "cheepinfra",
+                  model: opts.model,
+                  status: cancelled ? "cancelled" : "error",
+                  attempt: attempts,
+                  durationMs,
+                  ttftMs,
+                  backendRequestId: finalBackendRequestId,
+                  responseId,
+                  promptTokens,
+                  cachedTokens,
+                  completionTokens,
+                  serverBatchSize: reportedBatchSize,
+                  physicalBatchOccupancy,
+                  compiledBatchBucket,
+                  error: err instanceof Error ? err.message : String(err),
+                });
                 return {
                   kind: "done",
                   worker,
@@ -1251,6 +1554,8 @@ export async function runMultiTurnSwarmWaves(
                   ...(queueDepth !== undefined ? { queueDepth } : {}),
                   ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
                   ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+                  ...(finalBackendRequestId ? { backendRequestId: finalBackendRequestId } : {}),
+                  ...(responseId ? { responseId } : {}),
                 };
               } finally {
                 if (countedInflight) {
@@ -1289,9 +1594,17 @@ export async function runMultiTurnSwarmWaves(
           }
 
           const w = outcome.worker;
+          cumulativePromptTokens += outcome.promptTokens;
+          cumulativeCompletionTokens += outcome.completionTokens;
+          checkTokenBudget();
           if (globalWaveCount === 1) {
             firstWavePromptTokens += outcome.promptTokens;
             firstWaveCachedTokens += outcome.cachedTokens;
+            firstWaveWorkerPrompts.push(outcome.promptTokens);
+            firstWaveWorkerCached.push(outcome.cachedTokens);
+            if (outcome.prefixAlignedTokens !== undefined && outcome.prefixAlignedTokens > 0) {
+              firstWaveAlignedTokens.push(outcome.prefixAlignedTokens);
+            }
           }
           w.turns += 1;
           w.retries += outcome.attempts;
@@ -1340,6 +1653,12 @@ export async function runMultiTurnSwarmWaves(
           if (outcome.compiledBatchBucket !== undefined) {
             w.compiledBatchBucket = outcome.compiledBatchBucket;
           }
+          if (outcome.backendRequestId !== undefined) {
+            (w as { backendRequestId?: string }).backendRequestId = outcome.backendRequestId;
+          }
+          if (outcome.responseId !== undefined) {
+            (w as { responseId?: string }).responseId = outcome.responseId;
+          }
 
           requestMeta.push({
             ttftMs: outcome.ttftMs,
@@ -1370,6 +1689,10 @@ export async function runMultiTurnSwarmWaves(
             ...(outcome.compiledBatchBucket !== undefined
               ? { compiledBatchBucket: outcome.compiledBatchBucket }
               : {}),
+            ...(outcome.backendRequestId !== undefined
+              ? { backendRequestId: outcome.backendRequestId }
+              : {}),
+            ...(outcome.responseId !== undefined ? { responseId: outcome.responseId } : {}),
           });
 
           if (!outcome.ok) {
@@ -1378,6 +1701,9 @@ export async function runMultiTurnSwarmWaves(
             w.error = outcome.error;
             w.status = outcome.cancelled ? "cancelled" : "error";
             w.settled = true;
+            deps.researchTelemetry?.setAgentState(w.id, outcome.cancelled ? "cancelled" : "error", {
+              detail: outcome.error,
+            });
             if (tr) {
               tr.state = outcome.cancelled ? "cancelled" : "error";
               tr.error = outcome.error;
@@ -1430,6 +1756,7 @@ export async function runMultiTurnSwarmWaves(
             });
             w.status = "ok";
             w.settled = true;
+            deps.researchTelemetry?.setAgentState(w.id, "done");
             if (tr) {
               tr.state = "done";
               tr.activeTool = undefined;
@@ -1440,9 +1767,20 @@ export async function runMultiTurnSwarmWaves(
 
         if (observedRecBatch !== undefined) {
           const prevWaveSize = currentWaveSize;
-          currentWaveSize = Math.max(1, Math.min(maxAgents, observedRecBatch));
-          if (autoBatchEnabled && currentWaveSize < prevWaveSize) {
-            liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+          if (!adaptiveBatching) {
+            if (observedRecBatch < prevWaveSize) {
+              emitFallback({
+                kind: "recommended_batch_ignored_fixed_cap",
+                detail: `Server recommended batch ${observedRecBatch} < fixed wave cap ${prevWaveSize}; keeping fixed wave cap because adaptiveBatching=false.`,
+                from: prevWaveSize,
+                to: observedRecBatch,
+              });
+            }
+          } else {
+            currentWaveSize = Math.max(1, Math.min(waveCapCeiling, observedRecBatch));
+            if (autoBatchEnabled && currentWaveSize < prevWaveSize) {
+              liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+            }
           }
         }
 
@@ -1492,6 +1830,14 @@ export async function runMultiTurnSwarmWaves(
           if (sawSaturation && (observedRecBatch === undefined || observedRecBatch >= wave.length)) {
             const steppedDown = stepDownWaveSize(wave.length, modelMeta);
             if (steppedDown < currentWaveSize) {
+              if (!adaptiveBatching) {
+                emitFallback({
+                  kind: "saturation_stepdown",
+                  detail: `Saturation (429/503) forced stepdown from ${currentWaveSize} to ${steppedDown} despite adaptiveBatching=false.`,
+                  from: currentWaveSize,
+                  to: steppedDown,
+                });
+              }
               currentWaveSize = steppedDown;
               deps.observeRecommendedBatch(opts.model, currentWaveSize);
               if (autoBatchEnabled) {
@@ -1559,6 +1905,11 @@ export async function runMultiTurnSwarmWaves(
           toolTimeoutMs,
           signal: masterController.signal,
           onToolStart: (entry) => {
+            deps.researchTelemetry?.recordToolStart({
+              agentId: entry.workerId,
+              toolName: entry.toolCall.function.name,
+              turn: entry.turn,
+            });
             const tr = trackers[entry.workerIndex];
             if (!tr) return;
             activeToolCounts.set(entry.workerIndex, (activeToolCounts.get(entry.workerIndex) ?? 0) + 1);
@@ -1574,6 +1925,11 @@ export async function runMultiTurnSwarmWaves(
             );
           },
           onToolEnd: (entry) => {
+            deps.researchTelemetry?.recordToolEnd({
+              agentId: entry.workerId,
+              toolName: entry.toolCall.function.name,
+              turn: entry.turn,
+            });
             const tr = trackers[entry.workerIndex];
             if (!tr) return;
             const remaining = Math.max(0, (activeToolCounts.get(entry.workerIndex) ?? 1) - 1);
@@ -1582,6 +1938,7 @@ export async function runMultiTurnSwarmWaves(
               tr.activeTool = undefined;
               if (!workers[entry.workerIndex]?.settled) {
                 tr.state = "queued";
+                deps.researchTelemetry?.setAgentState(entry.workerId, "queued");
               }
             }
           },
@@ -1600,7 +1957,9 @@ export async function runMultiTurnSwarmWaves(
           toolBarrierMs > 0
             ? Math.max(basePinTtlS, Math.ceil((toolBarrierMs / 1000) * 2))
             : basePinTtlS;
-        currentPinTtlS = clampPinTtlS(adaptiveRaw, modelMeta?.prefixCache?.maxPinTtlS);
+        currentPinTtlS = cachePinning
+          ? clampPinTtlS(adaptiveRaw, modelMeta?.prefixCache?.maxPinTtlS)
+          : 0;
 
         if (barrierRes.aborted) {
           cancelUnsettled();
@@ -1667,6 +2026,12 @@ export async function runMultiTurnSwarmWaves(
         ...(w.compiledBatchBucket !== undefined
           ? { compiledBatchBucket: w.compiledBatchBucket }
           : {}),
+        ...((w as { backendRequestId?: string }).backendRequestId !== undefined
+          ? { backendRequestId: (w as { backendRequestId?: string }).backendRequestId }
+          : {}),
+        ...((w as { responseId?: string }).responseId !== undefined
+          ? { responseId: (w as { responseId?: string }).responseId }
+          : {}),
         ...(w.retries > 0 ? { retries: w.retries } : {}),
       };
     });
@@ -1725,13 +2090,31 @@ export async function runMultiTurnSwarmWaves(
         : undefined;
 
     const escalations = extractSwarmEscalations(results);
+    if (escalations.length > 0) {
+      deps.researchTelemetry?.recordEscalation(escalations.length);
+    }
     const amortization = computePrefixAmortization({
       totalPromptTokens,
       durationMs: totalDurationMs,
       firstWavePromptTokens,
       firstWaveCachedTokens,
       firstWaveWorkerCount,
+      ...(firstWaveWorkerPrompts.length >= 2
+        ? {
+            workerPromptTokens: firstWaveWorkerPrompts,
+            workerCachedTokens: firstWaveWorkerCached,
+            ...(firstWaveAlignedTokens.length > 0
+              ? { measuredAlignedTokens: firstWaveAlignedTokens }
+              : {}),
+          }
+        : {}),
     });
+    if (amortization.generalizedPrefixCeiling) {
+      deps.researchTelemetry?.recordPrefixCeiling(amortization.generalizedPrefixCeiling);
+    }
+    if (estimatedInputSavingsUsd !== undefined) {
+      deps.researchTelemetry?.recordEstimatedInputSavingsUsd(estimatedInputSavingsUsd);
+    }
 
     const runResult: SwarmWaveRunResult = {
       runId,
@@ -1772,6 +2155,9 @@ export async function runMultiTurnSwarmWaves(
       firstWaveCacheHitPct: amortization.firstWaveCacheHitPct,
       firstWaveTheoreticalMaxCachePct: amortization.firstWaveTheoreticalMaxCachePct,
       firstWaveCacheEfficiencyPct: amortization.firstWaveCacheEfficiencyPct,
+      ...(amortization.generalizedPrefixCeiling
+        ? { generalizedPrefixCeiling: amortization.generalizedPrefixCeiling }
+        : {}),
       turnSummaries,
       results,
     };
@@ -1796,6 +2182,9 @@ export async function runMultiTurnSwarmWaves(
 
     return runResult;
   } finally {
+    if (deadlineTimer !== undefined) {
+      clearTimeout(deadlineTimer);
+    }
     if (tickTimer !== undefined) {
       clearInterval(tickTimer);
     }

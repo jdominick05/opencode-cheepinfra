@@ -17,6 +17,30 @@ export function computePrefixCacheKey(
   return `ci_pfx_${hash.digest("hex").slice(0, 16)}`;
 }
 
+/**
+ * Produces an isolated per-request / per-worker cache key used when
+ * `cacheSharing: false` so requests never share KV prefix cache entries.
+ */
+export function computeIsolatedCacheKey(opts: {
+  experimentId?: string;
+  runId: string;
+  workerId: string;
+  turn?: number;
+  attempt?: number;
+}): string {
+  const hash = createHash("sha256");
+  hash.update(opts.experimentId || "default");
+  hash.update("\0");
+  hash.update(opts.runId);
+  hash.update("\0");
+  hash.update(opts.workerId);
+  hash.update("\0");
+  hash.update(String(opts.turn ?? 1));
+  hash.update("\0");
+  hash.update(String(opts.attempt ?? 0));
+  return `ci_iso_${hash.digest("hex").slice(0, 16)}`;
+}
+
 export function computeBranchKey(sessionId: string): string {
   const digest = createHash("sha256")
     .update(sessionId || "default")
@@ -74,21 +98,48 @@ function sanitizeTaskId(rawId: string | undefined, fallbackIndex: number): strin
   return cleaned || `t${fallbackIndex}`;
 }
 
+export interface DeduplicateTasksOptions {
+  /** Optional explicit task count cap (never inferred from concurrency limits). */
+  maxTotalTasks?: number;
+  /** When true and valid tasks exceed maxTotalTasks, throw instead of truncating. */
+  strictLimit?: boolean;
+}
+
+/**
+ * Filters invalid/empty tasks and deduplicates task IDs without silently
+ * truncating submitted work against concurrency caps or physical batch capacity.
+ *
+ * When `opts.maxTotalTasks` is explicitly provided with `strictLimit: true`,
+ * throws an explicit Error if valid tasks exceed that limit.
+ */
 export function deduplicateTasks(
   tasks: SwarmTaskInput[],
-  maxAgents: number,
+  opts?: DeduplicateTasksOptions | number,
 ): Array<{ id: string; title: string; prompt: string }> {
-  const limit = Math.max(1, Math.floor(maxAgents));
+  const normalizedOpts: DeduplicateTasksOptions =
+    typeof opts === "number"
+      ? { maxTotalTasks: opts, strictLimit: false }
+      : opts ?? {};
+  const hasLimit =
+    typeof normalizedOpts.maxTotalTasks === "number" &&
+    Number.isFinite(normalizedOpts.maxTotalTasks);
+  const limit = hasLimit ? Math.max(1, Math.floor(normalizedOpts.maxTotalTasks!)) : undefined;
+  const strictLimit = Boolean(normalizedOpts.strictLimit);
+
   const used = new Set<string>();
   const out: Array<{ id: string; title: string; prompt: string }> = [];
 
-  for (let i = 0; i < tasks.length && out.length < limit; i++) {
+  for (let i = 0; i < tasks.length; i++) {
+    if (!strictLimit && limit !== undefined && out.length >= limit) {
+      break;
+    }
     const raw = tasks[i];
     if (!raw || typeof raw.prompt !== "string") continue;
     const prompt = raw.prompt.trim();
     if (!prompt) continue;
 
-    const title = typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : `Agent ${out.length + 1}`;
+    const title =
+      typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : `Agent ${out.length + 1}`;
     const baseId = sanitizeTaskId(raw.id, out.length + 1);
     let candidate = baseId;
     let suffix = 2;
@@ -98,6 +149,12 @@ export function deduplicateTasks(
     }
     used.add(candidate);
     out.push({ id: candidate, title, prompt });
+  }
+
+  if (strictLimit && limit !== undefined && out.length > limit) {
+    throw new Error(
+      `Submitted task count (${out.length}) exceeds configured task limit (${limit})`,
+    );
   }
 
   return out;

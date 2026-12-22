@@ -19,7 +19,7 @@ npx opencode-cheepinfra init
 Or target a custom endpoint:
 
 ```bash
-npx opencode-cheepinfra init --base-url http://your-tpu-host:8000/v1 --api-key-env CHEEPINFRA_API_KEY
+npx opencode-cheepinfra init --base-url http://your-cheepinfra-host:8000/v1 --api-key-env CHEEPINFRA_API_KEY
 ```
 
 Use `--global` to write `~/.config/opencode/opencode.json`, or `--dry-run` to preview without writing.
@@ -27,7 +27,7 @@ Use `--global` to write `~/.config/opencode/opencode.json`, or `--dry-run` to pr
 Verify backend connectivity and discovered capabilities:
 
 ```bash
-npx opencode-cheepinfra doctor --base-url http://your-tpu-host:8000/v1
+npx opencode-cheepinfra doctor --base-url http://your-cheepinfra-host:8000/v1
 ```
 
 ## example `opencode.json`
@@ -60,7 +60,17 @@ npx opencode-cheepinfra doctor --base-url http://your-tpu-host:8000/v1
 }
 ```
 
-## capabilities (v0.5.0)
+## capabilities (v0.6.0)
+
+### research readiness & headless experiment suite
+- **Unified global + per-model concurrency budget:** Enforces one shared active sequence cap (`globalMaxActiveSequences`) across all `cheepinfra` models, subject to stricter `perModelMaxActiveSequences` caps via a single unified priority waiter queue (no slot-holding deadlocks or cross-model head-of-line blocking), plus transition subscriptions and between-run `reset()`.
+- **Workload equivalence:** `deduplicateTasks()` preserves 100% of valid submitted tasks by default (throwing explicitly only when `strictLimit: true` is configured) — concurrency caps and physical batch sizes never silently discard tasks.
+- **Experimental controls & immutable snapshots (`src/core/experiment.ts`):** Freeze `ResearchExperimentConfig` into a SHA-256 hashed `ExperimentConfigSnapshot` covering `assignedTreatment` (recorded separately from `observedTreatment`), hard `single_agent` delegation block, fixed concurrency caps, `adaptiveBatching: false`, granular cache controls (`cacheSharing`, `cachePinning`, `prefixInheritance`, `prefixBarrier`), tenant isolation (`tenantId`), `seed` forwarding with unconfirmed/rejected control logging, token budgets, `deadlineMs`, and explicit `fallbackEvents` / `unsupportedControls`.
+- **Git worktree isolation (`src/core/workspace-isolation.ts`):** Opt-in detached worktree isolation (`tool_permissions: "edit_isolated"`, `workspace_isolation: true`) captures binary-safe worker diffs (including new files), validates patch integration in a staging worktree without dirtying the repo, reports exact conflicts, and cleans up all worktrees.
+- **JSONL + JSON research telemetry (`src/core/research-telemetry.ts`):** Schema-validated `cheepinfra.research.v1` event stream and receipts partitioned into `measured`, `derived`, and `unavailable`, with backend request IDs (`x-request-id` / `x-cheepinfra-request-id` / response `id`), exact piecewise-constant time-weighted concurrency & occupancy integrators, generalized prefix-cache ceiling (`computeGeneralizedPrefixCeiling`), zero prompt-text leakage, and `validateResearchEventLine` / `validateResearchReceipt`.
+- **Headless experiment runner SDK & CLI (`src/core/headless-runner.ts`, `src/cli.ts`):** Run controlled `single_agent`, `flat_swarm`, and `hierarchical_delegation` workloads without OpenCode Desktop GUI via `createHeadlessExperimentRunner()` or:
+  - `opencode-cheepinfra experiment run --config <path> [--out-dir <dir>] [--base-url <url>] [--api-key <key>]`
+  - `opencode-cheepinfra experiment validate --receipt <path> [--events <path>]`
 
 ### hierarchical multi-agent execution engine
 - **Global concurrency budget (`GlobalConcurrencyBudget`):** Enforces a configurable global active sequence cap (`globalMaxActiveSequences`, default `8`, env `CHEEPINFRA_GLOBAL_MAX_ACTIVE_SEQUENCES`) across `runParallelSwarm`, `runSwarmWaves`, and native OpenCode primary inference streams with priority admission (`verifier` > near-barrier straggler > `coordinator` > `worker` / `solo`), abort-safe queue cancellation, idempotent `lease.release()`, and unref'd safety lease timeouts.
