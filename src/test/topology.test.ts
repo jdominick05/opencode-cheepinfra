@@ -322,3 +322,78 @@ describe("barrier p95 and straggler telemetry", () => {
     assert.equal(/CheepInfra|CHEEPINFRA/.test(receipt), false);
   });
 });
+
+describe("hierarchy limits & byte-identical shared context inheritance", () => {
+  it("computes cycle-safe depth, enforces depth/task budgets, and preserves leading prefix bytes", () => {
+    const tracker = new SwarmTopologyTracker();
+    tracker.registerSession("root");
+    tracker.registerSession("child_1", { parentId: "root", agent: "cheepinfra" });
+    tracker.registerSession("grandchild_1", { parentId: "child_1", agent: "worker" });
+
+    assert.equal(tracker.getSessionDepth("root"), 0);
+    assert.equal(tracker.getSessionDepth("child_1"), 1);
+    assert.equal(tracker.getSessionDepth("grandchild_1"), 2);
+    assert.equal(tracker.getSessionContext("grandchild_1").depth, 2);
+
+    // Depth limits: default maxHierarchyDepth=2 allows spawning from root (0->1) and child (1->2), blocks grandchild (2->3)
+    const allowRoot = tracker.checkHierarchyLimits("root", 4, {
+      maxHierarchyDepth: 2,
+      maxHierarchyTasks: 10,
+    });
+    assert.equal(allowRoot.allowed, true);
+    assert.equal(allowRoot.spawnDepth, 1);
+
+    const allowChild = tracker.checkHierarchyLimits("child_1", 6, {
+      maxHierarchyDepth: 2,
+      maxHierarchyTasks: 10,
+    });
+    assert.equal(allowChild.allowed, true);
+    assert.equal(allowChild.spawnDepth, 2);
+
+    const denyGrandchild = tracker.checkHierarchyLimits("grandchild_1", 1, {
+      maxHierarchyDepth: 2,
+      maxHierarchyTasks: 10,
+    });
+    assert.equal(denyGrandchild.allowed, false);
+    assert.match(denyGrandchild.reason ?? "", /depth/i);
+
+    // Cumulative per-root task cap
+    assert.equal(tracker.reserveHierarchyTasks("root", 6), 6);
+    const denyTasks = tracker.checkHierarchyLimits("child_1", 5, {
+      maxHierarchyDepth: 2,
+      maxHierarchyTasks: 10,
+    });
+    assert.equal(denyTasks.allowed, false);
+    assert.match(denyTasks.reason ?? "", /task/i);
+
+    // Byte-identical shared context inheritance without duplicating prefix
+    const rootPrefix = "CANONICAL_REPO_INDEX_V1";
+    tracker.setSessionSharedContext("root", rootPrefix);
+    assert.equal(tracker.getInheritedSharedContext("grandchild_1"), rootPrefix);
+
+    const inheritedEmpty = tracker.resolveInheritedSharedContext("child_1", undefined, true);
+    assert.equal(inheritedEmpty.inherited, true);
+    assert.equal(inheritedEmpty.sharedContext, rootPrefix);
+
+    const inheritedPrepended = tracker.resolveInheritedSharedContext("child_1", "Child scope details", true);
+    assert.equal(inheritedPrepended.inherited, true);
+    assert.equal(inheritedPrepended.sharedContext, `${rootPrefix}\n\nChild scope details`);
+    assert.ok(inheritedPrepended.sharedContext!.startsWith(rootPrefix));
+
+    const alreadyPrefixed = tracker.resolveInheritedSharedContext(
+      "child_1",
+      `${rootPrefix}\n\nAlready there`,
+      true,
+    );
+    assert.equal(alreadyPrefixed.inherited, true);
+    assert.equal(alreadyPrefixed.sharedContext, `${rootPrefix}\n\nAlready there`);
+
+    const optOut = tracker.resolveInheritedSharedContext("child_1", "Isolated context", false);
+    assert.equal(optOut.inherited, false);
+    assert.equal(optOut.sharedContext, "Isolated context");
+
+    // Cleanup removes stored context
+    tracker.removeSession("root");
+    assert.equal(tracker.getInheritedSharedContext("root"), undefined);
+  });
+});

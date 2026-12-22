@@ -13,7 +13,7 @@ import {
 const PLUGIN_PACKAGE = "opencode-cheepinfra";
 const DEFAULT_BASE_URL = "https://api.cheepinfra.com/v1";
 const DEFAULT_API_KEY_ENV = "CHEEPINFRA_API_KEY";
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -76,7 +76,7 @@ function parseArgs(argv: string[]): ParsedArgs {
 
 function helpText(): string {
   return [
-    "opencode-cheepinfra — opencode v2 plugin setup for cheepinfra Cloud TPU inference",
+    "opencode-cheepinfra — opencode v2 plugin setup for cheepinfra parallel inference",
     "",
     "usage:",
     "  opencode-cheepinfra init [--base-url <url>] [--api-key-env <ENV>] [--experimental-auto-batch-tps] [--config <path> | --global] [--dry-run]",

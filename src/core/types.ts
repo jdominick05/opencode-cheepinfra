@@ -1,5 +1,42 @@
 import type { ChatToolCall } from "./sse.js";
 import type { AutoBatchObjective, AutoBatchReason } from "./auto-batch.js";
+import type { ConcurrencyBudgetSnapshot } from "./concurrency-budget.js";
+
+export type TopologyTreatment = "single_agent" | "flat_swarm" | "hierarchical_delegation";
+
+export interface SwarmEscalation {
+  needed: true;
+  reason: string;
+  blockingDecision: string;
+  options: string[];
+  affectedFiles?: string[];
+  workerId?: string;
+  taskTitle?: string;
+}
+
+export interface VerificationCheckResult {
+  name: string;
+  command?: string;
+  passed: boolean;
+  exitCode?: number;
+  durationMs: number;
+  summary: string;
+}
+
+export interface SwarmVerificationReport {
+  status: "accepted" | "rejected" | "skipped";
+  passed: boolean;
+  checks: VerificationCheckResult[];
+  verifierSummary?: string;
+  durationMs: number;
+}
+
+export interface PrefixAmortizationMetrics {
+  effectivePromptTokPerSec: number | null;
+  firstWaveCacheHitPct: number | null;
+  firstWaveTheoreticalMaxCachePct: number | null;
+  firstWaveCacheEfficiencyPct: number | null;
+}
 
 export type LiveSwarmWorkerState =
   | "queued"
@@ -163,6 +200,10 @@ export interface CheepInfraPluginConfig {
   defaultToolLoopPinTtlS: number;
   defaultSwarmPinTtlS: number;
   releaseTimeoutMs: number;
+  globalMaxActiveSequences: number;
+  maxHierarchyDepth: number;
+  maxHierarchyTasks: number;
+  requireVerification: boolean;
 }
 
 export interface SwarmTaskInput {
@@ -258,6 +299,16 @@ export interface SwarmRunResult {
   autoBatchTarget?: number;
   autoBatchReason?: AutoBatchReason;
   autoBatchObjective?: AutoBatchObjective;
+  escalations?: SwarmEscalation[];
+  escalationNeeded?: boolean;
+  verification?: SwarmVerificationReport;
+  effectivePromptTokPerSec?: number | null;
+  firstWaveCacheHitPct?: number | null;
+  firstWaveTheoreticalMaxCachePct?: number | null;
+  firstWaveCacheEfficiencyPct?: number | null;
+  inheritedSharedContext?: boolean;
+  hierarchyDepth?: number;
+  topologyTreatment?: TopologyTreatment;
   results: SwarmTaskResult[];
 }
 
@@ -378,6 +429,16 @@ export interface SwarmWaveRunResult {
   autoBatchTarget?: number;
   autoBatchReason?: AutoBatchReason;
   autoBatchObjective?: AutoBatchObjective;
+  escalations?: SwarmEscalation[];
+  escalationNeeded?: boolean;
+  verification?: SwarmVerificationReport;
+  effectivePromptTokPerSec?: number | null;
+  firstWaveCacheHitPct?: number | null;
+  firstWaveTheoreticalMaxCachePct?: number | null;
+  firstWaveCacheEfficiencyPct?: number | null;
+  inheritedSharedContext?: boolean;
+  hierarchyDepth?: number;
+  topologyTreatment?: TopologyTreatment;
   turnSummaries: SwarmWaveTurnSummary[];
   results: SwarmWaveWorkerResult[];
 }
@@ -427,6 +488,37 @@ export interface SessionTelemetrySnapshot {
   estimatedActualInputCostUsd: number | null;
   estimatedOutputCostUsd: number | null;
   inputSavingsPct: number | null;
+  topologyTreatment: TopologyTreatment;
+  maxHierarchyDepthObserved: number;
+  globalBudget: ConcurrencyBudgetSnapshot;
+  escalations: number;
+  verification: {
+    runs: number;
+    accepted: number;
+    rejected: number;
+    passRate: number | null;
+  };
+  frontierTokens: {
+    requests: number;
+    promptTokens: number;
+    cachedPromptTokens: number;
+    completionTokens: number;
+  };
+  delegatedTokens: {
+    requests: number;
+    promptTokens: number;
+    cachedPromptTokens: number;
+    completionTokens: number;
+  };
+  delegatedTokenSharePct: number | null;
+  prefixAmortization: {
+    lastEffectivePromptTokPerSec: number | null;
+    peakEffectivePromptTokPerSec: number | null;
+    lastFirstWaveCacheHitPct: number | null;
+    lastFirstWaveTheoreticalMaxCachePct: number | null;
+    lastFirstWaveCacheEfficiencyPct: number | null;
+    peakFirstWaveCacheEfficiencyPct: number | null;
+  };
   lastUpdatedAt: string | null;
 }
 
@@ -515,5 +607,24 @@ export function resolveConfig(
     defaultToolLoopPinTtlS: readPosInt(raw.defaultToolLoopPinTtlS, 15, 0),
     defaultSwarmPinTtlS: readPosInt(raw.defaultSwarmPinTtlS, 30, 0),
     releaseTimeoutMs: readPosInt(raw.releaseTimeoutMs, 2_000, 100),
+    globalMaxActiveSequences: readPosInt(
+      raw.globalMaxActiveSequences ?? env.CHEEPINFRA_GLOBAL_MAX_ACTIVE_SEQUENCES,
+      8,
+      1,
+    ),
+    maxHierarchyDepth: readPosInt(
+      raw.maxHierarchyDepth ?? env.CHEEPINFRA_MAX_HIERARCHY_DEPTH,
+      2,
+      1,
+    ),
+    maxHierarchyTasks: readPosInt(
+      raw.maxHierarchyTasks ?? env.CHEEPINFRA_MAX_HIERARCHY_TASKS,
+      32,
+      1,
+    ),
+    requireVerification: readBool(
+      raw.requireVerification ?? env.CHEEPINFRA_REQUIRE_VERIFICATION,
+      false,
+    ),
   };
 }

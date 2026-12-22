@@ -1,6 +1,6 @@
 # opencode-cheepinfra
 
-Official OpenCode v2 plugin optimizing agentic coding workflows for **cheepinfra** Cloud TPU parallel batching and shared prefix KV-caching.
+Official OpenCode v2 plugin optimizing agentic coding workflows for **cheepinfra** parallel batching and shared prefix KV-caching.
 
 ## requirements
 
@@ -60,7 +60,15 @@ npx opencode-cheepinfra doctor --base-url http://your-tpu-host:8000/v1
 }
 ```
 
-## capabilities (v0.4.0)
+## capabilities (v0.5.0)
+
+### hierarchical multi-agent execution engine
+- **Global concurrency budget (`GlobalConcurrencyBudget`):** Enforces a configurable global active sequence cap (`globalMaxActiveSequences`, default `8`, env `CHEEPINFRA_GLOBAL_MAX_ACTIVE_SEQUENCES`) across `runParallelSwarm`, `runSwarmWaves`, and native OpenCode primary inference streams with priority admission (`verifier` > near-barrier straggler > `coordinator` > `worker` / `solo`), abort-safe queue cancellation, idempotent `lease.release()`, and unref'd safety lease timeouts.
+- **Dynamic slot reclamation:** Acquires slots strictly around active inference requests and releases them immediately on stream/JSON completion, error, abort, or before retry backoff sleeps — never while blocked inside `executeToolBarrier` — handing freed capacity to waiting siblings, grandchildren, or verifiers while preserving paused KV prefixes via `x-cheepinfra-cache-pin-ttl-s`.
+- **Hard hierarchy limits & byte-identical context inheritance:** Tracks cycle-safe session depth (`maxHierarchyDepth`, default `2`, env `CHEEPINFRA_MAX_HIERARCHY_DEPTH`) and per-root cumulative delegated task budgets (`maxHierarchyTasks`, default `32`, env `CHEEPINFRA_MAX_HIERARCHY_TASKS`) inside `SwarmTopologyTracker`. Nested `cheepinfra_swarm` calls inherit ancestor canonical `shared_context` verbatim (enabled by default via `inherit_shared_context: true`) and anchor `prompt_cache_key` and `swarmId` on `rootSessionId`.
+- **Structured frontier escalation contract:** Deterministic parser extracts fenced ```` ```cheepinfra-escalation ```` blocks (or explicit JSON escalation envelopes) without false positives on prose/code, surfacing `escalations` / `escalationNeeded` in swarm results, receipts, metadata, and session telemetry.
+- **Independent verification gate (fail-closed):** Opt-in via `require_verification: true` (or `CHEEPINFRA_REQUIRE_VERIFICATION=1`), `verification_commands`, or `verification_prompt`. Executes commands through the host OpenCode shell tool (`toolCtx.tool.call`) and runs an independent verifier pass (`x-cheepinfra-role: verifier`, highest budget priority), failing closed (`status: "rejected"`) on any failed check, missing executor, or malformed verdict.
+- **3-way research telemetry:** Tracks `topologyTreatment` (`single_agent` | `flat_swarm` | `hierarchical_delegation`), `maxHierarchyDepthObserved`, live `globalBudget` (active/max/peak/slot reclamations/queue wait), read-only cross-provider frontier-vs-delegated token share (`frontierTokens`, `delegatedTokens`, `delegatedTokenSharePct`), prefix amortization (`effectivePromptTokPerSec`, `firstWaveCacheHitPct`, `firstWaveTheoreticalMaxCachePct`, `firstWaveCacheEfficiencyPct`), `escalations`, and `verification` pass rates across `/cheepinfra-status`, `./rpc`, and Desktop GUI `swarm-inspector`.
 
 ### live Swarming UX & native Desktop GUI plugin (`./gui-experimental`)
 - Real-time streaming snapshots track per-worker lifecycle (`queued` -> `warming` -> `streaming` -> `tool` -> `done` / `error` / `cancelled`), active tool name, streamed token estimates reconciled to exact `usage.completion_tokens`, and live aggregate `tok/s`.

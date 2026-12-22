@@ -23,6 +23,7 @@ export interface SessionTopologyContext {
   sessionId: string;
   parentId?: string;
   rootSessionId: string;
+  depth: number;
   isSwarmCohort: boolean;
   role: SwarmRole;
   swarmId: string;
@@ -34,10 +35,22 @@ export interface SessionTopologyContext {
   adaptivePinTtlS: number;
 }
 
+export interface HierarchyLimitCheckResult {
+  allowed: boolean;
+  reason?: string;
+  currentDepth: number;
+  spawnDepth: number;
+  maxHierarchyDepth: number;
+  usedTasks: number;
+  requestedTasks: number;
+  maxHierarchyTasks: number;
+}
+
 interface RootCohortState {
   waveNum: number;
   burstChildren: Set<string>;
   recentToolDurationsMs: number[];
+  totalDelegatedTasks: number;
 }
 
 interface InflightEntry {
@@ -58,6 +71,7 @@ export class SwarmTopologyTracker {
   private readonly roots = new Map<string, RootCohortState>();
   private readonly inflightByRoot = new Map<string, Map<string, InflightEntry>>();
   private readonly inflightOrderBySession = new Map<string, string[]>();
+  private readonly sharedContextBySession = new Map<string, string>();
   private anonymousReqSeq = 0;
 
   private ensureRootState(rootSessionId: string): RootCohortState {
@@ -67,6 +81,7 @@ export class SwarmTopologyTracker {
         waveNum: 0,
         burstChildren: new Set(),
         recentToolDurationsMs: [],
+        totalDelegatedTasks: 0,
       };
       this.roots.set(rootSessionId, state);
     }
@@ -226,6 +241,12 @@ export class SwarmTopologyTracker {
     existing.rootSessionId = resolvedRoot;
     if (prevRoot !== resolvedRoot) {
       this.refreshDescendantRoots();
+      const oldRootState = this.roots.get(prevRoot);
+      if (oldRootState && oldRootState.totalDelegatedTasks > 0) {
+        const destState = this.ensureRootState(resolvedRoot);
+        destState.totalDelegatedTasks += oldRootState.totalDelegatedTasks;
+        oldRootState.totalDelegatedTasks = 0;
+      }
       // Move any in-flight entries recorded under the old root to the resolved root.
       const oldInflight = this.inflightByRoot.get(prevRoot);
       if (oldInflight) {
@@ -299,6 +320,7 @@ export class SwarmTopologyTracker {
 
     const rootSessionId = this.resolveRootSessionId(id);
     this.nodes.delete(id);
+    this.sharedContextBySession.delete(id);
 
     // Clean up any in-flight entries owned by this session
     const order = this.inflightOrderBySession.get(id);
@@ -372,6 +394,23 @@ export class SwarmTopologyTracker {
     return reqId;
   }
 
+  touchRequest(
+    sessionId: string,
+    requestId: string,
+    timeoutMs: number = DEFAULT_INFLIGHT_TTL_MS,
+    nowMs: number = Date.now(),
+  ): void {
+    const id = sessionId.trim();
+    const reqId = requestId.trim();
+    if (!id || !reqId) return;
+    const rootSessionId = this.resolveRootSessionId(id);
+    const rootMap = this.inflightByRoot.get(rootSessionId);
+    const entry = rootMap?.get(reqId);
+    if (!entry) return;
+    const ttl = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_INFLIGHT_TTL_MS;
+    entry.expiresAtMs = nowMs + ttl;
+  }
+
   endRequest(sessionId: string, requestId?: string, nowMs: number = Date.now()): void {
     const id = sessionId.trim();
     if (!id) return;
@@ -411,6 +450,195 @@ export class SwarmTopologyTracker {
     if (rootState.recentToolDurationsMs.length > MAX_RECENT_TOOL_SAMPLES) {
       rootState.recentToolDurationsMs.shift();
     }
+  }
+
+  getSessionDepth(sessionId: string): number {
+    const id = sessionId.trim();
+    if (!id) return 0;
+    const visited = new Set<string>([id]);
+    let current = id;
+    let depth = 0;
+    while (true) {
+      const parentId = this.nodes.get(current)?.parentId;
+      if (!parentId || visited.has(parentId)) {
+        return depth;
+      }
+      visited.add(parentId);
+      current = parentId;
+      depth += 1;
+    }
+  }
+
+  checkHierarchyLimits(
+    sessionId: string,
+    requestedTasks: number,
+    limits: { maxHierarchyDepth: number; maxHierarchyTasks: number },
+  ): HierarchyLimitCheckResult {
+    const id = sessionId.trim();
+    const currentDepth = this.getSessionDepth(id);
+    const spawnDepth = currentDepth + 1;
+    const rootSessionId = id ? this.resolveRootSessionId(id) : id;
+    const usedTasks = this.roots.get(rootSessionId)?.totalDelegatedTasks ?? 0;
+    const req = Math.max(0, Math.floor(Number.isFinite(requestedTasks) ? requestedTasks : 0));
+    const maxHierarchyDepth = Math.max(1, Math.floor(limits.maxHierarchyDepth));
+    const maxHierarchyTasks = Math.max(1, Math.floor(limits.maxHierarchyTasks));
+
+    if (spawnDepth > maxHierarchyDepth) {
+      return {
+        allowed: false,
+        reason: `Hierarchy depth limit exceeded: spawning workers from depth ${currentDepth} would reach depth ${spawnDepth} (maxHierarchyDepth=${maxHierarchyDepth}).`,
+        currentDepth,
+        spawnDepth,
+        maxHierarchyDepth,
+        usedTasks,
+        requestedTasks: req,
+        maxHierarchyTasks,
+      };
+    }
+
+    if (usedTasks + req > maxHierarchyTasks) {
+      return {
+        allowed: false,
+        reason: `Hierarchy task budget exceeded: requesting ${req} task(s) with ${usedTasks} already delegated would reach ${usedTasks + req} (maxHierarchyTasks=${maxHierarchyTasks}).`,
+        currentDepth,
+        spawnDepth,
+        maxHierarchyDepth,
+        usedTasks,
+        requestedTasks: req,
+        maxHierarchyTasks,
+      };
+    }
+
+    return {
+      allowed: true,
+      currentDepth,
+      spawnDepth,
+      maxHierarchyDepth,
+      usedTasks,
+      requestedTasks: req,
+      maxHierarchyTasks,
+    };
+  }
+
+  reserveHierarchyTasks(sessionId: string, count: number): number {
+    const id = sessionId.trim();
+    if (!id) return 0;
+    if (!this.nodes.has(id)) {
+      this.registerSession(id);
+    }
+    const rootSessionId = this.resolveRootSessionId(id);
+    const rootState = this.ensureRootState(rootSessionId);
+    const add = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0));
+    rootState.totalDelegatedTasks += add;
+    return rootState.totalDelegatedTasks;
+  }
+
+  /**
+   * Atomically checks depth & cumulative per-root task limits and reserves the
+   * requested task count in a single synchronous step when allowed. Never
+   * consumes budget when rejected.
+   */
+  checkAndReserveHierarchyTasks(
+    sessionId: string,
+    requestedTasks: number,
+    limits: { maxHierarchyDepth: number; maxHierarchyTasks: number },
+  ): HierarchyLimitCheckResult {
+    const check = this.checkHierarchyLimits(sessionId, requestedTasks, limits);
+    if (!check.allowed) {
+      return check;
+    }
+    this.reserveHierarchyTasks(sessionId, check.requestedTasks);
+    return check;
+  }
+
+  /**
+   * Releases previously reserved hierarchy tasks when pre-dispatch validation
+   * fails before any worker request is launched.
+   */
+  releaseHierarchyTasks(sessionId: string, count: number): number {
+    const id = sessionId.trim();
+    if (!id) return 0;
+    const rootSessionId = this.resolveRootSessionId(id);
+    const rootState = this.roots.get(rootSessionId);
+    if (!rootState) return 0;
+    const sub = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0));
+    rootState.totalDelegatedTasks = Math.max(0, rootState.totalDelegatedTasks - sub);
+    return rootState.totalDelegatedTasks;
+  }
+
+  setSessionSharedContext(sessionId: string, sharedContext: string): void {
+    const id = sessionId.trim();
+    if (!id) return;
+    const trimmed = sharedContext.trim();
+    if (!trimmed) {
+      this.sharedContextBySession.delete(id);
+      return;
+    }
+    this.sharedContextBySession.set(id, trimmed);
+  }
+
+  getInheritedSharedContext(sessionId: string): string | undefined {
+    const id = sessionId.trim();
+    if (!id) return undefined;
+    const visited = new Set<string>();
+    let current: string | undefined = id;
+    while (current && !visited.has(current)) {
+      visited.add(current);
+      const ctx = this.sharedContextBySession.get(current);
+      if (ctx) return ctx;
+      current = this.nodes.get(current)?.parentId;
+    }
+    return undefined;
+  }
+
+  resolveInheritedSharedContext(
+    sessionId: string,
+    childContext?: string,
+    inherit: boolean = true,
+  ): { sharedContext?: string; inherited: boolean } {
+    const trimmedChild = childContext?.trim() || undefined;
+    if (!inherit) {
+      return {
+        ...(trimmedChild ? { sharedContext: trimmedChild } : {}),
+        inherited: false,
+      };
+    }
+
+    const id = sessionId.trim();
+    let ancestor: string | undefined;
+    if (id) {
+      const visited = new Set<string>([id]);
+      let current = this.nodes.get(id)?.parentId;
+      while (current && !visited.has(current)) {
+        visited.add(current);
+        const found = this.sharedContextBySession.get(current);
+        if (found) {
+          ancestor = found;
+          break;
+        }
+        current = this.nodes.get(current)?.parentId;
+      }
+      if (!ancestor) {
+        ancestor = this.sharedContextBySession.get(id);
+      }
+    }
+
+    if (!ancestor) {
+      return {
+        ...(trimmedChild ? { sharedContext: trimmedChild } : {}),
+        inherited: false,
+      };
+    }
+    if (!trimmedChild) {
+      return { sharedContext: ancestor, inherited: true };
+    }
+    if (trimmedChild === ancestor || trimmedChild.startsWith(ancestor)) {
+      return { sharedContext: trimmedChild, inherited: true };
+    }
+    return {
+      sharedContext: `${ancestor}\n\n${trimmedChild}`,
+      inherited: true,
+    };
   }
 
   hasActiveChildren(rootSessionId: string): boolean {
@@ -485,6 +713,7 @@ export class SwarmTopologyTracker {
       sessionId: id,
       ...(parentId ? { parentId } : {}),
       rootSessionId,
+      depth: this.getSessionDepth(id),
       isSwarmCohort,
       role,
       swarmId: deriveCohortSwarmId(opts?.projectId ?? "default", rootSessionId),

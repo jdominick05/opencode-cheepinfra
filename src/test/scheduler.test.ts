@@ -1204,4 +1204,127 @@ describe("CheepInfraClient.runSwarmWaves integration", () => {
       await server.close();
     }
   });
+
+  it("releases global concurrency slots before executeToolBarrier so sibling swarms reclaim them immediately", async () => {
+    const server = await listenMockServer(async (req, res) => {
+      if (req.method === "GET" && req.url === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "reclaim-model",
+                cheepinfra: {
+                  status: "ready",
+                  swarm: { max_parallel_agents: 4, optimal_batch_sizes: [1, 2, 4] },
+                  prefix_cache: { supports_single_flight: true },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        const chunks: Buffer[] = [];
+        for await (const ch of req) {
+          chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          messages: Array<{ role: string; content?: string }>;
+        };
+        const lastRole = body.messages[body.messages.length - 1]?.role;
+        const userText = body.messages.find((m) => m.role === "user")?.content ?? "";
+
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (userText.includes("need-tool") && lastRole === "user") {
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      { index: 0, id: "call_1", type: "function", function: { name: "read", arguments: '{"path":"a.ts"}' } },
+                    ],
+                  },
+                },
+              ],
+            })}\n\n`,
+          );
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+        const finalText = userText.includes("sibling")
+          ? "sibling-ok"
+          : 'done\n```cheepinfra-escalation\n{"needed":true,"reason":"Need decision","blockingDecision":"Pick option","options":["A","B"]}\n```';
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: finalText } }] })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            usage: { prompt_tokens: 400, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 200 } },
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(204).end();
+    });
+
+    try {
+      const client = new CheepInfraClient(
+        resolveConfig({
+          baseUrl: server.url,
+          autoLoad: false,
+          globalMaxActiveSequences: 1,
+        }),
+      );
+      await client.discoverModels();
+
+      let siblingCompletedWhileToolBlocked = false;
+      let releaseTool!: () => void;
+      const toolGate = new Promise<void>((resolve) => {
+        releaseTool = resolve;
+      });
+      let activeBudgetDuringTool = -1;
+
+      const wavePromise = client.runSwarmWaves({
+        model: "reclaim-model",
+        tools: SAMPLE_TOOLS,
+        tasks: [{ id: "w1", title: "W1", prompt: "need-tool" }],
+        executeTool: async () => {
+          activeBudgetDuringTool = client.getConcurrencyBudget().snapshot().currentActive;
+          await toolGate;
+          return { ok: true };
+        },
+      });
+
+      // Wait until tool barrier starts.
+      while (activeBudgetDuringTool === -1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(
+        activeBudgetDuringTool,
+        0,
+        "Expected slot to be released BEFORE executeToolBarrier runs",
+      );
+
+      // Sibling swarm MUST complete immediately while wave worker is blocked on the tool!
+      const siblingRes = await client.runParallelSwarm({
+        model: "reclaim-model",
+        tasks: [{ id: "sib", title: "Sibling", prompt: "sibling" }],
+      });
+      siblingCompletedWhileToolBlocked = siblingRes.results[0]?.content === "sibling-ok";
+      releaseTool();
+
+      const waveRes = await wavePromise;
+      assert.equal(siblingCompletedWhileToolBlocked, true);
+      assert.equal(waveRes.escalationNeeded, true);
+      assert.equal(waveRes.escalations?.length, 1);
+      assert.equal(waveRes.results[0]?.status, "ok");
+    } finally {
+      await server.close();
+    }
+  });
 });

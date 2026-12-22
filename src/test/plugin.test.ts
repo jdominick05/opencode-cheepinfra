@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { Effect, Schema } from "effect";
 import { Model, Provider, type Plugin } from "@opencode/plugin";
 import { runCli } from "../cli.js";
+import { GlobalConcurrencyBudget, tapResponseStream } from "../core/index.js";
 import { buildProviderModels, createCheepInfraPlugin, mapRequestKindToPhase } from "../plugin.js";
 
 interface CapturedRequest {
@@ -567,10 +568,10 @@ describe("opencode-cheepinfra plugin & cli", () => {
     assert.ok(releaseCall);
     assert.equal(JSON.parse(releaseCall.body).reason, "idle");
 
-    // 9. Cleanup disposes all registrations (including cross-provider delegation hook)
+    // 9. Cleanup disposes all registrations (including cross-provider delegation & read-only frontier usage hooks)
     assert.equal(typeof cleanup, "function");
     await (cleanup as () => Promise<void>)();
-    assert.equal(disposedCount, 9);
+    assert.equal(disposedCount, 10);
   });
 
   it("strips pre-existing x-cheepinfra-* headers and skips extension endpoints when sendExtensionHeaders is false", async () => {
@@ -2128,6 +2129,764 @@ describe("opencode-cheepinfra plugin & cli", () => {
         };
         await crossHook.cb(childInput);
         assert.equal(childInput.system.length, 0);
+      } finally {
+        await (cleanup as () => Promise<void>)();
+      }
+    } finally {
+      customServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => customServer.close(() => resolve()));
+    }
+  });
+
+  it("enforces hierarchy limits, inherits byte-identical shared_context & root cache keys, observes frontier usage read-only, runs verifier gate, and reclaims native HTTP slots", async () => {
+    const reqLog: Array<{ headers: http.IncomingHttpHeaders; body: Record<string, unknown> }> = [];
+    const customServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (req.method === "GET" && url.pathname === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "hier-model",
+                cheepinfra: {
+                  status: "ready",
+                  swarm: { max_parallel_agents: 8, optimal_batch_sizes: [1, 4, 8] },
+                  prefix_cache: { supports_single_flight: true },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
+        const parsed = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+        reqLog.push({ headers: req.headers, body: parsed });
+        const role = req.headers["x-cheepinfra-role"];
+        const reply =
+          role === "verifier"
+            ? 'Verified.\n```cheepinfra-verification\n{"passed":true,"summary":"Shell check and output verified."}\n```'
+            : "worker-complete";
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            usage: { prompt_tokens: 500, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 400 } },
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+
+      res.writeHead(204).end();
+    });
+
+    await new Promise<void>((resolve) => customServer.listen(0, "127.0.0.1", resolve));
+    const customUrl = `http://127.0.0.1:${(customServer.address() as AddressInfo).port}/v1`;
+
+    try {
+      const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void; opts?: { providerID?: string } }>>();
+      const tools = new Map<string, any>();
+      const commands = new Map<string, any>();
+      const synthetics: any[] = [];
+      const shellCalls: Array<{ id: string; args: unknown }> = [];
+      const sessions = new Map<string, { id: string; parentID?: string; agent?: string }>([
+        ["ses_root", { id: "ses_root" }],
+        ["ses_child", { id: "ses_child", parentID: "ses_root", agent: "cheepinfra" }],
+        ["ses_grand", { id: "ses_grand", parentID: "ses_child", agent: "worker" }],
+      ]);
+
+      const mockCtx = {
+        location: { project: { id: "proj_hier" } },
+        options: { baseUrl: customUrl, maxHierarchyDepth: 2, maxHierarchyTasks: 6 },
+        provider: {
+          transform: async () => ({ dispose: async () => {} }),
+          reload: async () => {},
+        },
+        agent: {
+          transform: async () => ({ dispose: async () => {} }),
+          reload: async () => {},
+        },
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => sessions.get(sessionID),
+          hook: async (name: string, cb: any, opts?: { providerID?: string }) => {
+            const list = hooks.get(name) ?? [];
+            list.push({ cb, opts });
+            hooks.set(name, list);
+            return { dispose: async () => {} };
+          },
+          synthetic: async (payload: any) => {
+            synthetics.push(payload);
+          },
+        },
+        tool: {
+          list: async () => [
+            {
+              id: "bash",
+              name: "bash",
+              description: "Execute shell command",
+              input: Schema.Struct({ command: Schema.String }),
+              execute: async () => ({ exitCode: 0, output: "unused" }),
+            },
+          ],
+          transform: async (cb: any) => {
+            cb({ add: (spec: any) => tools.set(spec.name, spec) });
+            return { dispose: async () => {} };
+          },
+          hook: async () => ({ dispose: async () => {} }),
+        },
+        command: {
+          transform: async (cb: any) => {
+            cb({ add: (spec: any) => commands.set(spec.name, spec) });
+            return { dispose: async () => {} };
+          },
+        },
+        event: {
+          subscribe: () => ({
+            [Symbol.asyncIterator]: () => ({
+              next: async () => ({ value: undefined, done: true }),
+              return: async () => ({ value: undefined, done: true }),
+            }),
+          }),
+        },
+      } as unknown as Plugin.Context;
+
+      const plugin = createCheepInfraPlugin({
+        baseUrl: customUrl,
+        maxHierarchyDepth: 2,
+        maxHierarchyTasks: 6,
+      });
+      const cleanup = await plugin.setup(mockCtx);
+      try {
+        const swarmTool = tools.get("cheepinfra_swarm");
+        assert.ok(swarmTool);
+
+        const makeToolCtx = (sessionID: string) => ({
+          sessionID,
+          signal: new AbortController().signal,
+          progress: async () => {},
+          tool: {
+            call: (id: string, args: unknown) => {
+              shellCalls.push({ id, args });
+              return Effect.succeed({ exitCode: 0, output: "ok 10 tests" });
+            },
+          },
+        });
+
+        // 1. Root swarm (depth 0 -> 1) establishes canonical shared context
+        const rootRes = await swarmTool.execute(
+          {
+            shared_context: "ROOT_CANONICAL_PREFIX",
+            tasks: [{ id: "r1", title: "Root Task", prompt: "analyze root" }],
+          },
+          makeToolCtx("ses_root"),
+        );
+        assert.equal(rootRes.metadata.hierarchyDepth, 1);
+        assert.equal(rootRes.metadata.topologyTreatment, "flat_swarm");
+        assert.equal(rootRes.metadata.inheritedSharedContext, false);
+        const rootCacheKey = reqLog[0].body.prompt_cache_key;
+
+        // 2. Child swarm (depth 1 -> 2) inherits ROOT_CANONICAL_PREFIX verbatim + verification gate
+        const childRes = await swarmTool.execute(
+          {
+            shared_context: "CHILD_ADDENDUM",
+            tasks: [{ id: "c1", title: "Child Task", prompt: "implement child" }],
+            require_verification: true,
+            verification_commands: ["npm test"],
+          },
+          makeToolCtx("ses_child"),
+        );
+        assert.equal(childRes.metadata.hierarchyDepth, 2);
+        assert.equal(childRes.metadata.topologyTreatment, "hierarchical_delegation");
+        assert.equal(childRes.metadata.inheritedSharedContext, true);
+        assert.equal(childRes.metadata.verification?.status, "accepted");
+        assert.equal(childRes.metadata.verification?.passed, true);
+        assert.equal(shellCalls.length, 1);
+        assert.equal(shellCalls[0].id, "bash");
+        assert.deepEqual(shellCalls[0].args, { command: "npm test" });
+
+        // Child worker and verifier both saw inherited prefix verbatim and verifier had role=verifier
+        const childWorkerReq = reqLog[1];
+        const childMessages = childWorkerReq.body.messages as Array<{ role: string; content: string }>;
+        assert.equal(childMessages[0].content, "ROOT_CANONICAL_PREFIX\n\nCHILD_ADDENDUM");
+        assert.equal(childWorkerReq.headers["x-cheepinfra-swarm-id"], reqLog[0].headers["x-cheepinfra-swarm-id"]);
+        assert.equal(reqLog[2].headers["x-cheepinfra-role"], "verifier");
+        assert.ok(typeof rootCacheKey === "string" && rootCacheKey.startsWith("ci_v1_"));
+
+        // 3. Grandchild (depth 2 -> 3) rejected by maxHierarchyDepth=2
+        await assert.rejects(
+          () =>
+            swarmTool.execute(
+              { tasks: [{ title: "Too Deep", prompt: "nope" }] },
+              makeToolCtx("ses_grand"),
+            ),
+          /depth limit exceeded/i,
+        );
+
+        // 4. Task budget cap (maxHierarchyTasks=6; already used 2 -> requesting 5 must reject)
+        await assert.rejects(
+          () =>
+            swarmTool.execute(
+              {
+                tasks: Array.from({ length: 5 }, (_, i) => ({
+                  title: `T${i}`,
+                  prompt: `work ${i}`,
+                })),
+              },
+              makeToolCtx("ses_root"),
+            ),
+          /task budget exceeded/i,
+        );
+
+        // 5. Cross-provider read-only http.response hook records frontier usage without altering body
+        const frontierResHook = hooks.get("http.response")?.find((h) => !h.opts?.providerID);
+        assert.ok(frontierResHook);
+        const frontierBody = JSON.stringify({
+          id: "msg_1",
+          usage: { input_tokens: 1000, cache_read_input_tokens: 200, output_tokens: 150 },
+        });
+        const frontierInput = {
+          sessionID: "ses_root",
+          model: { providerID: "anthropic", id: "claude-sonnet" },
+          response: new Response(frontierBody, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        };
+        await frontierResHook.cb(frontierInput);
+        assert.equal(await frontierInput.response.text(), frontierBody);
+
+        // 6. Native cheepinfra http.request/http.response acquires and releases slot cleanly
+        const modelReqHook = hooks.get("model.request")?.find((h) => h.opts?.providerID === "cheepinfra");
+        const httpReqHook = hooks.get("http.request")?.find((h) => h.opts?.providerID === "cheepinfra");
+        const httpResHook = hooks.get("http.response")?.find((h) => h.opts?.providerID === "cheepinfra");
+        assert.ok(modelReqHook && httpReqHook && httpResHook);
+        await modelReqHook.cb({
+          sessionID: "ses_root",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "hier-model" },
+          headers: {},
+        });
+        const nativeReq = new Request(`${customUrl}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "hier-model", messages: [{ role: "user", content: "hi" }] }),
+        });
+        const nativeReqInput = {
+          sessionID: "ses_root",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "hier-model" },
+          request: nativeReq,
+        };
+        await httpReqHook.cb(nativeReqInput);
+        const nativeResInput = {
+          sessionID: "ses_root",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "hier-model" },
+          request: nativeReqInput.request,
+          response: new Response(
+            JSON.stringify({
+              choices: [{ message: { content: "hello" } }],
+              usage: { prompt_tokens: 100, completion_tokens: 10 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        };
+        await httpResHook.cb(nativeResInput);
+        await nativeResInput.response.text();
+
+        // 7. /cheepinfra-status reflects hierarchical_delegation, frontier split, verification, and budget
+        await commands.get("cheepinfra-status").execute({
+          sessionID: "ses_root",
+          prompt: {},
+          delivery: "queue",
+        });
+        assert.equal(synthetics.length, 1);
+        assert.match(synthetics[0].text, /hierarchical_delegation/);
+        assert.match(synthetics[0].text, /global budget:/);
+        assert.match(synthetics[0].text, /frontier vs delegated:/);
+        assert.match(synthetics[0].text, /verification:\*\* 1\/1 accepted \(100%\)/);
+      } finally {
+        await (cleanup as () => Promise<void>)();
+      }
+    } finally {
+      customServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => customServer.close(() => resolve()));
+    }
+  });
+
+  it("enforces fail-closed verification commands, command timeouts, atomic task reservation, treatment separation, and stream chunk lease touch", async () => {
+    const customServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (req.method === "GET" && url.pathname === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "reg-model",
+                cheepinfra: {
+                  status: "ready",
+                  swarm: { max_parallel_agents: 8, optimal_batch_sizes: [1, 4, 8] },
+                  prefix_cache: { supports_single_flight: true },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
+        const role = req.headers["x-cheepinfra-role"];
+        const reply =
+          role === "verifier"
+            ? '```cheepinfra-verification\n{"passed":true,"summary":"Verifier says ok"}\n```'
+            : "worker-done";
+        // Slight delay so concurrent sibling calls overlap cleanly.
+        await new Promise((r) => setTimeout(r, 25));
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            usage: { prompt_tokens: 100, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 50 } },
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(204).end();
+    });
+
+    await new Promise<void>((resolve) => customServer.listen(0, "127.0.0.1", resolve));
+    const customUrl = `http://127.0.0.1:${(customServer.address() as AddressInfo).port}/v1`;
+
+    try {
+      const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void; opts?: { providerID?: string } }>>();
+      const tools = new Map<string, any>();
+      const commands = new Map<string, any>();
+      const synthetics: any[] = [];
+      let shellMode: "ambiguous_obj" | "bare_string" | "hang" = "ambiguous_obj";
+
+      const mockCtx = {
+        location: { project: { id: "proj_reg" } },
+        options: { baseUrl: customUrl, maxHierarchyDepth: 2, maxHierarchyTasks: 3 },
+        provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID }),
+          hook: async (name: string, cb: any, opts?: { providerID?: string }) => {
+            const list = hooks.get(name) ?? [];
+            list.push({ cb, opts });
+            hooks.set(name, list);
+            return { dispose: async () => {} };
+          },
+          synthetic: async (payload: any) => {
+            synthetics.push(payload);
+          },
+        },
+        tool: {
+          list: async () => [
+            {
+              id: "bash",
+              name: "bash",
+              description: "Shell",
+              input: Schema.Struct({ command: Schema.String }),
+              execute: async () => ({ content: "unused" }),
+            },
+          ],
+          transform: async (cb: any) => {
+            cb({ add: (spec: any) => tools.set(spec.name, spec) });
+            return { dispose: async () => {} };
+          },
+          hook: async () => ({ dispose: async () => {} }),
+        },
+        command: {
+          transform: async (cb: any) => {
+            cb({ add: (spec: any) => commands.set(spec.name, spec) });
+            return { dispose: async () => {} };
+          },
+        },
+        event: {
+          subscribe: () => ({
+            [Symbol.asyncIterator]: () => ({
+              next: async () => ({ value: undefined, done: true }),
+              return: async () => ({ value: undefined, done: true }),
+            }),
+          }),
+        },
+      } as unknown as Plugin.Context;
+
+      const plugin = createCheepInfraPlugin({
+        baseUrl: customUrl,
+        maxHierarchyDepth: 2,
+        maxHierarchyTasks: 3,
+      });
+      const cleanup = await plugin.setup(mockCtx);
+      try {
+        // 1. Plain root-level provider alternation stays single_agent
+        const frontierResHook = hooks.get("http.response")?.find((h) => !h.opts?.providerID);
+        const cheepResHook = hooks.get("http.response")?.find((h) => h.opts?.providerID === "cheepinfra");
+        assert.ok(frontierResHook && cheepResHook);
+        const fIn = {
+          sessionID: "ses_alt",
+          model: { providerID: "anthropic", id: "claude" },
+          response: new Response(JSON.stringify({ usage: { input_tokens: 500, output_tokens: 50 } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        };
+        await frontierResHook.cb(fIn);
+        await fIn.response.text();
+        const cIn = {
+          sessionID: "ses_alt",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "reg-model" },
+          response: new Response(
+            JSON.stringify({ choices: [{ message: { content: "hi" } }], usage: { prompt_tokens: 100, completion_tokens: 10 } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        };
+        await cheepResHook.cb(cIn);
+        await cIn.response.text();
+        await commands.get("cheepinfra-status").execute({
+          sessionID: "ses_alt",
+          prompt: {},
+          delivery: "queue",
+        });
+        assert.match(synthetics[0].text, /topology treatment:\*\* `single_agent`/);
+
+        const swarmTool = tools.get("cheepinfra_swarm");
+        const makeToolCtx = (sessionID: string) => ({
+          sessionID,
+          signal: new AbortController().signal,
+          progress: async () => {},
+          tool: {
+            call: () => {
+              if (shellMode === "ambiguous_obj") {
+                return Effect.succeed({ content: "1 test failed" });
+              }
+              if (shellMode === "bare_string") {
+                return Effect.succeed("ok");
+              }
+              return new Promise(() => {
+                // intentionally hangs until timeout
+              });
+            },
+          },
+        });
+
+        // 2. Fail-closed command results: ambiguous object & bare string MUST reject even if verifier passes
+        shellMode = "ambiguous_obj";
+        const ambigRes = await swarmTool.execute(
+          {
+            tasks: [{ id: "t1", title: "T1", prompt: "go" }],
+            require_verification: true,
+            verification_commands: ["npm test"],
+          },
+          makeToolCtx("ses_alt"),
+        );
+        assert.equal(ambigRes.metadata.verification.status, "rejected");
+        assert.equal(ambigRes.metadata.verification.passed, false);
+        assert.equal(ambigRes.metadata.topologyTreatment, "flat_swarm");
+
+        shellMode = "bare_string";
+        const strRes = await swarmTool.execute(
+          {
+            tasks: [{ id: "t2", title: "T2", prompt: "go" }],
+            require_verification: true,
+            verification_commands: ["echo ok"],
+          },
+          makeToolCtx("ses_alt"),
+        );
+        assert.equal(strRes.metadata.verification.status, "rejected");
+        assert.equal(strRes.metadata.verification.passed, false);
+
+        // 3. Hanging verification command times out cleanly via tool_timeout_ms and fails closed
+        shellMode = "hang";
+        const hangStart = Date.now();
+        const hangRes = await swarmTool.execute(
+          {
+            tasks: [{ id: "t3", title: "T3", prompt: "go" }],
+            tool_timeout_ms: 100,
+            require_verification: true,
+            verification_commands: ["sleep 999"],
+          },
+          makeToolCtx("ses_alt"),
+        );
+        assert.equal(hangRes.metadata.verification.status, "rejected");
+        assert.equal(hangRes.metadata.verification.passed, false);
+        assert.match(hangRes.metadata.verification.checks[0].summary, /timed out/i);
+        assert.ok(Date.now() - hangStart < 2000, "Expected bounded timeout termination");
+
+        // 4. Atomic task budget enforcement: two parallel calls of 2 tasks each with cap=3 -> exactly 1 succeeds, 1 rejects
+        const settled = await Promise.allSettled([
+          swarmTool.execute(
+            { tasks: [{ title: "A1", prompt: "a1" }, { title: "A2", prompt: "a2" }] },
+            makeToolCtx("ses_atomic"),
+          ),
+          swarmTool.execute(
+            { tasks: [{ title: "B1", prompt: "b1" }, { title: "B2", prompt: "b2" }] },
+            makeToolCtx("ses_atomic"),
+          ),
+        ]);
+        const fulfilled = settled.filter((s) => s.status === "fulfilled");
+        const rejected = settled.filter((s) => s.status === "rejected");
+        assert.equal(fulfilled.length, 1, "Expected exactly one concurrent swarm call to succeed");
+        assert.equal(rejected.length, 1, "Expected exactly one concurrent swarm call to reject");
+        assert.match(String((rejected[0] as PromiseRejectedResult).reason), /task budget exceeded/i);
+
+        // 5. tapResponseStream onChunk fires per chunk and keeps leased slot alive past inactivity timeout
+        const budget = new GlobalConcurrencyBudget(1);
+        const heldLease = await budget.acquire({ role: "worker", leaseTimeoutMs: 45 });
+        let waiterWoke = false;
+        const waiterPromise = budget.acquire({ role: "worker" }).then((l) => {
+          waiterWoke = true;
+          return l;
+        });
+        const enc = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            for (let i = 0; i < 4; i += 1) {
+              await new Promise((r) => setTimeout(r, 20));
+              controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "x" } }] })}\n\n`));
+            }
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        let chunksSeen = 0;
+        const tapped = tapResponseStream(
+          new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+          {
+            onChunk: () => {
+              chunksSeen += 1;
+              heldLease.touch();
+              assert.equal(waiterWoke, false, "Waiter must stay blocked while stream emits chunks");
+            },
+            onComplete: () => {
+              heldLease.release("completed");
+            },
+          },
+        );
+        await tapped.text();
+        assert.ok(chunksSeen >= 4);
+        const woken = await waiterPromise;
+        assert.equal(waiterWoke, true);
+        woken.release("completed");
+      } finally {
+        await (cleanup as () => Promise<void>)();
+      }
+    } finally {
+      customServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => customServer.close(() => resolve()));
+    }
+  });
+
+  it("extends activePrimaryTokens TTL during active native streaming so prune does not steal an active slot, while still reclaiming abandoned streams", async () => {
+    const customServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "stream-model",
+                cheepinfra: {
+                  status: "ready",
+                  swarm: { max_parallel_agents: 4, optimal_batch_sizes: [1, 2, 4] },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(204).end();
+    });
+    await new Promise<void>((resolve) => customServer.listen(0, "127.0.0.1", resolve));
+    const customUrl = `http://127.0.0.1:${(customServer.address() as AddressInfo).port}/v1`;
+
+    try {
+      const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void; opts?: { providerID?: string } }>>();
+      const mockCtx = {
+        location: { project: { id: "proj_ttl" } },
+        options: { baseUrl: customUrl, globalMaxActiveSequences: 1, requestTimeoutMs: 120 },
+        provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        session: {
+          get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID }),
+          hook: async (name: string, cb: any, opts?: { providerID?: string }) => {
+            const list = hooks.get(name) ?? [];
+            list.push({ cb, opts });
+            hooks.set(name, list);
+            return { dispose: async () => {} };
+          },
+          synthetic: async () => {},
+        },
+        tool: {
+          list: async () => [],
+          transform: async () => ({ dispose: async () => {} }),
+          hook: async () => ({ dispose: async () => {} }),
+        },
+        command: { transform: async () => ({ dispose: async () => {} }) },
+        event: {
+          subscribe: () => ({
+            [Symbol.asyncIterator]: () => ({
+              next: async () => ({ value: undefined, done: true }),
+              return: async () => ({ value: undefined, done: true }),
+            }),
+          }),
+        },
+      } as unknown as Plugin.Context;
+
+      const plugin = createCheepInfraPlugin({
+        baseUrl: customUrl,
+        globalMaxActiveSequences: 1,
+        requestTimeoutMs: 120,
+      });
+      const cleanup = await plugin.setup(mockCtx);
+      try {
+        const modelReqHook = hooks.get("model.request")?.find((h) => h.opts?.providerID === "cheepinfra");
+        const httpReqHook = hooks.get("http.request")?.find((h) => h.opts?.providerID === "cheepinfra");
+        const httpResHook = hooks.get("http.response")?.find((h) => h.opts?.providerID === "cheepinfra");
+        assert.ok(modelReqHook && httpReqHook && httpResHook);
+
+        // 1. Start active native primary stream emitting chunks every 40ms for ~240ms (> 120ms TTL)
+        await modelReqHook.cb({
+          sessionID: "ses_s1",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          headers: {},
+        });
+        const req1Input = {
+          sessionID: "ses_s1",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          request: new Request(`${customUrl}/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "stream-model", stream: true, messages: [{ role: "user", content: "1" }] }),
+          }),
+        };
+        await httpReqHook.cb(req1Input);
+
+        const enc = new TextEncoder();
+        let finishStream1!: () => void;
+        let stream1Done = false;
+        const stream1 = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            for (let i = 0; i < 6; i += 1) {
+              await new Promise((r) => setTimeout(r, 40));
+              controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "a" } }] })}\n\n`));
+            }
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        const res1Input = {
+          sessionID: "ses_s1",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          request: req1Input.request,
+          response: new Response(stream1, { status: 200, headers: { "content-type": "text/event-stream" } }),
+        };
+        await httpResHook.cb(res1Input);
+        const drain1 = res1Input.response.text().then(() => {
+          stream1Done = true;
+          finishStream1?.();
+        });
+
+        // 2. At ~150ms (past original 120ms TTL!), trigger prune via a second model.request + queued http.request
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(stream1Done, false, "Stream 1 should still be actively streaming past 120ms");
+
+        await modelReqHook.cb({
+          sessionID: "ses_s2",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          headers: {},
+        });
+        let req2Admitted = false;
+        let req2AdmittedWhileStream1Active = false;
+        const req2Input = {
+          sessionID: "ses_s2",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          request: new Request(`${customUrl}/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "stream-model", messages: [{ role: "user", content: "2" }] }),
+          }),
+        };
+        const req2Promise = Promise.resolve(httpReqHook.cb(req2Input)).then(() => {
+          req2Admitted = true;
+          if (!stream1Done) {
+            req2AdmittedWhileStream1Active = true;
+          }
+        });
+
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(req2Admitted, false, "Req 2 must stay queued while stream 1 is actively emitting chunks");
+
+        await drain1;
+        await req2Promise;
+        assert.equal(req2AdmittedWhileStream1Active, false, "Req 2 must never be admitted before stream 1 finishes");
+        assert.equal(req2Admitted, true);
+
+        // 3. Now leave req 2 abandoned with NO http.response / chunks past 120ms TTL -> prune MUST reclaim it!
+        await new Promise((r) => setTimeout(r, 160));
+        await modelReqHook.cb({
+          sessionID: "ses_s3",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          headers: {},
+        });
+        const req3Input = {
+          sessionID: "ses_s3",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          request: new Request(`${customUrl}/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "stream-model", messages: [{ role: "user", content: "3" }] }),
+          }),
+        };
+        const req3Promise = Promise.resolve(httpReqHook.cb(req3Input));
+        const reclaimed = await Promise.race([
+          req3Promise.then(() => true),
+          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 150)),
+        ]);
+        assert.equal(reclaimed, true, "Abandoned silent lease must be reclaimed after TTL");
+
+        // Complete req 3 cleanly
+        const res3Input = {
+          sessionID: "ses_s3",
+          kind: "primary",
+          model: { providerID: "cheepinfra", id: "stream-model" },
+          request: req3Input.request,
+          response: new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        };
+        await httpResHook.cb(res3Input);
+        await res3Input.response.text();
       } finally {
         await (cleanup as () => Promise<void>)();
       }

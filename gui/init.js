@@ -239,6 +239,98 @@ function readSimultaneousLabel(telemetry) {
 }
 
 /**
+ * @param {any} telemetry
+ * @returns {string}
+ */
+function readTreatmentLabel(telemetry) {
+  const treatment = telemetry && telemetry.topologyTreatment;
+  if (typeof treatment === "string" && treatment) return treatment;
+  return "single_agent";
+}
+
+/**
+ * @param {any} telemetry
+ * @returns {string}
+ */
+function readBudgetLabel(telemetry) {
+  const budget = telemetry && telemetry.globalBudget;
+  if (!budget) return "0/8 (reclaimed 0)";
+  const active = asOptionalNumber(budget.currentActive) || 0;
+  const max = asOptionalNumber(budget.maxActiveSequences) || 8;
+  const reclaimed = asOptionalNumber(budget.slotReclamations) || 0;
+  const peak = asOptionalNumber(budget.peakActive) || 0;
+  return (
+    String(Math.floor(active)) +
+    "/" +
+    String(Math.floor(max)) +
+    " · peak " +
+    String(Math.floor(peak)) +
+    " · reclaimed " +
+    String(Math.floor(reclaimed))
+  );
+}
+
+/**
+ * @param {any} telemetry
+ * @returns {string}
+ */
+function readAmortizationPromptTpsLabel(telemetry) {
+  const amort = telemetry && telemetry.prefixAmortization;
+  const last = amort ? asOptionalNumber(amort.lastEffectivePromptTokPerSec) : null;
+  if (last === null) return "—";
+  const peak = amort ? asOptionalNumber(amort.peakEffectivePromptTokPerSec) : null;
+  return peak !== null && peak > last
+    ? formatInt(last) + " tok/s (peak " + formatInt(peak) + ")"
+    : formatInt(last) + " tok/s";
+}
+
+/**
+ * @param {any} telemetry
+ * @returns {string}
+ */
+function readWave1EfficiencyLabel(telemetry) {
+  const amort = telemetry && telemetry.prefixAmortization;
+  const eff = amort ? asOptionalNumber(amort.lastFirstWaveCacheEfficiencyPct) : null;
+  if (eff === null) return "—";
+  const hit = amort ? asOptionalNumber(amort.lastFirstWaveCacheHitPct) : null;
+  const theo = amort ? asOptionalNumber(amort.lastFirstWaveTheoreticalMaxCachePct) : null;
+  if (hit !== null && theo !== null) {
+    return eff.toFixed(1) + "% (" + hit.toFixed(1) + "% / " + theo.toFixed(1) + "%)";
+  }
+  return eff.toFixed(1) + "%";
+}
+
+/**
+ * @param {any} telemetry
+ * @returns {string}
+ */
+function readDelegatedShareLabel(telemetry) {
+  const share = telemetry ? asOptionalNumber(telemetry.delegatedTokenSharePct) : null;
+  if (share === null) return "—";
+  return share.toFixed(1) + "% delegated";
+}
+
+/**
+ * @param {any} telemetry
+ * @returns {string}
+ */
+function readVerificationLabel(telemetry) {
+  const ver = telemetry && telemetry.verification;
+  if (!ver) return "—";
+  const runs = asOptionalNumber(ver.runs) || 0;
+  if (runs <= 0) return "—";
+  const accepted = asOptionalNumber(ver.accepted) || 0;
+  const passRate = asOptionalNumber(ver.passRate);
+  return (
+    String(Math.floor(accepted)) +
+    "/" +
+    String(Math.floor(runs)) +
+    " accepted" +
+    (passRate !== null ? " (" + passRate.toFixed(1) + "%)" : "")
+  );
+}
+
+/**
  * @param {string} title
  * @param {string} value
  * @returns {UiNode}
@@ -963,6 +1055,23 @@ module.exports = plugin.defineWindow((ctx) => {
             metricRow("Actual Simultaneous", readSimultaneousLabel(tel)),
             metricRow("Server Batch", readServerBatchLabel(tel)),
             metricRow("Physical Occupancy", readOccupancyLabel(tel)),
+            metricRow("Global Budget", readBudgetLabel(tel)),
+          ]),
+        );
+
+        sections.push(ui.divider());
+        const depthVal = tel ? asOptionalNumber(tel.maxHierarchyDepthObserved) : null;
+        const escVal = tel ? asOptionalNumber(tel.escalations) : null;
+        sections.push(
+          ui.col({ w: "full", gap: 2 }, [
+            ui.text("Hierarchy & Research Telemetry", { size: 12, weight: "semibold", color: "text-strong" }),
+            metricRow("Topology Treatment", readTreatmentLabel(tel)),
+            metricRow("Max Depth", depthVal !== null ? String(Math.floor(depthVal)) : "0"),
+            metricRow("Effective Prompt TPS", readAmortizationPromptTpsLabel(tel)),
+            metricRow("Wave-1 Cache Efficiency", readWave1EfficiencyLabel(tel)),
+            metricRow("Frontier / Delegated", readDelegatedShareLabel(tel)),
+            metricRow("Escalations", escVal !== null ? String(Math.floor(escVal)) : "0"),
+            metricRow("Verification", readVerificationLabel(tel)),
           ]),
         );
 

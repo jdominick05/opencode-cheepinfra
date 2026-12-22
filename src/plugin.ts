@@ -13,21 +13,26 @@ import {
   buildSwarmSystemGuidance,
   canonicalizeToolMap,
   computeHierarchicalCacheKey,
-  computePrefixCacheKey,
   computePrefixFingerprint,
   formatUsd,
+  linkAbortSignals,
   partitionSystemParts,
   resolveConfig,
+  runIndependentVerification,
   stabilizeChatCompletionsPayload,
   tapResponseStream,
   type ChatMessage,
   type ChatToolDefinition,
   type CheepInfraPluginConfig,
+  type ConcurrencyLease,
   type LiveSwarmSnapshot,
   type NormalizedModel,
+  type SwarmEscalation,
   type SwarmRunResult,
   type SwarmTaskInput,
+  type SwarmVerificationReport,
   type SwarmWaveRunResult,
+  type VerificationCommandResult,
 } from "./core/index.js";
 import { cheepinfraRpc } from "./rpc.js";
 
@@ -194,6 +199,75 @@ function formatOccupancyMetric(peak?: number | null, avg?: number | null): strin
   return `peak ${peakStr} · avg ${(avg * 100).toFixed(1)}%`;
 }
 
+function formatEscalationsMarkdown(escalations?: SwarmEscalation[]): string[] {
+  if (!escalations || escalations.length === 0) return [];
+  const lines: string[] = [
+    "",
+    `> **escalation needed (${escalations.length}):** halt and request frontier/user decision before proceeding.`,
+  ];
+  for (const esc of escalations) {
+    const src = esc.taskTitle ? `${esc.taskTitle}${esc.workerId ? ` (\`${esc.workerId}\`)` : ""}` : esc.workerId ?? "worker";
+    const opts = esc.options.length > 0 ? ` · options: ${esc.options.join(" | ")}` : "";
+    const files =
+      esc.affectedFiles && esc.affectedFiles.length > 0
+        ? ` · files: ${esc.affectedFiles.join(", ")}`
+        : "";
+    lines.push(`> - **${src}:** ${esc.blockingDecision} — ${esc.reason}${opts}${files}`);
+  }
+  return lines;
+}
+
+function formatVerificationMarkdown(report?: SwarmVerificationReport): string[] {
+  if (!report || report.status === "skipped") return [];
+  const lines: string[] = [
+    `- **verification:** \`${report.status}\` (${report.passed ? "passed" : "failed-closed"} · ${(report.durationMs / 1000).toFixed(2)}s)${report.verifierSummary ? ` — ${report.verifierSummary}` : ""}`,
+  ];
+  for (const c of report.checks) {
+    const exitPart = c.exitCode !== undefined ? ` (exit ${c.exitCode})` : "";
+    lines.push(`  - [${c.passed ? "pass" : "fail"}] \`${c.command ?? c.name}\`${exitPart}: ${c.summary}`);
+  }
+  return lines;
+}
+
+function formatAmortizationLine(result: {
+  effectivePromptTokPerSec?: number | null;
+  firstWaveCacheHitPct?: number | null;
+  firstWaveTheoreticalMaxCachePct?: number | null;
+  firstWaveCacheEfficiencyPct?: number | null;
+  inheritedSharedContext?: boolean;
+  hierarchyDepth?: number;
+  topologyTreatment?: string;
+}): string | undefined {
+  const parts: string[] = [];
+  if (result.effectivePromptTokPerSec !== undefined && result.effectivePromptTokPerSec !== null) {
+    parts.push(`effective prompt \`${result.effectivePromptTokPerSec.toFixed(1)} tok/s\``);
+  }
+  if (
+    result.firstWaveCacheEfficiencyPct !== undefined &&
+    result.firstWaveCacheEfficiencyPct !== null
+  ) {
+    parts.push(
+      `wave-1 cache efficiency \`${result.firstWaveCacheEfficiencyPct.toFixed(2)}%\`` +
+        (result.firstWaveCacheHitPct !== null &&
+        result.firstWaveCacheHitPct !== undefined &&
+        result.firstWaveTheoreticalMaxCachePct !== null &&
+        result.firstWaveTheoreticalMaxCachePct !== undefined
+          ? ` (${result.firstWaveCacheHitPct.toFixed(2)}% / ${result.firstWaveTheoreticalMaxCachePct.toFixed(2)}%)`
+          : ""),
+    );
+  }
+  if (result.hierarchyDepth !== undefined) {
+    parts.push(`depth \`${result.hierarchyDepth}\``);
+  }
+  if (result.inheritedSharedContext) {
+    parts.push(`inherited prefix`);
+  }
+  if (result.topologyTreatment) {
+    parts.push(`treatment \`${result.topologyTreatment}\``);
+  }
+  return parts.length > 0 ? `- **hierarchy & amortization:** ${parts.join(" · ")}` : undefined;
+}
+
 function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker): string {
   const snap = telemetry.snapshot();
   const durS = (result.durationMs / 1000).toFixed(2);
@@ -236,8 +310,12 @@ function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker
     `- **batch:** \`B=${result.batchSize}\`${waveInfo}${autoBatchPart} · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart}${barrierPart} · **duration:** ${durS}s`,
     `- **requested concurrency:** \`${result.requestedConcurrency}\` · **actual simultaneous execution:** \`${result.peakSimultaneousAgents}\` · **server batch:** ${serverBatchStr} · **physical occupancy:** ${occupancyStr}`,
     `- **session peak:** server ${sessionServerBatchStr} · requested \`${snap.requestedConcurrency.peak}\` · simultaneous \`${snap.actualSimultaneousExecution.peak}\` · **total subagents:** ${snap.totalSubagents}`,
-    "",
   ];
+  const amortLine = formatAmortizationLine(result);
+  if (amortLine) lines.push(amortLine);
+  lines.push(...formatVerificationMarkdown(result.verification));
+  lines.push(...formatEscalationsMarkdown(result.escalations));
+  lines.push("");
 
   for (const r of result.results) {
     const icon = r.status === "ok" ? "ok" : r.status === "cancelled" ? "cancelled" : "error";
@@ -297,6 +375,10 @@ function formatSwarmWaveMarkdown(result: SwarmWaveRunResult, telemetry: Telemetr
     `- **requested concurrency:** \`${result.requestedConcurrency}\` · **actual simultaneous execution:** \`${result.peakSimultaneousAgents}\` · **server batch:** ${serverBatchStr} · **physical occupancy:** ${occupancyStr}`,
     `- **session peak:** server ${sessionServerBatchStr} · requested \`${snap.requestedConcurrency.peak}\` · simultaneous \`${snap.actualSimultaneousExecution.peak}\` · **total subagents:** ${snap.totalSubagents}`,
   ];
+  const amortLine = formatAmortizationLine(result);
+  if (amortLine) lines.push(amortLine);
+  lines.push(...formatVerificationMarkdown(result.verification));
+  lines.push(...formatEscalationsMarkdown(result.escalations));
 
   if (result.turnSummaries.length > 0) {
     lines.push("", "| turn | wave | active | simultaneous | tool calls | tool barrier | wave barrier | straggler |");
@@ -355,13 +437,20 @@ function formatModelsTable(models: NormalizedModel[], baseUrl: string): string {
   return lines.join("\n");
 }
 
-function parseSwarmInput(raw: unknown): {
+function parseSwarmInput(
+  raw: unknown,
+  defaultRequireVerification: boolean = false,
+): {
   tasks: SwarmTaskInput[];
   mode: "single_shot" | "waves";
   tools?: string[];
   maxTurns: number;
   toolTimeoutMs: number;
   sharedContext?: string;
+  inheritSharedContext: boolean;
+  requireVerification: boolean;
+  verificationCommands?: string[];
+  verificationPrompt?: string;
   model?: string;
   effort?: string;
   maxTokens?: number;
@@ -420,6 +509,27 @@ function parseSwarmInput(raw: unknown): {
       ? Math.floor(obj.tool_timeout_ms)
       : DEFAULT_WAVE_TOOL_TIMEOUT_MS;
 
+  const inheritSharedContext =
+    typeof obj.inherit_shared_context === "boolean" ? obj.inherit_shared_context : true;
+  const requireVerification =
+    typeof obj.require_verification === "boolean"
+      ? obj.require_verification
+      : defaultRequireVerification;
+  let verificationCommands: string[] | undefined;
+  if (obj.verification_commands !== undefined) {
+    if (!Array.isArray(obj.verification_commands)) {
+      throw new Error("cheepinfra_swarm `verification_commands` must be an array of command strings.");
+    }
+    verificationCommands = obj.verification_commands
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+  }
+  const verificationPrompt =
+    typeof obj.verification_prompt === "string" && obj.verification_prompt.trim()
+      ? obj.verification_prompt.trim()
+      : undefined;
+
   return {
     tasks,
     mode,
@@ -427,6 +537,10 @@ function parseSwarmInput(raw: unknown): {
     maxTurns,
     toolTimeoutMs,
     sharedContext: typeof obj.shared_context === "string" ? obj.shared_context : undefined,
+    inheritSharedContext,
+    requireVerification,
+    ...(verificationCommands !== undefined ? { verificationCommands } : {}),
+    ...(verificationPrompt !== undefined ? { verificationPrompt } : {}),
     model: typeof obj.model === "string" && obj.model.trim() ? obj.model.trim() : undefined,
     effort: typeof obj.effort === "string" && obj.effort.trim() ? obj.effort.trim() : undefined,
     maxTokens:
@@ -621,9 +735,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       const telemetry = new TelemetryTracker();
       const topology = new SwarmTopologyTracker();
       const client = new CheepInfraClient(config, telemetry);
+      telemetry.attachConcurrencyBudget(client.getConcurrencyBudget());
       const registrations: Registration[] = [];
       const requestStartTimes = new WeakMap<Request, number>();
       const requestTokensByReq = new WeakMap<Request, { sessionId: string; token: string }>();
+      const requestLeasesByReq = new WeakMap<Request, ConcurrencyLease>();
+      const activeLeasesByToken = new Map<string, ConcurrencyLease>();
       const pendingReqTokensBySession = new Map<string, string[]>();
       const toolStartTimes = new Map<string, number>();
       const sessionPrefixes = new Map<
@@ -633,11 +750,34 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       const completedSessionLookups = new Set<string>();
       const pendingSessionLookups = new Map<string, Promise<void>>();
       const activePrimaryTokens = new Map<string, { sessionId: string; expiresAtMs: number }>();
-      const primaryTokenTtlMs = Math.max(config.requestTimeoutMs, 60_000);
+      const nativeLeaseTimeoutMs = config.requestTimeoutMs;
+      const primaryTokenTtlMs = config.requestTimeoutMs;
+      const touchPrimaryActivity = (
+        sessionId: string | undefined,
+        token: string | undefined,
+        lease?: ConcurrencyLease,
+      ): void => {
+        lease?.touch(nativeLeaseTimeoutMs);
+        if (token) {
+          const entry = activePrimaryTokens.get(token);
+          if (entry) {
+            entry.expiresAtMs = Date.now() + primaryTokenTtlMs;
+          }
+        }
+        if (sessionId && token) {
+          topology.touchRequest(sessionId, token, primaryTokenTtlMs);
+        }
+      };
       const pruneActivePrimaryTokens = (now = Date.now()): void => {
         for (const [tok, entry] of activePrimaryTokens.entries()) {
           if (entry.expiresAtMs <= now) {
             activePrimaryTokens.delete(tok);
+            const expiredLease = activeLeasesByToken.get(tok);
+            if (expiredLease) {
+              activeLeasesByToken.delete(tok);
+              expiredLease.release("timeout");
+            }
+            topology.endRequest(entry.sessionId, tok);
           }
         }
       };
@@ -835,6 +975,11 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             for (const [tok, entry] of activePrimaryTokens.entries()) {
               if (entry.sessionId === sessionId) {
                 activePrimaryTokens.delete(tok);
+                const lease = activeLeasesByToken.get(tok);
+                if (lease) {
+                  lease.release("cleanup");
+                  activeLeasesByToken.delete(tok);
+                }
               }
             }
             pruneActivePrimaryTokens();
@@ -1237,6 +1382,31 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             if (matchedToken) {
               requestTokensByReq.set(input.request, { sessionId, token: matchedToken });
             }
+            let acquiredLease: ConcurrencyLease | undefined;
+            if (isPrimary) {
+              const topoForLease = topology.getSessionContext(sessionId, { projectId });
+              if (topoForLease.depth >= 1 && telemetry.hasFrontierUsage()) {
+                telemetry.recordFrontierChildDelegation();
+              }
+              try {
+                acquiredLease = await client.getConcurrencyBudget().acquire({
+                  role: topoForLease.role,
+                  swarmSize: topoForLease.swarmSize,
+                  swarmRemaining: topoForLease.swarmRemaining,
+                  sessionId,
+                  swarmId: topoForLease.swarmId,
+                  signal: input.request.signal,
+                  leaseTimeoutMs: nativeLeaseTimeoutMs,
+                });
+                requestLeasesByReq.set(input.request, acquiredLease);
+                if (matchedToken) {
+                  activeLeasesByToken.set(matchedToken, acquiredLease);
+                }
+                touchPrimaryActivity(sessionId, matchedToken, acquiredLease);
+              } catch {
+                // Leave request unleased if aborted while waiting for slot.
+              }
+            }
             try {
               const req = input.request;
               let nextHeaders: Headers | undefined;
@@ -1462,6 +1632,9 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 if (matchedToken) {
                   requestTokensByReq.set(input.request, { sessionId, token: matchedToken });
                 }
+                if (acquiredLease) {
+                  requestLeasesByReq.set(input.request, acquiredLease);
+                }
               }
             } catch {
               // Leave non-JSON or unreadable requests untouched.
@@ -1477,19 +1650,31 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           async (input) => {
             const sessionId = input.sessionID ? String(input.sessionID) : undefined;
             const trackedReq = input.request ? requestTokensByReq.get(input.request) : undefined;
+            const trackedLease = input.request ? requestLeasesByReq.get(input.request) : undefined;
             if (input.request) {
               requestTokensByReq.delete(input.request);
+              requestLeasesByReq.delete(input.request);
             }
             const isPrimary = input.kind === undefined || input.kind === "primary";
             const endSessionId = trackedReq?.sessionId ?? (isPrimary ? sessionId : undefined);
             const endToken = trackedReq?.token ?? (isPrimary && sessionId ? shiftPendingReqToken(sessionId) : undefined);
             let endedInflight = false;
-            const endInflightOnce = () => {
-              if (endedInflight || !endSessionId || !endToken) return;
+            const endInflightOnce = (releaseReason: "completed" | "error" | "abort" | "cleanup" = "completed") => {
+              if (endedInflight) return;
               endedInflight = true;
-              activePrimaryTokens.delete(endToken);
-              pruneActivePrimaryTokens();
-              topology.endRequest(endSessionId, endToken);
+              const leaseToRelease =
+                trackedLease ?? (endToken ? activeLeasesByToken.get(endToken) : undefined);
+              if (endToken) {
+                activeLeasesByToken.delete(endToken);
+                activePrimaryTokens.delete(endToken);
+              }
+              if (leaseToRelease) {
+                leaseToRelease.release(releaseReason);
+              }
+              if (endSessionId && endToken) {
+                pruneActivePrimaryTokens();
+                topology.endRequest(endSessionId, endToken);
+              }
             };
 
             const headerInfo = telemetry.recordHttpResponse(input.response.headers);
@@ -1505,15 +1690,21 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               );
             }
             if (!input.response.ok || !input.response.body) {
-              endInflightOnce();
+              endInflightOnce(input.response.ok ? "completed" : "error");
               return;
             }
 
             const startMs =
               (input.request ? requestStartTimes.get(input.request) : undefined) ?? Date.now();
+            const activeLease =
+              trackedLease ?? (endToken ? activeLeasesByToken.get(endToken) : undefined);
+            touchPrimaryActivity(endSessionId, endToken, activeLease);
             const originalResponse = input.response;
             const tappedResponse = tapResponseStream(originalResponse, {
               startMs,
+              onChunk: () => {
+                touchPrimaryActivity(endSessionId, endToken, activeLease);
+              },
               onComplete: ({ ttftMs, usage, hasUsage, cheepinfra }) => {
                 endInflightOnce();
                 if (cheepinfra) {
@@ -1542,6 +1733,28 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           },
           { providerID: config.providerId },
         ),
+      );
+
+      // 2c. Cross-provider read-only usage observation (strictly non-invasive for other providers)
+      registrations.push(
+        await ctx.session.hook("http.response", async (input) => {
+          try {
+            if (String(input.model?.providerID) === config.providerId) return;
+            if (!input.response?.ok || !input.response?.body) return;
+            const originalResponse = input.response;
+            const tappedResponse = tapResponseStream(originalResponse, {
+              startMs: Date.now(),
+              onComplete: ({ usage, hasUsage }) => {
+                if (!hasUsage) return;
+                telemetry.recordFrontierUsage(usage);
+                emitTelemetryUpdate(false);
+              },
+            });
+            input.response = tappedResponse;
+          } catch {
+            // Read-only frontier observation must never interfere with non-cheepinfra providers.
+          }
+        }),
       );
 
       registrations.push(
@@ -1588,7 +1801,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           editor.add({
             name: "cheepinfra_swarm",
             description:
-              "Execute multiple independent coding/exploration/review subtasks concurrently as one batched Cloud TPU request with shared prefix KV-caching.",
+              "Execute multiple independent coding/exploration/review subtasks concurrently as a batched parallel inference request with shared prefix KV-caching.",
             input: {
               type: "object",
               properties: {
@@ -1635,6 +1848,27 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   description:
                     "Identical repo/file context prepended to every subtask so cheepinfra reuses the KV-cache prefix across the batch.",
                 },
+                inherit_shared_context: {
+                  type: "boolean",
+                  description:
+                    "When true (default), prepend any ancestor session canonical shared_context verbatim so nested swarms preserve byte-identical prefix KV-caching.",
+                },
+                require_verification: {
+                  type: "boolean",
+                  description:
+                    "When true, run an independent fail-closed verifier pass (x-cheepinfra-role: verifier) and any verification_commands before accepting results.",
+                },
+                verification_commands: {
+                  type: "array",
+                  items: { type: "string" },
+                  description:
+                    "Optional shell commands executed through the host OpenCode shell tool as part of the independent verification gate.",
+                },
+                verification_prompt: {
+                  type: "string",
+                  description:
+                    "Optional acceptance criteria prompt supplied to the independent verifier pass.",
+                },
                 model: {
                   type: "string",
                   description: "Optional model id override (defaults to the first ready discovered model).",
@@ -1651,7 +1885,30 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               required: ["tasks"],
             },
             execute: async (rawInput, toolCtx) => {
-              const parsed = parseSwarmInput(rawInput);
+              const parsed = parseSwarmInput(rawInput, config.requireVerification);
+              const sessionId = String(toolCtx.sessionID);
+              if (!topology.hasSession(sessionId)) {
+                await ensureSessionRegistered(sessionId);
+              }
+
+              const limitCheck = topology.checkAndReserveHierarchyTasks(
+                sessionId,
+                parsed.tasks.length,
+                {
+                  maxHierarchyDepth: config.maxHierarchyDepth,
+                  maxHierarchyTasks: config.maxHierarchyTasks,
+                },
+              );
+              if (!limitCheck.allowed) {
+                throw new Error(limitCheck.reason ?? "cheepinfra hierarchy limit exceeded.");
+              }
+
+              let dispatched = false;
+              const reservedTasks = limitCheck.requestedTasks;
+              const runTreatment =
+                limitCheck.spawnDepth >= 2 ? "hierarchical_delegation" : "flat_swarm";
+
+              try {
               let models = client.getCachedModels();
               if (models.length === 0) {
                 models = await client.discoverModels({ signal: toolCtx.signal }).catch(() => []);
@@ -1666,11 +1923,195 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 );
               }
 
-              const cacheKey = computePrefixCacheKey(
-                ctx.location.project.id,
-                String(toolCtx.sessionID),
+              const modelMeta = client.getCachedModel(targetModel);
+              const topo = topology.getSessionContext(sessionId, {
+                projectId,
+                defaultToolLoopPinTtlS: config.defaultToolLoopPinTtlS,
+                maxPinTtlS: modelMeta?.prefixCache?.maxPinTtlS,
+              });
+              const inheritedCtx = topology.resolveInheritedSharedContext(
+                sessionId,
                 parsed.sharedContext,
+                parsed.inheritSharedContext,
               );
+              const resolvedSharedContext = inheritedCtx.sharedContext;
+              if (resolvedSharedContext) {
+                topology.setSessionSharedContext(sessionId, resolvedSharedContext);
+              }
+
+              const { cacheKey } = computeHierarchicalCacheKey({
+                projectId,
+                rootSessionId: topo.rootSessionId,
+                sessionId,
+                canonicalPrefix: resolvedSharedContext ?? topo.rootSessionId,
+                isSwarmCohort: true,
+              });
+              const rootAffinityToken = client.getAffinityToken(
+                `${targetModel}\0${topo.rootSessionId}`,
+              );
+
+              const shouldVerify =
+                parsed.requireVerification ||
+                (parsed.verificationCommands !== undefined &&
+                  parsed.verificationCommands.length > 0) ||
+                Boolean(parsed.verificationPrompt);
+
+              const maybeRunVerification = async (
+                workerSummary: string,
+                listedToolsCache?: ReadonlyArray<{
+                  id: string;
+                  name?: string;
+                  execute: (args: any, ctx: any) => Promise<unknown>;
+                }>,
+                runAffinityToken?: string,
+              ): Promise<SwarmVerificationReport | undefined> => {
+                if (!shouldVerify) return undefined;
+                const listedTools =
+                  listedToolsCache ??
+                  (typeof ctx.tool?.list === "function" ? await ctx.tool.list() : []);
+                const shellTool = listedTools.find((t) => {
+                  const id = typeof t.id === "string" ? t.id.trim().toLowerCase() : "";
+                  const name =
+                    typeof (t as { name?: unknown }).name === "string"
+                      ? String((t as { name?: string }).name).trim().toLowerCase()
+                      : "";
+                  return id === "bash" || id === "shell" || name === "bash" || name === "shell";
+                });
+                const readExitCode = (obj: Record<string, unknown> | undefined): number | undefined => {
+                  if (!obj) return undefined;
+                  for (const key of ["exitCode", "exit_code", "code", "status", "exit"]) {
+                    const val = obj[key];
+                    if (typeof val === "number" && Number.isFinite(val)) {
+                      return Math.floor(val);
+                    }
+                  }
+                  return undefined;
+                };
+                const parseCommandResult = (rawOut: unknown): VerificationCommandResult => {
+                  if (rawOut && typeof rawOut === "object" && !Array.isArray(rawOut)) {
+                    const rec = rawOut as Record<string, unknown>;
+                    const metaRec =
+                      rec.metadata && typeof rec.metadata === "object" && !Array.isArray(rec.metadata)
+                        ? (rec.metadata as Record<string, unknown>)
+                        : undefined;
+                    const summaryText = formatRegisteredToolResult(rawOut).slice(0, 400).trim();
+                    if (rec.isError === true || rec.error || metaRec?.error) {
+                      return {
+                        passed: false,
+                        summary: summaryText || String(rec.error ?? metaRec?.error ?? "command failed"),
+                      };
+                    }
+                    const exitCode = readExitCode(rec) ?? readExitCode(metaRec);
+                    if (exitCode !== undefined) {
+                      return {
+                        passed: exitCode === 0,
+                        exitCode,
+                        summary: summaryText || (exitCode === 0 ? "exited 0" : `exited ${exitCode}`),
+                      };
+                    }
+                    if (typeof rec.passed === "boolean") {
+                      return {
+                        passed: rec.passed,
+                        summary: summaryText || (rec.passed ? "passed" : "failed"),
+                      };
+                    }
+                    if (typeof rec.ok === "boolean") {
+                      return {
+                        passed: rec.ok,
+                        summary: summaryText || (rec.ok ? "ok" : "failed"),
+                      };
+                    }
+                    return {
+                      passed: false,
+                      summary: summaryText
+                        ? `Missing explicit exit code or pass status (fail-closed): ${summaryText}`
+                        : "Command output lacked an explicit exit code or pass status (fail-closed).",
+                    };
+                  }
+                  const summaryText = formatRegisteredToolResult(rawOut).slice(0, 400).trim();
+                  return {
+                    passed: false,
+                    summary: summaryText
+                      ? `Unstructured command output without exit code (fail-closed): ${summaryText}`
+                      : "Command returned no exit code or structured pass status (fail-closed).",
+                  };
+                };
+
+                const report = await runIndependentVerification({
+                  client,
+                  model: targetModel,
+                  sharedContext: resolvedSharedContext,
+                  swarmId: topo.swarmId,
+                  sessionId,
+                  cacheKey,
+                  affinityToken: runAffinityToken ?? rootAffinityToken,
+                  workerSummary,
+                  verificationCommands: parsed.verificationCommands,
+                  verificationPrompt: parsed.verificationPrompt,
+                  toolTimeoutMs: parsed.toolTimeoutMs,
+                  signal: toolCtx.signal,
+                  executeCommand: shellTool
+                    ? async (command, { signal, timeoutMs }) => {
+                        const effectiveTimeoutMs = Math.max(10, Math.floor(timeoutMs));
+                        const timeoutMsg = `Verification command timed out after ${effectiveTimeoutMs}ms`;
+                        const { signal: linkedSignal, cleanup, didTimeout } = linkAbortSignals(
+                          signal,
+                          effectiveTimeoutMs,
+                          timeoutMsg,
+                        );
+                        try {
+                          const execOut = await new Promise<unknown>((resolve, reject) => {
+                            const onAbort = () => {
+                              reject(
+                                didTimeout()
+                                  ? new DOMException(timeoutMsg, "TimeoutError")
+                                  : new DOMException("Aborted", "AbortError"),
+                              );
+                            };
+                            if (linkedSignal.aborted) {
+                              onAbort();
+                              return;
+                            }
+                            linkedSignal.addEventListener("abort", onAbort, { once: true });
+                            Promise.resolve()
+                              .then(() => {
+                                if (typeof toolCtx.tool?.call === "function") {
+                                  const invoked: unknown = toolCtx.tool.call(shellTool.id, {
+                                    command,
+                                  });
+                                  return Effect.isEffect(invoked)
+                                    ? Effect.runPromise(
+                                        invoked as Effect.Effect<unknown, unknown>,
+                                        { signal: linkedSignal },
+                                      )
+                                    : Promise.resolve(invoked);
+                                }
+                                return shellTool.execute(
+                                  { command } as Parameters<typeof shellTool.execute>[0],
+                                  { ...toolCtx, signal: linkedSignal },
+                                );
+                              })
+                              .then(
+                                (val) => {
+                                  linkedSignal.removeEventListener("abort", onAbort);
+                                  resolve(val);
+                                },
+                                (err) => {
+                                  linkedSignal.removeEventListener("abort", onAbort);
+                                  reject(err);
+                                },
+                              );
+                          });
+                          return parseCommandResult(execOut);
+                        } finally {
+                          cleanup();
+                        }
+                      }
+                    : undefined,
+                });
+                telemetry.recordVerification(report);
+                return report;
+              };
 
               if (parsed.mode === "waves") {
                 const listedTools =
@@ -1737,17 +2178,25 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   );
                 }
 
+                dispatched = true;
+                telemetry.recordHierarchyDepth(limitCheck.spawnDepth);
+                if (limitCheck.currentDepth >= 1 && telemetry.hasFrontierUsage()) {
+                  telemetry.recordFrontierChildDelegation();
+                }
+
                 const waveResult = await client.runSwarmWaves({
                   model: targetModel,
                   tasks: parsed.tasks,
                   tools: bridgedDefs,
-                  sharedContext: parsed.sharedContext,
+                  sharedContext: resolvedSharedContext,
                   maxTurns: parsed.maxTurns,
                   toolTimeoutMs: parsed.toolTimeoutMs,
                   effort: parsed.effort ?? config.defaultEffort,
                   maxTokens: parsed.maxTokens,
-                  sessionId: String(toolCtx.sessionID),
+                  sessionId,
+                  swarmId: topo.swarmId,
                   cacheKey,
+                  affinityToken: rootAffinityToken,
                   signal: toolCtx.signal,
                   executeTool: async ({ toolCall, args, parseError, signal }) => {
                     const toolName = toolCall.function.name;
@@ -1805,6 +2254,20 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   },
                 });
 
+                waveResult.inheritedSharedContext = inheritedCtx.inherited;
+                waveResult.hierarchyDepth = limitCheck.spawnDepth;
+                const workerSummary = waveResult.results
+                  .map((r) => `[${r.status}] ${r.title} (${r.id}):\n${r.content.slice(0, 1200)}`)
+                  .join("\n\n");
+                const verification = await maybeRunVerification(
+                  workerSummary,
+                  listedTools,
+                  waveResult.affinityToken,
+                );
+                if (verification) {
+                  waveResult.verification = verification;
+                }
+                waveResult.topologyTreatment = runTreatment;
                 emitTelemetryUpdate(true);
 
                 return {
@@ -1846,18 +2309,37 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                     totalCachedTokens: waveResult.totalCachedTokens,
                     totalCompletionTokens: waveResult.totalCompletionTokens,
                     aggTokPerSec: waveResult.aggTokPerSec,
+                    inheritedSharedContext: waveResult.inheritedSharedContext,
+                    hierarchyDepth: waveResult.hierarchyDepth,
+                    topologyTreatment: waveResult.topologyTreatment,
+                    effectivePromptTokPerSec: waveResult.effectivePromptTokPerSec ?? null,
+                    firstWaveCacheHitPct: waveResult.firstWaveCacheHitPct ?? null,
+                    firstWaveTheoreticalMaxCachePct:
+                      waveResult.firstWaveTheoreticalMaxCachePct ?? null,
+                    firstWaveCacheEfficiencyPct: waveResult.firstWaveCacheEfficiencyPct ?? null,
+                    escalationNeeded: Boolean(waveResult.escalationNeeded),
+                    escalations: waveResult.escalations ?? [],
+                    ...(waveResult.verification ? { verification: waveResult.verification } : {}),
                   },
                 };
+              }
+
+              dispatched = true;
+              telemetry.recordHierarchyDepth(limitCheck.spawnDepth);
+              if (limitCheck.currentDepth >= 1 && telemetry.hasFrontierUsage()) {
+                telemetry.recordFrontierChildDelegation();
               }
 
               const result = await client.runParallelSwarm({
                 model: targetModel,
                 tasks: parsed.tasks,
-                sharedContext: parsed.sharedContext,
+                sharedContext: resolvedSharedContext,
                 effort: parsed.effort ?? config.defaultEffort,
                 maxTokens: parsed.maxTokens,
-                sessionId: String(toolCtx.sessionID),
+                sessionId,
+                swarmId: topo.swarmId,
                 cacheKey,
+                affinityToken: rootAffinityToken,
                 signal: toolCtx.signal,
                 onProgress: (p) => {
                   if (p.snapshot) {
@@ -1879,6 +2361,20 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 },
               });
 
+              result.inheritedSharedContext = inheritedCtx.inherited;
+              result.hierarchyDepth = limitCheck.spawnDepth;
+              const workerSummary = result.results
+                .map((r) => `[${r.status}] ${r.title} (${r.id}):\n${r.content.slice(0, 1200)}`)
+                .join("\n\n");
+              const verification = await maybeRunVerification(
+                workerSummary,
+                undefined,
+                result.affinityToken,
+              );
+              if (verification) {
+                result.verification = verification;
+              }
+              result.topologyTreatment = runTreatment;
               emitTelemetryUpdate(true);
 
               return {
@@ -1914,15 +2410,32 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   totalCachedTokens: result.totalCachedTokens,
                   totalCompletionTokens: result.totalCompletionTokens,
                   aggTokPerSec: result.aggTokPerSec,
+                  inheritedSharedContext: result.inheritedSharedContext,
+                  hierarchyDepth: result.hierarchyDepth,
+                  topologyTreatment: result.topologyTreatment,
+                  effectivePromptTokPerSec: result.effectivePromptTokPerSec ?? null,
+                  firstWaveCacheHitPct: result.firstWaveCacheHitPct ?? null,
+                  firstWaveTheoreticalMaxCachePct:
+                    result.firstWaveTheoreticalMaxCachePct ?? null,
+                  firstWaveCacheEfficiencyPct: result.firstWaveCacheEfficiencyPct ?? null,
+                  escalationNeeded: Boolean(result.escalationNeeded),
+                  escalations: result.escalations ?? [],
+                  ...(result.verification ? { verification: result.verification } : {}),
                 },
               };
+              } catch (err) {
+                if (!dispatched) {
+                  topology.releaseHierarchyTasks(sessionId, reservedTasks);
+                }
+                throw err;
+              }
             },
           });
 
           editor.add({
             name: "cheepinfra_models",
             description:
-              "List discovered cheepinfra Cloud TPU models and their batch/thinking capabilities, or explicitly warm/load a model before use.",
+              "List discovered cheepinfra models and their batch/thinking capabilities, or explicitly warm/load a model before use.",
             input: {
               type: "object",
               properties: {
@@ -2045,6 +2558,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         pendingSessionLookups.clear();
         pendingReqTokensBySession.clear();
         activePrimaryTokens.clear();
+        for (const lease of activeLeasesByToken.values()) {
+          lease.release("cleanup");
+        }
+        activeLeasesByToken.clear();
         warmedNativePrefixes.clear();
         inflightNativeWarms.clear();
         for (const [sessionId, active] of activeSessions.entries()) {

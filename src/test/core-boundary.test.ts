@@ -50,7 +50,7 @@ describe("standalone core boundary & release hygiene", () => {
     );
   });
 
-  it("package.json, package-lock.json, and gui/plugin.toml have no UTF-8 BOM and match cli --version (0.4.0)", async () => {
+  it("package.json, package-lock.json, and gui/plugin.toml have no UTF-8 BOM and match cli --version (0.5.0)", async () => {
     const pkgPath = path.join(repoRoot, "package.json");
     const lockPath = path.join(repoRoot, "package-lock.json");
     const tomlPath = path.join(repoRoot, "gui", "plugin.toml");
@@ -71,10 +71,10 @@ describe("standalone core boundary & release hygiene", () => {
     const toml = tomlBuf.toString("utf8");
     const tomlVersionMatch = toml.match(/^version\s*=\s*"([^"]+)"/m);
 
-    assert.equal(pkg.version, "0.4.0");
-    assert.equal(lock.version, "0.4.0");
-    assert.equal(lock.packages?.[""]?.version, "0.4.0");
-    assert.equal(tomlVersionMatch?.[1], "0.4.0");
+    assert.equal(pkg.version, "0.5.0");
+    assert.equal(lock.version, "0.5.0");
+    assert.equal(lock.packages?.[""]?.version, "0.5.0");
+    assert.equal(tomlVersionMatch?.[1], "0.5.0");
 
     let stdout = "";
     let stderr = "";
@@ -89,6 +89,6 @@ describe("standalone core boundary & release hygiene", () => {
     });
     assert.equal(code, 0);
     assert.equal(stderr, "");
-    assert.equal(stdout, "0.4.0\n");
+    assert.equal(stdout, "0.5.0\n");
   });
 });
