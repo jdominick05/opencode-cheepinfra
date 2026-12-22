@@ -60,7 +60,27 @@ npx opencode-cheepinfra doctor --base-url http://your-tpu-host:8000/v1
 }
 ```
 
-## capabilities (v0.3.0)
+## capabilities (v0.4.0)
+
+### live Swarming UX & native Desktop GUI plugin (`./gui-experimental`)
+- Real-time streaming snapshots track per-worker lifecycle (`queued` -> `warming` -> `streaming` -> `tool` -> `done` / `error` / `cancelled`), active tool name, streamed token estimates reconciled to exact `usage.completion_tokens`, and live aggregate `tok/s`.
+- Portable server <-> desktop RPC channel (`opencode-cheepinfra/rpc`) exposes `getStatus`, `listActiveSwarms`, and `setExperimentalAutoBatchTps`, plus live `swarm_update`, `swarm_complete`, and `telemetry_update` events.
+- Contract 1.22 Psychoscript GUI bundle (`gui/plugin.toml`, `gui/init.js`, `gui/icons/swarm.svg`) adds:
+  - Live `composer.before` Swarm Banner with animated `swarm` icon, aggregate `tok/s`, progress bar, and compact worker strip.
+  - Always-on Composer Pill showing live swarm progress or idle cache savings, with a popover menu and **Experimental Auto-TPS Batching** toggle.
+  - Toggleable `swarm-inspector` side panel displaying worker cards, all 4 separated concurrency/batch metrics, Auto-Batch target `B*` (`tasks/hr` and `agg tok/s`), and discovered model table.
+  - Dynamic model-picker badges (`B=<max> · -<pct>% cache` from live `/v1/models` list pricing).
+  - Message footer cache savings chip on completed `cheepinfra` turns and completion toast notifications.
+
+### cross-model `@cheepinfra` delegation & nested subagents
+- `opencode-cheepinfra init` idempotently provisions `agents.cheepinfra` (read-only exploration + `cheepinfra_swarm` default; preserves user overrides) and sets `experimental.subagent_depth` to at least `2`.
+- Dynamically binds `@cheepinfra` to the first ready discovered model (or `defaultSubagentModel`) without clobbering explicit user pins.
+- Non-invasive cross-provider `context` hook appends a concise, cache-stable delegation hint for other providers so frontier models can delegate parallel codebase exploration and audits to `@cheepinfra` without altering their tools or `prompt_cache_key`.
+
+### experimental Auto-TPS / tasks-per-hour batch shaping
+- Opt-in via `experimentalAutoBatchTps: true` (or `opencode-cheepinfra init --experimental-auto-batch-tps`, `CHEEPINFRA_EXPERIMENTAL_AUTO_BATCH_TPS=1`, or the Desktop GUI toggle).
+- Defaults to `objective: "tasks_per_hour"` (with `"agg_tps"` selectable) and a cold-start sweet spot of `B=8` when the replica omits an explicit `recommended_batch_size`, avoiding unnecessary tail-latency spillover while probing optimal buckets when headroom is clean.
+- Tracks EMA (`alpha = 0.35`) of both completed `tasks/hr` and aggregate `tok/s` per `(model, bucket)`, steps down cleanly on backpressure (`429`/`503` or lower live replica hint), and snaps wave sizes onto compiled optimal buckets.
 
 ### OpenRouter Schema v2.4 multimodal discovery & public pricing
 - Parses `/v1/models` entries following OpenRouter Schema v2.4 alongside optional `cheepinfra` extension metadata.

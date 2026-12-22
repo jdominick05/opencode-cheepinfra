@@ -4,12 +4,16 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CheepInfraClient, SWARM_PROTOCOL_VERSION, resolveConfig } from "./core/index.js";
+import {
+  CheepInfraClient,
+  SWARM_PROTOCOL_VERSION,
+  resolveConfig,
+} from "./core/index.js";
 
 const PLUGIN_PACKAGE = "opencode-cheepinfra";
 const DEFAULT_BASE_URL = "https://api.cheepinfra.com/v1";
 const DEFAULT_API_KEY_ENV = "CHEEPINFRA_API_KEY";
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -22,6 +26,7 @@ interface ParsedArgs {
   baseUrl?: string;
   apiKeyEnv?: string;
   configPath?: string;
+  experimentalAutoBatchTps: boolean;
   global: boolean;
   dryRun: boolean;
   help: boolean;
@@ -30,6 +35,7 @@ interface ParsedArgs {
 
 function parseArgs(argv: string[]): ParsedArgs {
   const out: ParsedArgs = {
+    experimentalAutoBatchTps: false,
     global: false,
     dryRun: false,
     help: false,
@@ -45,6 +51,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       out.global = true;
     } else if (arg === "--dry-run") {
       out.dryRun = true;
+    } else if (arg === "--experimental-auto-batch-tps") {
+      out.experimentalAutoBatchTps = true;
     } else if (arg === "--base-url" && i + 1 < argv.length) {
       out.baseUrl = argv[++i];
     } else if (arg.startsWith("--base-url=")) {
@@ -71,7 +79,7 @@ function helpText(): string {
     "opencode-cheepinfra — opencode v2 plugin setup for cheepinfra Cloud TPU inference",
     "",
     "usage:",
-    "  opencode-cheepinfra init [--base-url <url>] [--api-key-env <ENV>] [--config <path> | --global] [--dry-run]",
+    "  opencode-cheepinfra init [--base-url <url>] [--api-key-env <ENV>] [--experimental-auto-batch-tps] [--config <path> | --global] [--dry-run]",
     "  opencode-cheepinfra doctor [--base-url <url>] [--api-key-env <ENV>]",
     "  opencode-cheepinfra --help | --version",
     "",
@@ -79,25 +87,33 @@ function helpText(): string {
     `  --base-url     ${DEFAULT_BASE_URL}`,
     `  --api-key-env  ${DEFAULT_API_KEY_ENV}`,
     "  --config       ./opencode.json (--global uses ~/.config/opencode/opencode.json)",
+    "  --experimental-auto-batch-tps  Enable experimental Auto-TPS / tasks-per-hour batch shaping",
     "",
   ].join("\n");
 }
 
 function mergePluginEntry(
   plugins: unknown,
-  options?: { baseUrl?: string; apiKeyEnv?: string },
+  options?: { baseUrl?: string; apiKeyEnv?: string; experimentalAutoBatchTps?: boolean },
 ): unknown[] {
   const list = Array.isArray(plugins) ? [...plugins] : [];
   const hasCustomOpts =
     (options?.baseUrl && options.baseUrl !== DEFAULT_BASE_URL) ||
-    (options?.apiKeyEnv && options.apiKeyEnv !== DEFAULT_API_KEY_ENV);
+    (options?.apiKeyEnv && options.apiKeyEnv !== DEFAULT_API_KEY_ENV) ||
+    Boolean(options?.experimentalAutoBatchTps);
+  const desiredOptions: Record<string, unknown> = {
+    ...(options?.baseUrl && options.baseUrl !== DEFAULT_BASE_URL
+      ? { baseUrl: options.baseUrl }
+      : {}),
+    ...(options?.apiKeyEnv && options.apiKeyEnv !== DEFAULT_API_KEY_ENV
+      ? { apiKeyEnv: options.apiKeyEnv }
+      : {}),
+    ...(options?.experimentalAutoBatchTps ? { experimentalAutoBatchTps: true } : {}),
+  };
   const desiredEntry = hasCustomOpts
     ? {
         package: PLUGIN_PACKAGE,
-        options: {
-          ...(options?.baseUrl ? { baseUrl: options.baseUrl } : {}),
-          ...(options?.apiKeyEnv ? { apiKeyEnv: options.apiKeyEnv } : {}),
-        },
+        options: desiredOptions,
       }
     : PLUGIN_PACKAGE;
 
@@ -120,8 +136,7 @@ function mergePluginEntry(
         package: PLUGIN_PACKAGE,
         options: {
           ...prevOpts,
-          ...(options?.baseUrl ? { baseUrl: options.baseUrl } : {}),
-          ...(options?.apiKeyEnv ? { apiKeyEnv: options.apiKeyEnv } : {}),
+          ...desiredOptions,
         },
       };
     }
@@ -157,7 +172,11 @@ async function runInit(args: ParsedArgs, io: CliIo): Promise<number> {
     }
   }
 
-  const nextPlugins = mergePluginEntry(existing.plugins, { baseUrl, apiKeyEnv });
+  const nextPlugins = mergePluginEntry(existing.plugins, {
+    baseUrl,
+    apiKeyEnv,
+    experimentalAutoBatchTps: args.experimentalAutoBatchTps,
+  });
   const prevProviders =
     existing.providers && typeof existing.providers === "object" && !Array.isArray(existing.providers)
       ? ({ ...(existing.providers as Record<string, unknown>) } as Record<string, unknown>)
@@ -193,10 +212,53 @@ async function runInit(args: ParsedArgs, io: CliIo): Promise<number> {
     },
   };
 
+  const prevAgents =
+    existing.agents && typeof existing.agents === "object" && !Array.isArray(existing.agents)
+      ? ({ ...(existing.agents as Record<string, unknown>) } as Record<string, unknown>)
+      : {};
+  const prevCheepAgent =
+    prevAgents.cheepinfra &&
+    typeof prevAgents.cheepinfra === "object" &&
+    !Array.isArray(prevAgents.cheepinfra)
+      ? (prevAgents.cheepinfra as Record<string, unknown>)
+      : {};
+  prevAgents.cheepinfra = {
+    mode: "subagent",
+    description:
+      "Delegate parallel codebase exploration, multi-file audits, architecture reviews, and bulk research to cheepinfra. Automatically fans out nested parallel swarm waves with shared prefix caching.",
+    permissions: [
+      { action: "read", resource: "*", effect: "allow" },
+      { action: "glob", resource: "*", effect: "allow" },
+      { action: "grep", resource: "*", effect: "allow" },
+      { action: "list", resource: "*", effect: "allow" },
+      { action: "websearch", resource: "*", effect: "allow" },
+      { action: "cheepinfra_swarm", resource: "*", effect: "allow" },
+      { action: "cheepinfra_models", resource: "*", effect: "allow" },
+      { action: "edit", resource: "*", effect: "ask" },
+      { action: "bash", resource: "*", effect: "ask" },
+    ],
+    ...prevCheepAgent,
+  };
+
+  const prevExperimental =
+    existing.experimental &&
+    typeof existing.experimental === "object" &&
+    !Array.isArray(existing.experimental)
+      ? ({ ...(existing.experimental as Record<string, unknown>) } as Record<string, unknown>)
+      : {};
+  const existingDepth =
+    typeof prevExperimental.subagent_depth === "number" &&
+    Number.isFinite(prevExperimental.subagent_depth)
+      ? Math.floor(prevExperimental.subagent_depth)
+      : 0;
+  prevExperimental.subagent_depth = Math.max(existingDepth, 2);
+
   const merged: Record<string, unknown> = {
     ...existing,
     plugins: nextPlugins,
     providers: prevProviders,
+    agents: prevAgents,
+    experimental: prevExperimental,
   };
   const serialized = `${JSON.stringify(merged, null, 2)}\n`;
 

@@ -1066,4 +1066,142 @@ describe("CheepInfraClient.runSwarmWaves integration", () => {
       await server.close();
     }
   });
+
+  it("emits live tool state transitions with activeTool name during executeToolBarrier", async () => {
+    let callCount = 0;
+    const server = await listenMockServer(async (req, res) => {
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        callCount += 1;
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (callCount === 1) {
+          res.write(
+            sseFrame({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "tc_live_1",
+                        type: "function",
+                        function: { name: "read_file", arguments: '{"path":"README.md"}' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          );
+          res.write(sseFrame({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 12 } }));
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+        res.write(sseFrame({ choices: [{ delta: { content: "all set" } }] }));
+        res.write(sseFrame({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 8 } }));
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(204).end();
+    });
+
+    try {
+      const observedStates: Array<{ state?: string; activeTool?: string; phase: string }> = [];
+      const client = new CheepInfraClient(resolveConfig({ baseUrl: server.url, autoLoad: false }, {}));
+      await client.runSwarmWaves({
+        model: "tool-live",
+        tools: SAMPLE_TOOLS,
+        tasks: [{ id: "w1", title: "Inspector", prompt: "read readme" }],
+        executeTool: async () => {
+          await new Promise((r) => setTimeout(r, 25));
+          return "readme contents";
+        },
+        onProgress: (p) => {
+          observedStates.push({
+            phase: p.phase,
+            state: p.snapshot?.workers[0]?.state,
+            activeTool: p.snapshot?.workers[0]?.activeTool,
+          });
+        },
+      });
+
+      assert.ok(
+        observedStates.some((s) => s.phase === "tools" && s.state === "tool" && s.activeTool === "read_file"),
+        `Expected active tool snapshot for read_file, got ${JSON.stringify(observedStates)}`,
+      );
+      const last = observedStates[observedStates.length - 1];
+      assert.equal(last.phase, "done");
+      assert.equal(last.state, "done");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("resets requeued wave workers to queued during backoff sleep and syncs autoBatchTarget on stepdown", async () => {
+    let attempts = 0;
+    const server = await listenMockServer(async (req, res) => {
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        attempts += 1;
+        if (attempts <= 2) {
+          res.writeHead(429, {
+            "Content-Type": "application/json",
+            "Retry-After": "0.02",
+            "x-cheepinfra-recommended-batch": "1",
+          });
+          res.end(JSON.stringify({ error: "busy" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(sseFrame({ choices: [{ delta: { content: "ok" } }] }));
+        res.write(sseFrame({ choices: [], usage: { prompt_tokens: 40, completion_tokens: 6 } }));
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(204).end();
+    });
+
+    try {
+      const backoffSnapshots: Array<{ state?: string; est?: number; autoBatchTarget?: number; autoBatchReason?: string }> = [];
+      const client = new CheepInfraClient(
+        resolveConfig(
+          {
+            baseUrl: server.url,
+            autoLoad: false,
+            maxRetries: 2,
+            retryBaseDelayMs: 20,
+            experimentalAutoBatchTps: true,
+          },
+          {},
+        ),
+      );
+      const res = await client.runSwarmWaves({
+        model: "stepdown-model",
+        tools: SAMPLE_TOOLS,
+        tasks: [
+          { id: "q1", title: "Q1", prompt: "one" },
+          { id: "q2", title: "Q2", prompt: "two" },
+        ],
+        executeTool: async () => "unused",
+        onProgress: (p) => {
+          if (p.message.includes("Backpressure detected")) {
+            backoffSnapshots.push({
+              state: p.snapshot?.workers[0]?.state,
+              est: p.snapshot?.workers[0]?.estimatedTokens,
+              autoBatchTarget: p.snapshot?.autoBatchTarget,
+              autoBatchReason: p.snapshot?.autoBatchReason,
+            });
+          }
+        },
+      });
+
+      assert.ok(backoffSnapshots.length >= 1, "Expected backpressure snapshot");
+      assert.equal(backoffSnapshots[0].state, "queued");
+      assert.equal(backoffSnapshots[0].est, 0);
+      assert.equal(backoffSnapshots[0].autoBatchTarget, 1);
+      assert.equal(backoffSnapshots[0].autoBatchReason, "backpressure_stepdown");
+      assert.equal(res.autoBatchTarget, 1);
+      assert.equal(res.autoBatchReason, "backpressure_stepdown");
+    } finally {
+      await server.close();
+    }
+  });
 });

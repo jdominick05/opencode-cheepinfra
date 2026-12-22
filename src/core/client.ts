@@ -1,4 +1,17 @@
+import {
+  AutoBatchOptimizer,
+  packWaveSize,
+  type AutoBatchObservation,
+  type AutoBatchRecommendation,
+} from "./auto-batch.js";
 import { computePrefixCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
+import {
+  LIVE_PROGRESS_TICK_MS,
+  buildLiveSwarmSnapshot,
+  createLiveAutoBatchTracker,
+  createLiveWorkerTrackers,
+  resetLiveWorkerForRetry,
+} from "./live-snapshot.js";
 import {
   SWARM_PROTOCOL_VERSION,
   buildSwarmRequestHeaders,
@@ -550,6 +563,8 @@ export class CheepInfraClient {
   private readonly inflightLoads = new Map<string, Promise<ModelLoadStatus>>();
   private readonly recommendedBatchByModel = new Map<string, number>();
   private readonly affinityTokens = new Map<string, string>();
+  private readonly autoBatch = new AutoBatchOptimizer();
+  private experimentalAutoBatchTps: boolean;
   private prefixWarmUnsupported = false;
   private swarmReleaseUnsupported = false;
 
@@ -561,6 +576,31 @@ export class CheepInfraClient {
     this.config = config;
     this.telemetry = telemetry;
     this.fetchImpl = fetchImpl;
+    this.experimentalAutoBatchTps = Boolean(config.experimentalAutoBatchTps);
+  }
+
+  isExperimentalAutoBatchTpsEnabled(): boolean {
+    return this.experimentalAutoBatchTps;
+  }
+
+  setExperimentalAutoBatchTps(enabled: boolean): void {
+    this.experimentalAutoBatchTps = Boolean(enabled);
+  }
+
+  getAutoBatchRecommendation(modelId: string): AutoBatchRecommendation {
+    const id = modelId.trim();
+    const modelMeta = this.cachedModels.find((m) => m.id === id);
+    return this.autoBatch.recommend({
+      modelId: id,
+      modelMeta,
+      liveRecommendedBatch: this.getRecommendedBatch(id),
+      maxSwarmAgentsCap: this.config.maxSwarmAgentsCap,
+      objective: this.config.experimentalAutoBatchObjective,
+    });
+  }
+
+  recordAutoBatchObservation(obs: AutoBatchObservation): void {
+    this.autoBatch.recordObservation(obs);
   }
 
   observeAffinityToken(scopeKey: string, token: string): void {
@@ -1050,8 +1090,15 @@ export class CheepInfraClient {
       attempts: 0,
     }));
 
+    const autoBatchEnabled = this.experimentalAutoBatchTps;
+    const autoBatchRec = autoBatchEnabled
+      ? this.getAutoBatchRecommendation(opts.model)
+      : undefined;
+    const liveTracker = createLiveAutoBatchTracker(autoBatchRec);
     const hintedBatch =
-      this.recommendedBatchByModel.get(opts.model) ?? modelMeta?.swarm.recommendedBatchSize;
+      autoBatchRec?.targetBatchSize ??
+      this.recommendedBatchByModel.get(opts.model) ??
+      modelMeta?.swarm.recommendedBatchSize;
     let currentWaveSize =
       hintedBatch !== undefined
         ? Math.max(1, Math.min(batchSize, hintedBatch))
@@ -1061,10 +1108,87 @@ export class CheepInfraClient {
     let peakSucceededWaveSize = 0;
     let activeInflight = 0;
     let peakSimultaneousAgents = 0;
+    let currentPhase: "loading" | "warming" | "swarm" | "done" = "swarm";
+    let currentWaveId = "w_1";
+    let currentWaveBatchSize = currentWaveSize;
+    const trackers = createLiveWorkerTrackers(tasks);
+
+    const emitLiveProgress = (
+      phase: "loading" | "swarm" | "done",
+      waveBatchSize: number,
+      message: string,
+      snapshotPhase: "loading" | "warming" | "swarm" | "done" = phase,
+    ) => {
+      if (!opts.onProgress) return;
+      currentPhase = snapshotPhase;
+      currentWaveBatchSize = waveBatchSize;
+      const snapshot = buildLiveSwarmSnapshot({
+        runId,
+        swarmId,
+        sessionId: opts.sessionId,
+        model: opts.model,
+        mode: "single_shot",
+        executionPath: "runParallelSwarm",
+        phase: snapshotPhase,
+        waveId: currentWaveId,
+        completed: completedCount,
+        total: batchSize,
+        activeWorkers: Math.max(0, batchSize - completedCount),
+        requestedConcurrency: batchSize,
+        simultaneousWorkers: activeInflight,
+        runStartMs,
+        pricing: modelMeta?.pricing,
+        ...(liveTracker.target !== undefined
+          ? {
+              autoBatchTarget: liveTracker.target,
+              autoBatchReason: liveTracker.reason,
+              autoBatchObjective: liveTracker.objective,
+              ...(liveTracker.tasksPerHour !== undefined
+                ? { autoBatchTasksPerHour: liveTracker.tasksPerHour }
+                : {}),
+            }
+          : {}),
+        trackers,
+      });
+      opts.onProgress({
+        phase,
+        completed: completedCount,
+        total: batchSize,
+        batchSize: waveBatchSize,
+        message,
+        liveAggTokPerSec: snapshot.liveAggTokPerSec,
+        isEstimatedTokPerSec: snapshot.isEstimatedTokPerSec,
+        cacheHitPct: snapshot.cacheHitPct,
+        snapshot,
+      });
+    };
+
+    const tickTimer = opts.onProgress
+      ? setInterval(() => {
+          if (completedCount >= batchSize) return;
+          const activeStreaming = trackers.some(
+            (t) => t.state === "streaming" || t.state === "warming",
+          );
+          if (!activeStreaming && activeInflight === 0) return;
+          emitLiveProgress(
+            currentPhase === "loading" ? "loading" : "swarm",
+            currentWaveBatchSize,
+            `Swarming (${completedCount}/${batchSize})…`,
+            currentPhase,
+          );
+        }, LIVE_PROGRESS_TICK_MS)
+      : undefined;
+    tickTimer?.unref?.();
 
     const markRemainingCancelled = () => {
       for (const pending of queue.splice(0)) {
         completedCount += 1;
+        const tr = trackers[pending.originalIndex];
+        if (tr) {
+          tr.state = "cancelled";
+          tr.error = "Aborted";
+          tr.finishedAtMs = Date.now();
+        }
         finalResults[pending.originalIndex] = {
           id: pending.task.id,
           title: pending.task.title,
@@ -1136,10 +1260,14 @@ export class CheepInfraClient {
         }
 
         waveCount += 1;
-        const waveLimit = Math.max(1, Math.min(queue.length, currentWaveSize));
+        const waveStartMs = Date.now();
+        const waveLimit = autoBatchRec
+          ? packWaveSize(queue.length, currentWaveSize, autoBatchRec.optimalBuckets)
+          : Math.max(1, Math.min(queue.length, currentWaveSize));
         const wave = queue.splice(0, waveLimit);
         const waveRemaining = wave.length + queue.length;
         const waveId = opts.waveId && waveCount === 1 ? opts.waveId : `w_${waveCount}`;
+        currentWaveId = waveId;
         if (wave.length > peakWaveSize) peakWaveSize = wave.length;
 
         const useLeaderStagger =
@@ -1182,33 +1310,33 @@ export class CheepInfraClient {
         }
 
         const isSplit = waveCount > 1 || queue.length > 0;
-        opts.onProgress?.({
-          phase: "swarm",
-          completed: completedCount,
-          total: batchSize,
-          batchSize: wave.length,
-          message: isSplit
+        emitLiveProgress(
+          "swarm",
+          wave.length,
+          isSplit
             ? `Dispatching wave ${waveCount}: ${wave.length} parallel subagents (B=${wave.length})…`
             : `Dispatching ${wave.length} parallel subagents (B=${wave.length})…`,
-        });
+        );
 
         let outcomes: WaveWorkerOutcome[];
         try {
           outcomes = await Promise.all(
             wave.map(async (entry, waveIdx): Promise<WaveWorkerOutcome> => {
               const { task, originalIndex, attempts } = entry;
+              const tracker = trackers[originalIndex];
               const isLeader = useLeaderStagger && waveIdx === 0;
               if (useLeaderStagger && waveIdx > 0 && leaderReady) {
                 await leaderReady;
                 if (masterController.signal.aborted) {
                   completedCount += 1;
-                  opts.onProgress?.({
-                    phase: "swarm",
-                    completed: completedCount,
-                    total: batchSize,
-                    batchSize: wave.length,
-                    message: `Cancelled ${task.title} (${completedCount}/${batchSize})`,
-                  });
+                  tracker.state = "cancelled";
+                  tracker.error = "Aborted";
+                  tracker.finishedAtMs = Date.now();
+                  emitLiveProgress(
+                    "swarm",
+                    wave.length,
+                    `Cancelled ${task.title} (${completedCount}/${batchSize})`,
+                  );
                   return {
                     kind: "done",
                     originalIndex,
@@ -1308,6 +1436,11 @@ export class CheepInfraClient {
                 if (activeInflight > peakSimultaneousAgents) {
                   peakSimultaneousAgents = activeInflight;
                 }
+                tracker.state = "warming";
+                tracker.startedAtMs = workerStart;
+                tracker.streamedChars = 0;
+                tracker.currentTurnExactTokens = undefined;
+                emitLiveProgress("swarm", wave.length, `Warming ${task.title}…`);
 
                 const resp = await this.fetchImpl(`${this.config.baseUrl}/chat/completions`, {
                   method: "POST",
@@ -1394,19 +1527,37 @@ export class CheepInfraClient {
                       prefixKnownWarm = true;
                       if (ttftMs === null) {
                         ttftMs = Math.max(0, Date.now() - workerStart);
+                        tracker.ttftMs = ttftMs;
+                      }
+                      if (tracker.state !== "streaming") {
+                        tracker.state = "streaming";
+                        emitLiveProgress("swarm", wave.length, `Streaming ${task.title}…`);
                       }
                       if (isLeader) {
                         signalLeaderReady?.();
                       }
                     }
-                    if (evt.reasoningDelta) reasoning += evt.reasoningDelta;
-                    if (evt.contentDelta) content += evt.contentDelta;
+                    if (evt.reasoningDelta) {
+                      reasoning += evt.reasoningDelta;
+                      tracker.streamedChars += evt.reasoningDelta.length;
+                    }
+                    if (evt.contentDelta) {
+                      content += evt.contentDelta;
+                      tracker.streamedChars += evt.contentDelta.length;
+                    }
                     if (evt.usage) {
-                      if (evt.usage.promptTokens !== undefined) promptTokens = evt.usage.promptTokens;
+                      if (evt.usage.promptTokens !== undefined) {
+                        promptTokens = evt.usage.promptTokens;
+                        tracker.promptTokens = promptTokens;
+                      }
                       if (evt.usage.completionTokens !== undefined) {
                         completionTokens = evt.usage.completionTokens;
+                        tracker.currentTurnExactTokens = completionTokens;
                       }
-                      if (evt.usage.cachedTokens !== undefined) cachedTokens = evt.usage.cachedTokens;
+                      if (evt.usage.cachedTokens !== undefined) {
+                        cachedTokens = evt.usage.cachedTokens;
+                        tracker.cachedTokens = cachedTokens;
+                      }
                     }
                     if (evt.cheepinfra) {
                       streamMeta = { ...streamMeta, ...evt.cheepinfra };
@@ -1476,13 +1627,18 @@ export class CheepInfraClient {
                     ? Math.round((completionTokens / (durationMs / 1000)) * 10) / 10
                     : null;
                 completedCount += 1;
-                opts.onProgress?.({
-                  phase: "swarm",
-                  completed: completedCount,
-                  total: batchSize,
-                  batchSize: wave.length,
-                  message: `Completed ${completedCount}/${batchSize}: ${task.title}`,
-                });
+                tracker.state = "done";
+                tracker.finishedAtMs = Date.now();
+                tracker.durationMs = durationMs;
+                tracker.ttftMs = ttftMs;
+                tracker.promptTokens = promptTokens;
+                tracker.cachedTokens = cachedTokens;
+                tracker.currentTurnExactTokens = completionTokens;
+                emitLiveProgress(
+                  "swarm",
+                  wave.length,
+                  `Completed ${completedCount}/${batchSize}: ${task.title}`,
+                );
 
                 return {
                   kind: "done",
@@ -1521,15 +1677,21 @@ export class CheepInfraClient {
                 const durationMs = Math.max(1, Date.now() - workerStart);
                 const cancelled = isAbortError(err, opts.signal);
                 completedCount += 1;
-                opts.onProgress?.({
-                  phase: "swarm",
-                  completed: completedCount,
-                  total: batchSize,
-                  batchSize: wave.length,
-                  message: cancelled
+                tracker.state = cancelled ? "cancelled" : "error";
+                tracker.error = err instanceof Error ? err.message : String(err);
+                tracker.finishedAtMs = Date.now();
+                tracker.durationMs = durationMs;
+                tracker.ttftMs = ttftMs;
+                tracker.promptTokens = promptTokens;
+                tracker.cachedTokens = cachedTokens;
+                tracker.currentTurnExactTokens = completionTokens;
+                emitLiveProgress(
+                  "swarm",
+                  wave.length,
+                  cancelled
                     ? `Cancelled ${task.title} (${completedCount}/${batchSize})`
                     : `Failed ${task.title} (${completedCount}/${batchSize})`,
-                });
+                );
                 return {
                   kind: "done",
                   originalIndex,
@@ -1605,16 +1767,62 @@ export class CheepInfraClient {
         }
 
         if (observedRecBatch !== undefined) {
+          const prevWaveSize = currentWaveSize;
           currentWaveSize = Math.max(1, Math.min(maxAgents, observedRecBatch));
+          if (autoBatchEnabled && currentWaveSize < prevWaveSize) {
+            liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+          }
+        }
+
+        const sawSaturationInWave = toRetry.some((r) => r.status === 429 || r.status === 503);
+        if (autoBatchEnabled) {
+          const waveDurationMs = Math.max(1, Date.now() - waveStartMs);
+          let waveCompletionTokens = 0;
+          let waveMaxQueueDepth: number | undefined;
+          let waveOccSum = 0;
+          let waveOccCount = 0;
+          for (const outcome of outcomes) {
+            if (outcome.kind === "done") {
+              waveCompletionTokens += outcome.result.completionTokens;
+              if (outcome.result.queueDepth !== undefined) {
+                waveMaxQueueDepth =
+                  waveMaxQueueDepth === undefined
+                    ? outcome.result.queueDepth
+                    : Math.max(waveMaxQueueDepth, outcome.result.queueDepth);
+              }
+              if (outcome.result.physicalBatchOccupancy !== undefined) {
+                waveOccSum += outcome.result.physicalBatchOccupancy;
+                waveOccCount += 1;
+              }
+            }
+          }
+          const waveAggTokPerSec =
+            waveCompletionTokens > 0
+              ? waveCompletionTokens / (waveDurationMs / 1000)
+              : null;
+          this.autoBatch.recordObservation({
+            modelId: opts.model,
+            batchSize: wave.length,
+            completedTasks: succeededInWave,
+            durationMs: waveDurationMs,
+            aggTokPerSec: waveAggTokPerSec,
+            hadSaturation: sawSaturationInWave,
+            ...(waveMaxQueueDepth !== undefined ? { queueDepth: waveMaxQueueDepth } : {}),
+            ...(waveOccCount > 0 ? { physicalBatchOccupancy: waveOccSum / waveOccCount } : {}),
+            ...(observedRecBatch !== undefined ? { liveRecommendedBatch: observedRecBatch } : {}),
+          });
         }
 
         if (toRetry.length > 0) {
-          const sawSaturation = toRetry.some((r) => r.status === 429 || r.status === 503);
+          const sawSaturation = sawSaturationInWave;
           if (sawSaturation && (observedRecBatch === undefined || observedRecBatch >= wave.length)) {
             const steppedDown = stepDownWaveSize(wave.length, modelMeta);
             if (steppedDown < currentWaveSize) {
               currentWaveSize = steppedDown;
               this.observeRecommendedBatch(opts.model, currentWaveSize);
+              if (autoBatchEnabled) {
+                liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+              }
             }
           }
 
@@ -1629,19 +1837,20 @@ export class CheepInfraClient {
             if (candidateDelay > delayMs) delayMs = candidateDelay;
           }
 
-          const requeued = toRetry.map((item) => ({
-            ...item.entry,
-            attempts: item.entry.attempts + 1,
-          }));
+          const requeued = toRetry.map((item) => {
+            resetLiveWorkerForRetry(trackers[item.entry.originalIndex]);
+            return {
+              ...item.entry,
+              attempts: item.entry.attempts + 1,
+            };
+          });
           queue.unshift(...requeued);
 
-          opts.onProgress?.({
-            phase: "swarm",
-            completed: completedCount,
-            total: batchSize,
-            batchSize: Math.min(queue.length, currentWaveSize),
-            message: `Backpressure detected: retrying ${requeued.length} subtask(s) at B=${Math.min(queue.length, currentWaveSize)} after ${delayMs}ms…`,
-          });
+          emitLiveProgress(
+            "swarm",
+            Math.min(queue.length, currentWaveSize),
+            `Backpressure detected: retrying ${requeued.length} subtask(s) at B=${Math.min(queue.length, currentWaveSize)} after ${delayMs}ms…`,
+          );
 
           try {
             await sleep(delayMs, masterController.signal);
@@ -1744,18 +1953,25 @@ export class CheepInfraClient {
         ...(barrierMs !== undefined ? { barrierMs } : {}),
         ...(stragglerRatio !== undefined ? { stragglerRatio } : {}),
         ...(estimatedInputSavingsUsd !== undefined ? { estimatedInputSavingsUsd } : {}),
+        ...(liveTracker.target !== undefined
+          ? {
+              autoBatchTarget: liveTracker.target,
+              autoBatchReason: liveTracker.reason,
+              autoBatchObjective: liveTracker.objective,
+            }
+          : {}),
         results,
       };
       this.telemetry.recordSwarmRun(runResult, modelMeta?.pricing);
-      opts.onProgress?.({
-        phase: "done",
-        completed: batchSize,
-        total: batchSize,
-        batchSize: effectiveWaveSize,
-        message: `Finished ${batchSize} parallel subagents`,
-      });
+      if (tickTimer !== undefined) {
+        clearInterval(tickTimer);
+      }
+      emitLiveProgress("done", effectiveWaveSize, `Finished ${batchSize} parallel subagents`, "done");
       return runResult;
     } finally {
+      if (tickTimer !== undefined) {
+        clearInterval(tickTimer);
+      }
       opts.signal?.removeEventListener("abort", onParentAbort);
       if (this.config.sendExtensionHeaders && opts.ephemeral !== false) {
         void this.completeSwarm(swarmId, {
@@ -1786,6 +2002,10 @@ export class CheepInfraClient {
         warmPrefix: (warmOpts) => this.warmPrefix(warmOpts),
         isPrefixWarmUnsupported: () => this.prefixWarmUnsupported,
         completeSwarm: (swarmId, completeOpts) => this.completeSwarm(swarmId, completeOpts),
+        isExperimentalAutoBatchTpsEnabled: () => this.isExperimentalAutoBatchTpsEnabled(),
+        getAutoBatchRecommendation: (modelId) => this.getAutoBatchRecommendation(modelId),
+        recordAutoBatchObservation: (obs) => this.recordAutoBatchObservation(obs),
+        packWaveSize: (remaining, target, buckets) => packWaveSize(remaining, target, buckets),
       },
       opts,
     );

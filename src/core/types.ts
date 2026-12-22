@@ -1,4 +1,58 @@
 import type { ChatToolCall } from "./sse.js";
+import type { AutoBatchObjective, AutoBatchReason } from "./auto-batch.js";
+
+export type LiveSwarmWorkerState =
+  | "queued"
+  | "warming"
+  | "streaming"
+  | "tool"
+  | "done"
+  | "error"
+  | "cancelled";
+
+export interface LiveSwarmWorkerSnapshot {
+  id: string;
+  title: string;
+  state: LiveSwarmWorkerState;
+  activeTool?: string;
+  elapsedMs: number;
+  estimatedTokens: number;
+  exactTokens?: number;
+  tokPerSec: number | null;
+  isEstimatedTokPerSec: boolean;
+  turn?: number;
+  ttftMs?: number | null;
+  error?: string;
+}
+
+export interface LiveSwarmSnapshot {
+  runId: string;
+  swarmId: string;
+  sessionId?: string;
+  model: string;
+  mode: "single_shot" | "waves";
+  executionPath: "runParallelSwarm" | "runSwarmWaves";
+  phase: "loading" | "warming" | "swarm" | "wave" | "tools" | "done";
+  turn?: number;
+  maxTurns?: number;
+  waveId?: string;
+  completed: number;
+  total: number;
+  activeWorkers: number;
+  requestedConcurrency: number;
+  simultaneousWorkers: number;
+  elapsedMs: number;
+  liveAggTokPerSec: number | null;
+  isEstimatedTokPerSec: boolean;
+  cacheHitPct: number;
+  estimatedInputSavingsUsd?: number;
+  autoBatchTarget?: number;
+  autoBatchReason?: AutoBatchReason;
+  autoBatchObjective?: AutoBatchObjective;
+  autoBatchTasksPerHour?: number;
+  workers: LiveSwarmWorkerSnapshot[];
+  updatedAt: string;
+}
 
 export type ModelLoadState = "ready" | "unloaded" | "loading" | "error";
 export type SwarmRole = "coordinator" | "worker" | "verifier" | "solo";
@@ -90,6 +144,10 @@ export interface CheepInfraPluginConfig {
   loadTimeoutMs: number;
   loadPollMs: number;
   injectSystemGuidance: boolean;
+  injectDelegationGuidance: boolean;
+  defaultSubagentModel?: string;
+  experimentalAutoBatchTps: boolean;
+  experimentalAutoBatchObjective: AutoBatchObjective;
   maxSwarmAgentsCap: number;
   defaultEffort?: string;
   requestTimeoutMs: number;
@@ -147,6 +205,10 @@ export interface SwarmProgressUpdate {
   total: number;
   batchSize: number;
   message: string;
+  liveAggTokPerSec?: number | null;
+  isEstimatedTokPerSec?: boolean;
+  cacheHitPct?: number;
+  snapshot?: LiveSwarmSnapshot;
 }
 
 export interface SwarmRunOptions {
@@ -193,6 +255,9 @@ export interface SwarmRunResult {
   barrierMs?: number;
   stragglerRatio?: number;
   estimatedInputSavingsUsd?: number;
+  autoBatchTarget?: number;
+  autoBatchReason?: AutoBatchReason;
+  autoBatchObjective?: AutoBatchObjective;
   results: SwarmTaskResult[];
 }
 
@@ -237,6 +302,10 @@ export interface SwarmWaveProgressUpdate {
   activeWorkers: number;
   batchSize: number;
   message: string;
+  liveAggTokPerSec?: number | null;
+  isEstimatedTokPerSec?: boolean;
+  cacheHitPct?: number;
+  snapshot?: LiveSwarmSnapshot;
 }
 
 export interface SwarmWaveRunOptions {
@@ -306,6 +375,9 @@ export interface SwarmWaveRunResult {
   barrierMs?: number;
   stragglerRatio?: number;
   estimatedInputSavingsUsd?: number;
+  autoBatchTarget?: number;
+  autoBatchReason?: AutoBatchReason;
+  autoBatchObjective?: AutoBatchObjective;
   turnSummaries: SwarmWaveTurnSummary[];
   results: SwarmWaveWorkerResult[];
 }
@@ -396,6 +468,24 @@ export function resolveConfig(
   const baseUrl = stripTrailingSlash(rawBaseUrl);
   const apiKey = readString(raw.apiKey) ?? readString(env[apiKeyEnv]);
   const defaultEffort = readString(raw.defaultEffort)?.toLowerCase();
+  const defaultSubagentModel = readString(raw.defaultSubagentModel);
+  const experimentalObj =
+    raw.experimental && typeof raw.experimental === "object" && !Array.isArray(raw.experimental)
+      ? (raw.experimental as Record<string, unknown>)
+      : undefined;
+  const experimentalAutoBatchTps = readBool(
+    raw.experimentalAutoBatchTps ??
+      experimentalObj?.autoBatchTps ??
+      env.CHEEPINFRA_EXPERIMENTAL_AUTO_BATCH_TPS,
+    false,
+  );
+  const rawObjective = readString(
+    raw.experimentalAutoBatchObjective ??
+      experimentalObj?.autoBatchObjective ??
+      env.CHEEPINFRA_EXPERIMENTAL_AUTO_BATCH_OBJECTIVE,
+  )?.toLowerCase();
+  const experimentalAutoBatchObjective: AutoBatchObjective =
+    rawObjective === "agg_tps" ? "agg_tps" : "tasks_per_hour";
 
   return {
     providerId,
@@ -406,6 +496,10 @@ export function resolveConfig(
     loadTimeoutMs: readPosInt(raw.loadTimeoutMs, 120_000, 100),
     loadPollMs: readPosInt(raw.loadPollMs, 400, 10),
     injectSystemGuidance: readBool(raw.injectSystemGuidance, true),
+    injectDelegationGuidance: readBool(raw.injectDelegationGuidance, true),
+    ...(defaultSubagentModel ? { defaultSubagentModel } : {}),
+    experimentalAutoBatchTps,
+    experimentalAutoBatchObjective,
     maxSwarmAgentsCap: readPosInt(raw.maxSwarmAgentsCap, 32, 1),
     ...(defaultEffort ? { defaultEffort } : {}),
     requestTimeoutMs: readPosInt(raw.requestTimeoutMs, 180_000, 100),

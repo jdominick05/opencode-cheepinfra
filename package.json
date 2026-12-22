@@ -1,6 +1,6 @@
 {
   "name": "opencode-cheepinfra",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "OpenCode v2 plugin optimizing agentic coding workflows for cheepinfra Cloud TPU parallel batching and prefix KV-caching.",
   "type": "module",
   "license": "MIT",
@@ -40,17 +40,24 @@
     "./core": {
       "types": "./dist/core/index.d.ts",
       "import": "./dist/core/index.js"
-    }
+    },
+    "./rpc": {
+      "types": "./dist/rpc.d.ts",
+      "import": "./dist/rpc.js"
+    },
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "dist",
+    "gui",
     "index.ts",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit -p gui/tsconfig.json",
+    "typecheck:gui": "tsc --noEmit -p gui/tsconfig.json",
     "test": "node --test dist/test/*.test.js"
   },
   "dependencies": {

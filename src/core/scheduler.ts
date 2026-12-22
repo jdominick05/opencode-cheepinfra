@@ -1,4 +1,12 @@
+import type { AutoBatchObservation, AutoBatchRecommendation } from "./auto-batch.js";
 import { computeBranchKey, computeHierarchicalCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
+import {
+  LIVE_PROGRESS_TICK_MS,
+  buildLiveSwarmSnapshot,
+  createLiveAutoBatchTracker,
+  createLiveWorkerTrackers,
+  resetLiveWorkerForRetry,
+} from "./live-snapshot.js";
 import {
   buildSwarmRequestHeaders,
   clampPinTtlS,
@@ -110,7 +118,12 @@ function appendUnansweredToolStubs(messages: ChatMessage[], reason: string): voi
 export async function executeToolBarrier(
   pendingCalls: PendingToolCall[],
   executeTool: SwarmToolExecutor,
-  opts: { toolTimeoutMs: number; signal?: AbortSignal },
+  opts: {
+    toolTimeoutMs: number;
+    signal?: AbortSignal;
+    onToolStart?: (entry: PendingToolCall) => void;
+    onToolEnd?: (entry: PendingToolCall) => void;
+  },
 ): Promise<ToolBarrierResult> {
   if (pendingCalls.length === 0) {
     return {
@@ -162,6 +175,7 @@ export async function executeToolBarrier(
       );
 
       let content: string;
+      opts.onToolStart?.(entry);
       try {
         const result = await new Promise<string | Record<string, unknown>>((resolve, reject) => {
           const onAbort = () => {
@@ -212,6 +226,7 @@ export async function executeToolBarrier(
         }
       } finally {
         cleanup();
+        opts.onToolEnd?.(entry);
       }
 
       return {
@@ -303,6 +318,10 @@ export interface SwarmWaveSchedulerDeps {
       sessionId?: string;
     },
   ) => Promise<boolean>;
+  isExperimentalAutoBatchTpsEnabled?: () => boolean;
+  getAutoBatchRecommendation?: (modelId: string) => AutoBatchRecommendation;
+  recordAutoBatchObservation?: (obs: AutoBatchObservation) => void;
+  packWaveSize?: (remainingTasks: number, targetBatchSize: number, optimalBuckets: number[]) => number;
 }
 
 interface WorkerState {
@@ -543,12 +562,26 @@ export async function runMultiTurnSwarmWaves(
     };
   });
 
+  const trackers = createLiveWorkerTrackers(tasks);
+  let currentPhase: "loading" | "warming" | "wave" | "tools" | "done" = "wave";
+  let currentTurn = 0;
+  let currentWaveId = "w_1";
+  let currentActiveWorkers = batchSize;
+  let currentBatchDisplay = batchSize;
+
   const cancelUnsettled = () => {
     for (const w of workers) {
       if (!w.settled) {
         w.settled = true;
         w.status = "cancelled";
         w.error = w.error ?? "Aborted";
+        const tr = trackers[w.originalIndex];
+        if (tr) {
+          tr.state = "cancelled";
+          tr.error = w.error;
+          tr.activeTool = undefined;
+          tr.finishedAtMs = Date.now();
+        }
         appendUnansweredToolStubs(w.messages, "Aborted before tool execution");
       }
     }
@@ -565,12 +598,99 @@ export async function runMultiTurnSwarmWaves(
   const turnSummaries: SwarmWaveTurnSummary[] = [];
   const requestMeta: SwarmWaveSchedulerRequestMeta[] = [];
 
+  const autoBatchEnabled = deps.isExperimentalAutoBatchTpsEnabled?.() ?? false;
+  const autoBatchRec =
+    autoBatchEnabled && deps.getAutoBatchRecommendation
+      ? deps.getAutoBatchRecommendation(opts.model)
+      : undefined;
+  const liveTracker = createLiveAutoBatchTracker(autoBatchRec);
   const hintedBatch =
-    deps.getRecommendedBatch(opts.model) ?? modelMeta?.swarm.recommendedBatchSize;
+    autoBatchRec?.targetBatchSize ??
+    deps.getRecommendedBatch(opts.model) ??
+    modelMeta?.swarm.recommendedBatchSize;
   let currentWaveSize =
     hintedBatch !== undefined ? Math.max(1, Math.min(batchSize, hintedBatch)) : batchSize;
 
   const getSettledCount = () => workers.reduce((acc, w) => acc + (w.settled ? 1 : 0), 0);
+
+  const emitWaveProgress = (
+    phase: "loading" | "warming" | "wave" | "tools" | "done",
+    turn: number,
+    waveId: string,
+    activeWorkerCount: number,
+    displayBatchSize: number,
+    message: string,
+  ) => {
+    if (!opts.onProgress) return;
+    currentPhase = phase;
+    currentTurn = turn;
+    currentWaveId = waveId;
+    currentActiveWorkers = activeWorkerCount;
+    currentBatchDisplay = displayBatchSize;
+    const snapshot = buildLiveSwarmSnapshot({
+      runId,
+      swarmId,
+      sessionId: opts.sessionId,
+      model: opts.model,
+      mode: "waves",
+      executionPath: "runSwarmWaves",
+      phase,
+      turn,
+      maxTurns,
+      waveId,
+      completed: getSettledCount(),
+      total: batchSize,
+      activeWorkers: activeWorkerCount,
+      requestedConcurrency: batchSize,
+      simultaneousWorkers: activeInflight,
+      runStartMs,
+      pricing: modelMeta?.pricing,
+      ...(liveTracker.target !== undefined
+        ? {
+            autoBatchTarget: liveTracker.target,
+            autoBatchReason: liveTracker.reason,
+            autoBatchObjective: liveTracker.objective,
+            ...(liveTracker.tasksPerHour !== undefined
+              ? { autoBatchTasksPerHour: liveTracker.tasksPerHour }
+              : {}),
+          }
+        : {}),
+      trackers,
+    });
+    opts.onProgress({
+      phase,
+      turn,
+      waveId,
+      completed: getSettledCount(),
+      total: batchSize,
+      activeWorkers: activeWorkerCount,
+      batchSize: displayBatchSize,
+      message,
+      liveAggTokPerSec: snapshot.liveAggTokPerSec,
+      isEstimatedTokPerSec: snapshot.isEstimatedTokPerSec,
+      cacheHitPct: snapshot.cacheHitPct,
+      snapshot,
+    });
+  };
+
+  const tickTimer = opts.onProgress
+    ? setInterval(() => {
+        if (getSettledCount() >= batchSize) return;
+        const anyActive = trackers.some(
+          (t) => t.state === "streaming" || t.state === "warming" || t.state === "tool",
+        );
+        if (!anyActive && activeInflight === 0) return;
+        emitWaveProgress(
+          currentPhase,
+          currentTurn,
+          currentWaveId,
+          currentActiveWorkers,
+          currentBatchDisplay,
+          `Turn ${currentTurn || 1} (${currentWaveId}): swarming (${getSettledCount()}/${batchSize})…`,
+        );
+      }, LIVE_PROGRESS_TICK_MS)
+    : undefined;
+  tickTimer?.unref?.();
 
   try {
     // 3-tier anti-thundering-herd warmup on Turn 1
@@ -655,8 +775,12 @@ export async function runMultiTurnSwarmWaves(
         }
 
         globalWaveCount += 1;
+        const waveStartMs = Date.now();
         const waveId = `w_${globalWaveCount}`;
-        const waveLimit = Math.max(1, Math.min(queue.length, currentWaveSize));
+        const waveLimit =
+          autoBatchRec && deps.packWaveSize
+            ? deps.packWaveSize(queue.length, currentWaveSize, autoBatchRec.optimalBuckets)
+            : Math.max(1, Math.min(queue.length, currentWaveSize));
         const wave = queue.splice(0, waveLimit);
         lastWaveSize = wave.length;
         if (wave.length > peakWaveSize) peakWaveSize = wave.length;
@@ -700,22 +824,21 @@ export async function runMultiTurnSwarmWaves(
           }
         }
 
-        opts.onProgress?.({
-          phase: "wave",
+        emitWaveProgress(
+          "wave",
           turn,
           waveId,
-          completed: getSettledCount(),
-          total: batchSize,
-          activeWorkers: activeCount,
-          batchSize: wave.length,
-          message: `Turn ${turn} (${waveId}): dispatching ${wave.length} worker(s) (active ${activeCount})…`,
-        });
+          activeCount,
+          wave.length,
+          `Turn ${turn} (${waveId}): dispatching ${wave.length} worker(s) (active ${activeCount})…`,
+        );
 
         let outcomes: TurnWorkerOutcome[];
         try {
           outcomes = await Promise.all(
             wave.map(async (entry, waveIdx): Promise<TurnWorkerOutcome> => {
               const { worker, attempts } = entry;
+              const tracker = trackers[worker.originalIndex];
               const isLeader = useLeaderStagger && waveIdx === 0;
               if (useLeaderStagger && waveIdx > 0 && leaderReady) {
                 await leaderReady;
@@ -819,6 +942,20 @@ export async function runMultiTurnSwarmWaves(
                 if (activeInflight > turnPeakSimultaneous) {
                   turnPeakSimultaneous = activeInflight;
                 }
+                tracker.state = "warming";
+                tracker.activeTool = undefined;
+                tracker.turn = turn;
+                tracker.startedAtMs = workerStart;
+                tracker.streamedChars = 0;
+                tracker.currentTurnExactTokens = undefined;
+                emitWaveProgress(
+                  "wave",
+                  turn,
+                  waveId,
+                  activeCount,
+                  wave.length,
+                  `Turn ${turn} (${waveId}): warming ${worker.title}…`,
+                );
 
                 const resp = await deps.fetchImpl(`${deps.config.baseUrl}/chat/completions`, {
                   method: "POST",
@@ -912,22 +1049,55 @@ export async function runMultiTurnSwarmWaves(
                       prefixKnownWarm = true;
                       if (ttftMs === null) {
                         ttftMs = Math.max(0, Date.now() - workerStart);
+                        tracker.ttftMs = ttftMs;
+                      }
+                      if (tracker.state !== "streaming") {
+                        tracker.state = "streaming";
+                        emitWaveProgress(
+                          "wave",
+                          turn,
+                          waveId,
+                          activeCount,
+                          wave.length,
+                          `Turn ${turn} (${waveId}): streaming ${worker.title}…`,
+                        );
                       }
                       if (isLeader) {
                         signalLeaderReady?.();
                       }
                     }
-                    if (evt.reasoningDelta) reasoning += evt.reasoningDelta;
-                    if (evt.contentDelta) content += evt.contentDelta;
+                    if (evt.reasoningDelta) {
+                      reasoning += evt.reasoningDelta;
+                      tracker.streamedChars += evt.reasoningDelta.length;
+                    }
+                    if (evt.contentDelta) {
+                      content += evt.contentDelta;
+                      tracker.streamedChars += evt.contentDelta.length;
+                    }
                     if (evt.toolCallDeltas && evt.toolCallDeltas.length > 0) {
                       toolAcc.addDeltas(evt.toolCallDeltas);
+                      for (const tcDelta of evt.toolCallDeltas) {
+                        if (tcDelta.function?.name) {
+                          tracker.streamedChars += tcDelta.function.name.length;
+                        }
+                        if (tcDelta.function?.arguments) {
+                          tracker.streamedChars += tcDelta.function.arguments.length;
+                        }
+                      }
                     }
                     if (evt.usage) {
-                      if (evt.usage.promptTokens !== undefined) promptTokens = evt.usage.promptTokens;
+                      if (evt.usage.promptTokens !== undefined) {
+                        promptTokens = evt.usage.promptTokens;
+                        tracker.promptTokens = worker.promptTokens + promptTokens;
+                      }
                       if (evt.usage.completionTokens !== undefined) {
                         completionTokens = evt.usage.completionTokens;
+                        tracker.currentTurnExactTokens = completionTokens;
                       }
-                      if (evt.usage.cachedTokens !== undefined) cachedTokens = evt.usage.cachedTokens;
+                      if (evt.usage.cachedTokens !== undefined) {
+                        cachedTokens = evt.usage.cachedTokens;
+                        tracker.cachedTokens = worker.cachedTokens + cachedTokens;
+                      }
                     }
                     if (evt.cheepinfra) {
                       streamMeta = { ...streamMeta, ...evt.cheepinfra };
@@ -1092,6 +1262,18 @@ export async function runMultiTurnSwarmWaves(
           w.promptTokens += outcome.promptTokens;
           w.cachedTokens += outcome.cachedTokens;
           w.completionTokens += outcome.completionTokens;
+          const tr = trackers[w.originalIndex];
+          if (tr) {
+            tr.priorExactTokens = w.completionTokens;
+            tr.currentTurnExactTokens = undefined;
+            tr.streamedChars = 0;
+            tr.promptTokens = w.promptTokens;
+            tr.cachedTokens = w.cachedTokens;
+            tr.durationMs = w.durationMs;
+            if (tr.ttftMs === undefined || tr.ttftMs === null) {
+              tr.ttftMs = outcome.ttftMs;
+            }
+          }
           if (w.ttftMs === null && outcome.ttftMs !== null) {
             w.ttftMs = outcome.ttftMs;
           }
@@ -1159,6 +1341,12 @@ export async function runMultiTurnSwarmWaves(
             w.error = outcome.error;
             w.status = outcome.cancelled ? "cancelled" : "error";
             w.settled = true;
+            if (tr) {
+              tr.state = outcome.cancelled ? "cancelled" : "error";
+              tr.error = outcome.error;
+              tr.activeTool = undefined;
+              tr.finishedAtMs = Date.now();
+            }
             continue;
           }
 
@@ -1179,6 +1367,11 @@ export async function runMultiTurnSwarmWaves(
             if (turn === maxTurns) {
               w.status = "max_turns";
               w.settled = true;
+              if (tr) {
+                tr.state = "done";
+                tr.activeTool = undefined;
+                tr.finishedAtMs = Date.now();
+              }
               appendUnansweredToolStubs(w.messages, `Reached maxTurns (${maxTurns})`);
             } else {
               for (const tc of outcome.toolCalls) {
@@ -1200,20 +1393,73 @@ export async function runMultiTurnSwarmWaves(
             });
             w.status = "ok";
             w.settled = true;
+            if (tr) {
+              tr.state = "done";
+              tr.activeTool = undefined;
+              tr.finishedAtMs = Date.now();
+            }
           }
         }
 
         if (observedRecBatch !== undefined) {
+          const prevWaveSize = currentWaveSize;
           currentWaveSize = Math.max(1, Math.min(maxAgents, observedRecBatch));
+          if (autoBatchEnabled && currentWaveSize < prevWaveSize) {
+            liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+          }
+        }
+
+        const sawSaturationInWave = toRetry.some((r) => r.status === 429 || r.status === 503);
+        if (autoBatchEnabled && deps.recordAutoBatchObservation) {
+          const waveDurationMs = Math.max(1, Date.now() - waveStartMs);
+          let waveCompletionTokens = 0;
+          let waveCompletedTasks = 0;
+          let waveMaxQueueDepth: number | undefined;
+          let waveOccSum = 0;
+          let waveOccCount = 0;
+          for (const outcome of outcomes) {
+            if (outcome.kind === "done") {
+              waveCompletionTokens += outcome.completionTokens;
+              if (outcome.ok) waveCompletedTasks += 1;
+              if (outcome.queueDepth !== undefined) {
+                waveMaxQueueDepth =
+                  waveMaxQueueDepth === undefined
+                    ? outcome.queueDepth
+                    : Math.max(waveMaxQueueDepth, outcome.queueDepth);
+              }
+              if (outcome.physicalBatchOccupancy !== undefined) {
+                waveOccSum += outcome.physicalBatchOccupancy;
+                waveOccCount += 1;
+              }
+            }
+          }
+          const waveAggTokPerSec =
+            waveCompletionTokens > 0
+              ? waveCompletionTokens / (waveDurationMs / 1000)
+              : null;
+          deps.recordAutoBatchObservation({
+            modelId: opts.model,
+            batchSize: wave.length,
+            completedTasks: waveCompletedTasks,
+            durationMs: waveDurationMs,
+            aggTokPerSec: waveAggTokPerSec,
+            hadSaturation: sawSaturationInWave,
+            ...(waveMaxQueueDepth !== undefined ? { queueDepth: waveMaxQueueDepth } : {}),
+            ...(waveOccCount > 0 ? { physicalBatchOccupancy: waveOccSum / waveOccCount } : {}),
+            ...(observedRecBatch !== undefined ? { liveRecommendedBatch: observedRecBatch } : {}),
+          });
         }
 
         if (toRetry.length > 0) {
-          const sawSaturation = toRetry.some((r) => r.status === 429 || r.status === 503);
+          const sawSaturation = sawSaturationInWave;
           if (sawSaturation && (observedRecBatch === undefined || observedRecBatch >= wave.length)) {
             const steppedDown = stepDownWaveSize(wave.length, modelMeta);
             if (steppedDown < currentWaveSize) {
               currentWaveSize = steppedDown;
               deps.observeRecommendedBatch(opts.model, currentWaveSize);
+              if (autoBatchEnabled) {
+                liveTracker.setAutoBatch(currentWaveSize, "backpressure_stepdown");
+              }
             }
           }
 
@@ -1228,22 +1474,23 @@ export async function runMultiTurnSwarmWaves(
             if (candidateDelay > delayMs) delayMs = candidateDelay;
           }
 
-          const requeued = toRetry.map((item) => ({
-            ...item.entry,
-            attempts: item.entry.attempts + 1,
-          }));
+          const requeued = toRetry.map((item) => {
+            resetLiveWorkerForRetry(trackers[item.entry.worker.originalIndex]);
+            return {
+              ...item.entry,
+              attempts: item.entry.attempts + 1,
+            };
+          });
           queue.unshift(...requeued);
 
-          opts.onProgress?.({
-            phase: "wave",
+          emitWaveProgress(
+            "wave",
             turn,
             waveId,
-            completed: getSettledCount(),
-            total: batchSize,
-            activeWorkers: activeCount,
-            batchSize: Math.min(queue.length, currentWaveSize),
-            message: `Backpressure detected: retrying ${requeued.length} worker(s) at B=${Math.min(queue.length, currentWaveSize)} after ${delayMs}ms…`,
-          });
+            activeCount,
+            Math.min(queue.length, currentWaveSize),
+            `Backpressure detected: retrying ${requeued.length} worker(s) at B=${Math.min(queue.length, currentWaveSize)} after ${delayMs}ms…`,
+          );
 
           try {
             await sleep(delayMs, masterController.signal);
@@ -1261,20 +1508,46 @@ export async function runMultiTurnSwarmWaves(
       let toolBarrierMs = 0;
 
       if (turnToolCalls.length > 0 && !masterController.signal.aborted) {
-        opts.onProgress?.({
-          phase: "tools",
+        emitWaveProgress(
+          "tools",
           turn,
-          waveId: turnFirstWaveId,
-          completed: getSettledCount(),
-          total: batchSize,
-          activeWorkers: activeWorkers.filter((w) => !w.settled).length,
-          batchSize: turnToolCalls.length,
-          message: `Turn ${turn}: executing ${turnToolCalls.length} tool call(s) concurrently…`,
-        });
+          turnFirstWaveId,
+          activeWorkers.filter((w) => !w.settled).length,
+          turnToolCalls.length,
+          `Turn ${turn}: executing ${turnToolCalls.length} tool call(s) concurrently…`,
+        );
 
+        const activeToolCounts = new Map<number, number>();
         const barrierRes = await executeToolBarrier(turnToolCalls, opts.executeTool, {
           toolTimeoutMs,
           signal: masterController.signal,
+          onToolStart: (entry) => {
+            const tr = trackers[entry.workerIndex];
+            if (!tr) return;
+            activeToolCounts.set(entry.workerIndex, (activeToolCounts.get(entry.workerIndex) ?? 0) + 1);
+            tr.state = "tool";
+            tr.activeTool = entry.toolCall.function.name;
+            emitWaveProgress(
+              "tools",
+              turn,
+              turnFirstWaveId,
+              activeWorkers.filter((w) => !w.settled).length,
+              turnToolCalls.length,
+              `Turn ${turn}: ${entry.taskTitle} running ${entry.toolCall.function.name}…`,
+            );
+          },
+          onToolEnd: (entry) => {
+            const tr = trackers[entry.workerIndex];
+            if (!tr) return;
+            const remaining = Math.max(0, (activeToolCounts.get(entry.workerIndex) ?? 1) - 1);
+            activeToolCounts.set(entry.workerIndex, remaining);
+            if (remaining === 0) {
+              tr.activeTool = undefined;
+              if (!workers[entry.workerIndex]?.settled) {
+                tr.state = "queued";
+              }
+            }
+          },
         });
         toolBarrierMs = barrierRes.toolBarrierMs;
         totalToolCallsExecuted += barrierRes.totalToolCalls;
@@ -1440,6 +1713,13 @@ export async function runMultiTurnSwarmWaves(
       ...(barrierMs !== undefined ? { barrierMs } : {}),
       ...(stragglerRatio !== undefined ? { stragglerRatio } : {}),
       ...(estimatedInputSavingsUsd !== undefined ? { estimatedInputSavingsUsd } : {}),
+      ...(liveTracker.target !== undefined
+        ? {
+            autoBatchTarget: liveTracker.target,
+            autoBatchReason: liveTracker.reason,
+            autoBatchObjective: liveTracker.objective,
+          }
+        : {}),
       turnSummaries,
       results,
     };
@@ -1450,19 +1730,23 @@ export async function runMultiTurnSwarmWaves(
       requestMeta,
     });
 
-    opts.onProgress?.({
-      phase: "done",
-      turn: turnsExecuted,
-      waveId: `w_${Math.max(1, globalWaveCount)}`,
-      completed: batchSize,
-      total: batchSize,
-      activeWorkers: 0,
-      batchSize: peakWaveSize || batchSize,
-      message: `Finished ${batchSize} worker(s) across ${runResult.turnsExecuted} turn(s) (${totalToolCallsExecuted} tool calls)`,
-    });
+    if (tickTimer !== undefined) {
+      clearInterval(tickTimer);
+    }
+    emitWaveProgress(
+      "done",
+      turnsExecuted,
+      `w_${Math.max(1, globalWaveCount)}`,
+      0,
+      peakWaveSize || batchSize,
+      `Finished ${batchSize} worker(s) across ${runResult.turnsExecuted} turn(s) (${totalToolCallsExecuted} tool calls)`,
+    );
 
     return runResult;
   } finally {
+    if (tickTimer !== undefined) {
+      clearInterval(tickTimer);
+    }
     opts.signal?.removeEventListener("abort", onParentAbort);
     if (deps.config.sendExtensionHeaders && opts.ephemeral !== false) {
       void deps.completeSwarm(swarmId, {
