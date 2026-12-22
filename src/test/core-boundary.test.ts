@@ -28,44 +28,53 @@ function hasUtf8Bom(buf: Buffer): boolean {
 }
 
 describe("standalone core boundary & release hygiene", () => {
-  it("src/core contains zero @opencode/ imports or references", async () => {
+  it("src/core contains zero @opencode/ and zero effect imports", async () => {
     const files = await collectTsFiles(srcCoreDir);
-    assert.ok(files.length >= 8, `Expected core source files under ${srcCoreDir}`);
+    assert.ok(files.length >= 10, `Expected core source files under ${srcCoreDir}`);
 
     const violations: string[] = [];
     for (const file of files) {
       const content = await readFile(file, "utf8");
       if (content.includes("@opencode/")) {
-        violations.push(path.relative(repoRoot, file));
+        violations.push(`${path.relative(repoRoot, file)} (@opencode/)`);
+      }
+      if (/from\s+["']effect(?:\/[^"']*)?["']/.test(content)) {
+        violations.push(`${path.relative(repoRoot, file)} (effect)`);
       }
     }
 
     assert.deepEqual(
       violations,
       [],
-      `src/core must stay harness-agnostic (found @opencode/ in: ${violations.join(", ")})`,
+      `src/core must stay harness-agnostic (found forbidden imports in: ${violations.join(", ")})`,
     );
   });
 
-  it("package.json and package-lock.json have no UTF-8 BOM and match cli --version (0.3.0)", async () => {
+  it("package.json, package-lock.json, and gui/plugin.toml have no UTF-8 BOM and match cli --version (0.4.0)", async () => {
     const pkgPath = path.join(repoRoot, "package.json");
     const lockPath = path.join(repoRoot, "package-lock.json");
+    const tomlPath = path.join(repoRoot, "gui", "plugin.toml");
 
     const pkgBuf = await readFile(pkgPath);
     const lockBuf = await readFile(lockPath);
+    const tomlBuf = await readFile(tomlPath);
 
     assert.equal(hasUtf8Bom(pkgBuf), false, "package.json must not contain a UTF-8 BOM");
     assert.equal(hasUtf8Bom(lockBuf), false, "package-lock.json must not contain a UTF-8 BOM");
+    assert.equal(hasUtf8Bom(tomlBuf), false, "gui/plugin.toml must not contain a UTF-8 BOM");
 
     const pkg = JSON.parse(pkgBuf.toString("utf8")) as { version: string };
     const lock = JSON.parse(lockBuf.toString("utf8")) as {
       version: string;
       packages?: Record<string, { version?: string }>;
     };
+    const toml = tomlBuf.toString("utf8");
+    const tomlVersionMatch = toml.match(/^version\s*=\s*"([^"]+)"/m);
 
-    assert.equal(pkg.version, "0.3.0");
-    assert.equal(lock.version, "0.3.0");
-    assert.equal(lock.packages?.[""]?.version, "0.3.0");
+    assert.equal(pkg.version, "0.4.0");
+    assert.equal(lock.version, "0.4.0");
+    assert.equal(lock.packages?.[""]?.version, "0.4.0");
+    assert.equal(tomlVersionMatch?.[1], "0.4.0");
 
     let stdout = "";
     let stderr = "";
@@ -80,6 +89,6 @@ describe("standalone core boundary & release hygiene", () => {
     });
     assert.equal(code, 0);
     assert.equal(stderr, "");
-    assert.equal(stdout, "0.3.0\n");
+    assert.equal(stdout, "0.4.0\n");
   });
 });

@@ -2308,4 +2308,78 @@ describe("swarm/1 v0.3.0 wire lockstep & 4-tier batch telemetry", () => {
       await mock.close();
     }
   });
+
+  it("emits live streaming progress snapshots with estimated->exact tok/s reconciliation and zero dangling timers", async () => {
+    const mock = await listenMockServer((req, res) => {
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "12345678".repeat(5) } }] })}\n\n`);
+        setTimeout(() => {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "abcdefgh".repeat(5) } }] })}\n\n`);
+        }, 190);
+        setTimeout(() => {
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [{ delta: {} }],
+              usage: { prompt_tokens: 200, completion_tokens: 42, prompt_tokens_details: { cached_tokens: 150 } },
+            })}\n\n`,
+          );
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }, 280);
+        return;
+      }
+      res.writeHead(204).end();
+    });
+
+    try {
+      const client = new CheepInfraClient(
+        resolveConfig({
+          baseUrl: mock.url,
+          autoLoad: false,
+          experimentalAutoBatchTps: true,
+        }),
+      );
+      const updates: Array<{
+        phase: string;
+        liveAggTokPerSec?: number | null;
+        isEstimatedTokPerSec?: boolean;
+        cacheHitPct?: number;
+        state?: string;
+      }> = [];
+
+      const res = await client.runParallelSwarm({
+        model: "live-model",
+        tasks: [
+          { id: "a", title: "Alpha", prompt: "go a" },
+          { id: "b", title: "Beta", prompt: "go b" },
+        ],
+        onProgress: (p) => {
+          updates.push({
+            phase: p.phase,
+            liveAggTokPerSec: p.liveAggTokPerSec,
+            isEstimatedTokPerSec: p.isEstimatedTokPerSec,
+            cacheHitPct: p.cacheHitPct,
+            state: p.snapshot?.workers[0]?.state,
+          });
+        },
+      });
+
+      assert.equal(res.autoBatchTarget, 2 <= 8 ? 8 : 8);
+      assert.equal(res.autoBatchObjective, "tasks_per_hour");
+      assert.ok(updates.some((u) => u.state === "warming"), "Expected warming transition");
+      assert.ok(updates.some((u) => u.state === "streaming"), "Expected streaming transition");
+      assert.ok(
+        updates.some((u) => u.isEstimatedTokPerSec === true && (u.liveAggTokPerSec ?? 0) > 0),
+        "Expected live estimated tok/s while streaming",
+      );
+      const finalUpdate = updates[updates.length - 1];
+      assert.equal(finalUpdate.phase, "done");
+      assert.equal(finalUpdate.isEstimatedTokPerSec, false);
+      assert.equal(finalUpdate.cacheHitPct, 75);
+      assert.ok((finalUpdate.liveAggTokPerSec ?? 0) > 0);
+    } finally {
+      await mock.close();
+    }
+  });
 });

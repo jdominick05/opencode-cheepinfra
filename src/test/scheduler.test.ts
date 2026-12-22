@@ -1066,4 +1066,73 @@ describe("CheepInfraClient.runSwarmWaves integration", () => {
       await server.close();
     }
   });
+
+  it("emits live tool state transitions with activeTool name during executeToolBarrier", async () => {
+    let callCount = 0;
+    const server = await listenMockServer(async (req, res) => {
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        callCount += 1;
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (callCount === 1) {
+          res.write(
+            sseFrame({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "tc_live_1",
+                        type: "function",
+                        function: { name: "read_file", arguments: '{"path":"README.md"}' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          );
+          res.write(sseFrame({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 12 } }));
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+        res.write(sseFrame({ choices: [{ delta: { content: "all set" } }] }));
+        res.write(sseFrame({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 8 } }));
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(204).end();
+    });
+
+    try {
+      const observedStates: Array<{ state?: string; activeTool?: string; phase: string }> = [];
+      const client = new CheepInfraClient(resolveConfig({ baseUrl: server.url, autoLoad: false }, {}));
+      await client.runSwarmWaves({
+        model: "tool-live",
+        tools: SAMPLE_TOOLS,
+        tasks: [{ id: "w1", title: "Inspector", prompt: "read readme" }],
+        executeTool: async () => {
+          await new Promise((r) => setTimeout(r, 25));
+          return "readme contents";
+        },
+        onProgress: (p) => {
+          observedStates.push({
+            phase: p.phase,
+            state: p.snapshot?.workers[0]?.state,
+            activeTool: p.snapshot?.workers[0]?.activeTool,
+          });
+        },
+      });
+
+      assert.ok(
+        observedStates.some((s) => s.phase === "tools" && s.state === "tool" && s.activeTool === "read_file"),
+        `Expected active tool snapshot for read_file, got ${JSON.stringify(observedStates)}`,
+      );
+      const last = observedStates[observedStates.length - 1];
+      assert.equal(last.phase, "done");
+      assert.equal(last.state, "done");
+    } finally {
+      await server.close();
+    }
+  });
 });

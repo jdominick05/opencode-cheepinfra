@@ -7,6 +7,8 @@ import {
   SWARM_PROTOCOL_VERSION,
   SwarmTopologyTracker,
   TelemetryTracker,
+  buildDelegationGuidance,
+  buildSubagentSystemPrompt,
   buildSwarmRequestHeaders,
   buildSwarmSystemGuidance,
   canonicalizeToolMap,
@@ -21,14 +23,19 @@ import {
   type ChatMessage,
   type ChatToolDefinition,
   type CheepInfraPluginConfig,
+  type LiveSwarmSnapshot,
   type NormalizedModel,
   type SwarmRunResult,
   type SwarmTaskInput,
   type SwarmWaveRunResult,
 } from "./core/index.js";
+import { cheepinfraRpc } from "./rpc.js";
 
 const SWARM_GUIDANCE_META_KEY = "cheepinfra-swarm-guidance";
+const DELEGATION_GUIDANCE_META_KEY = "cheepinfra-delegation-guidance";
 const MAX_TRACKED_SESSION_CACHE = 500;
+const MAX_RECENT_SWARMS = 10;
+const TELEMETRY_EMIT_THROTTLE_MS = 250;
 const DEFAULT_WAVE_MAX_TURNS = 6;
 const MAX_WAVE_MAX_TURNS = 20;
 const DEFAULT_WAVE_TOOL_TIMEOUT_MS = 30_000;
@@ -214,6 +221,10 @@ function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker
     result.peakPhysicalBatchOccupancy,
     result.avgPhysicalBatchOccupancy,
   );
+  const autoBatchPart =
+    result.autoBatchTarget !== undefined
+      ? ` · **auto-batch:** \`B*=${result.autoBatchTarget}\` (${result.autoBatchReason ?? "default"})`
+      : "";
   const sessionServerBatchStr =
     snap.serverReportedBatchSize.peak !== null
       ? `\`B=${snap.serverReportedBatchSize.peak}\``
@@ -222,7 +233,7 @@ function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker
   const lines: string[] = [
     `### cheepinfra swarm receipt`,
     `- **run:** \`${result.runId}\` · **path:** \`${result.executionPath}\` · **model:** \`${result.model}\`${result.effort ? ` · **effort:** \`${result.effort}\`` : ""}`,
-    `- **batch:** \`B=${result.batchSize}\`${waveInfo} · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart}${barrierPart} · **duration:** ${durS}s`,
+    `- **batch:** \`B=${result.batchSize}\`${waveInfo}${autoBatchPart} · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart}${barrierPart} · **duration:** ${durS}s`,
     `- **requested concurrency:** \`${result.requestedConcurrency}\` · **actual simultaneous execution:** \`${result.peakSimultaneousAgents}\` · **server batch:** ${serverBatchStr} · **physical occupancy:** ${occupancyStr}`,
     `- **session peak:** server ${sessionServerBatchStr} · requested \`${snap.requestedConcurrency.peak}\` · simultaneous \`${snap.actualSimultaneousExecution.peak}\` · **total subagents:** ${snap.totalSubagents}`,
     "",
@@ -269,6 +280,10 @@ function formatSwarmWaveMarkdown(result: SwarmWaveRunResult, telemetry: Telemetr
     result.peakPhysicalBatchOccupancy,
     result.avgPhysicalBatchOccupancy,
   );
+  const autoBatchPart =
+    result.autoBatchTarget !== undefined
+      ? ` · **auto-batch:** \`B*=${result.autoBatchTarget}\` (${result.autoBatchReason ?? "default"})`
+      : "";
   const sessionServerBatchStr =
     snap.serverReportedBatchSize.peak !== null
       ? `\`B=${snap.serverReportedBatchSize.peak}\``
@@ -278,7 +293,7 @@ function formatSwarmWaveMarkdown(result: SwarmWaveRunResult, telemetry: Telemetr
     `### cheepinfra swarm waves receipt`,
     `- **run:** \`${result.runId}\` · **path:** \`${result.executionPath}\` · **model:** \`${result.model}\`${result.effort ? ` · **effort:** \`${result.effort}\`` : ""}`,
     `- **waves:** ${result.wavesExecuted} · **turns:** ${result.turnsExecuted} · **tool calls:** ${result.totalToolCallsExecuted} · **barrier mode:** \`${result.barrierMode}\``,
-    `- **batch:** \`B=${result.batchSize}\` · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart}${barrierPart} · **duration:** ${durS}s`,
+    `- **batch:** \`B=${result.batchSize}\`${autoBatchPart} · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart}${barrierPart} · **duration:** ${durS}s`,
     `- **requested concurrency:** \`${result.requestedConcurrency}\` · **actual simultaneous execution:** \`${result.peakSimultaneousAgents}\` · **server batch:** ${serverBatchStr} · **physical occupancy:** ${occupancyStr}`,
     `- **session peak:** server ${sessionServerBatchStr} · requested \`${snap.requestedConcurrency.peak}\` · simultaneous \`${snap.actualSimultaneousExecution.peak}\` · **total subagents:** ${snap.totalSubagents}`,
   ];
@@ -539,6 +554,62 @@ function mergeConfigOverrides(
   };
 }
 
+function pickPrimaryModel(
+  models: NormalizedModel[],
+  preferredId?: string,
+): NormalizedModel | undefined {
+  if (preferredId) {
+    const matched = models.find((m) => m.id === preferredId);
+    if (matched) return matched;
+  }
+  return models.find((m) => m.status === "ready") ?? models[0];
+}
+
+function formatLiveProgressTitle(p: {
+  phase: string;
+  completed: number;
+  total: number;
+  turn?: number;
+  liveAggTokPerSec?: number | null;
+  isEstimatedTokPerSec?: boolean;
+}): string {
+  const tpsText =
+    p.liveAggTokPerSec !== undefined && p.liveAggTokPerSec !== null && p.liveAggTokPerSec > 0
+      ? ` ${p.isEstimatedTokPerSec ? "~" : ""}${Math.round(p.liveAggTokPerSec).toLocaleString("en-US")} tok/s`
+      : "";
+  if (p.phase === "done") {
+    return `Swarm complete${tpsText} (${p.completed}/${p.total})`;
+  }
+  if (p.phase === "loading") {
+    return `Loading model (${p.completed}/${p.total})…`;
+  }
+  if (p.phase === "warming") {
+    return `Warming prefix (${p.completed}/${p.total})…`;
+  }
+  if (p.phase === "tools") {
+    return `Running tools${p.turn ? ` T${p.turn}` : ""} (${p.completed}/${p.total})…`;
+  }
+  return `Swarming…${tpsText} (${p.completed}/${p.total})`;
+}
+
+function serializeModelsForRpc(models: NormalizedModel[]) {
+  return models.map((m) => ({
+    id: m.id,
+    displayName: m.displayName,
+    status: m.status,
+    maxParallelAgents: m.swarm.maxParallelAgents,
+    optimalBatchSizes: [...m.swarm.optimalBatchSizes],
+    ...(m.swarm.recommendedBatchSize !== undefined
+      ? { recommendedBatchSize: m.swarm.recommendedBatchSize }
+      : {}),
+    ...(m.pricing ? { inputPer1M: m.pricing.inputPer1M } : {}),
+    ...(m.pricing?.cacheReadPer1M !== undefined
+      ? { cacheReadPer1M: m.pricing.cacheReadPer1M }
+      : {}),
+    ...(m.pricing ? { outputPer1M: m.pricing.outputPer1M } : {}),
+  }));
+}
+
 export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfig>): Plugin.Plugin {
   return Plugin.define({
     id: "cheepinfra",
@@ -576,6 +647,75 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         string,
         { swarmId: string; modelId: string; cacheKey: string }
       >();
+      const activeSwarms = new Map<string, LiveSwarmSnapshot>();
+      const recentSwarms: LiveSwarmSnapshot[] = [];
+      let rpcEmit:
+        | {
+            emit: (event: string, data: Record<string, unknown>) => Promise<void>;
+          }
+        | undefined;
+      let lastTelemetryEmitMs = 0;
+
+      const emitRpcSafe = (event: string, data: Record<string, unknown>): void => {
+        if (!rpcEmit || disposed) return;
+        try {
+          void Promise.resolve(rpcEmit.emit(event, data)).catch(() => undefined);
+        } catch {
+          // RPC emission must never break inference or tool execution.
+        }
+      };
+
+      const buildAutoBatchSummary = (modelId?: string) => {
+        const models = client.getCachedModels();
+        const target = pickPrimaryModel(models, modelId ?? config.defaultSubagentModel);
+        if (!target) return undefined;
+        const rec = client.getAutoBatchRecommendation(target.id);
+        return {
+          targetBatchSize: rec.targetBatchSize,
+          reason: rec.reason,
+          objective: rec.objective,
+          ...(rec.bestObservedTasksPerHour !== undefined
+            ? { bestObservedTasksPerHour: rec.bestObservedTasksPerHour }
+            : {}),
+          ...(rec.bestObservedTokPerSec !== undefined
+            ? { bestObservedTokPerSec: rec.bestObservedTokPerSec }
+            : {}),
+          optimalBuckets: [...rec.optimalBuckets],
+        };
+      };
+
+      const emitTelemetryUpdate = (force = false): void => {
+        const now = Date.now();
+        if (!force && now - lastTelemetryEmitMs < TELEMETRY_EMIT_THROTTLE_MS) return;
+        lastTelemetryEmitMs = now;
+        const models = client.getCachedModels();
+        const autoBatch = buildAutoBatchSummary();
+        emitRpcSafe("telemetry_update", {
+          telemetry: telemetry.snapshot(models),
+          experimentalAutoBatchTps: client.isExperimentalAutoBatchTpsEnabled(),
+          ...(autoBatch ? { autoBatch } : {}),
+        });
+      };
+
+      const recordSwarmSnapshot = (snapshot: LiveSwarmSnapshot): void => {
+        if (snapshot.phase === "done") {
+          activeSwarms.delete(snapshot.runId);
+          const existingIdx = recentSwarms.findIndex((s) => s.runId === snapshot.runId);
+          if (existingIdx >= 0) recentSwarms.splice(existingIdx, 1);
+          recentSwarms.unshift(snapshot);
+          while (recentSwarms.length > MAX_RECENT_SWARMS) {
+            recentSwarms.pop();
+          }
+          emitRpcSafe("swarm_complete", {
+            snapshot,
+            telemetry: telemetry.snapshot(client.getCachedModels()),
+          });
+        } else {
+          activeSwarms.set(snapshot.runId, snapshot);
+          emitRpcSafe("swarm_update", { snapshot });
+        }
+      };
+
       const projectId = ctx.location.project.id;
       let reqTokenSeq = 0;
       let disposed = false;
@@ -735,6 +875,80 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       // Best-effort startup discovery — never block/crash OpenCode startup when offline.
       await client.discoverModels().catch(() => []);
 
+      // 0. Register portable server <-> desktop RPC channel (guarded for older hosts)
+      if (typeof ctx.rpc?.register === "function") {
+        const rpcReg = await ctx.rpc.register(cheepinfraRpc, {
+          getStatus: async () => {
+            const models = client.getCachedModels();
+            const autoBatch = buildAutoBatchSummary();
+            return {
+              providerId: config.providerId,
+              baseUrl: config.baseUrl,
+              experimentalAutoBatchTps: client.isExperimentalAutoBatchTpsEnabled(),
+              experimentalAutoBatchObjective: config.experimentalAutoBatchObjective,
+              models: serializeModelsForRpc(models),
+              ...(autoBatch ? { autoBatch } : {}),
+              telemetry: telemetry.snapshot(models) as unknown as Record<string, unknown>,
+              activeSwarms: [...activeSwarms.values()],
+              recentSwarms: [...recentSwarms],
+            };
+          },
+          listActiveSwarms: async () => ({
+            activeSwarms: [...activeSwarms.values()],
+            recentSwarms: [...recentSwarms],
+          }),
+          setExperimentalAutoBatchTps: async (input) => {
+            const enabled = Boolean((input as { enabled?: unknown } | undefined)?.enabled);
+            client.setExperimentalAutoBatchTps(enabled);
+            if (typeof ctx.agent?.reload === "function") {
+              void ctx.agent.reload().catch(() => undefined);
+            }
+            const autoBatch = buildAutoBatchSummary();
+            emitTelemetryUpdate(true);
+            return {
+              enabled,
+              ...(autoBatch ? { autoBatch } : {}),
+            };
+          },
+        });
+        registrations.push(rpcReg);
+        rpcEmit = rpcReg.events as unknown as {
+          emit: (event: string, data: Record<string, unknown>) => Promise<void>;
+        };
+      }
+
+      // 0b. Dynamically bind @cheepinfra subagent model & instructions (without clobbering user pins)
+      if (typeof ctx.agent?.transform === "function") {
+        registrations.push(
+          await ctx.agent.transform((editor) => {
+            const existing = editor.get("cheepinfra");
+            if (!existing) return;
+            const discovered = client.getCachedModels();
+            const target = pickPrimaryModel(discovered, config.defaultSubagentModel);
+            const autoBatchEnabled = client.isExperimentalAutoBatchTpsEnabled();
+            const autoBatchRec =
+              autoBatchEnabled && target
+                ? client.getAutoBatchRecommendation(target.id)
+                : undefined;
+            editor.update("cheepinfra", (draft) => {
+              if (target) {
+                const pinnedModel = draft.model;
+                const shouldBindModel =
+                  !pinnedModel ||
+                  String(pinnedModel.providerID) === config.providerId && !config.defaultSubagentModel;
+                if (shouldBindModel) {
+                  draft.model = {
+                    providerID: Provider.ID.make(config.providerId),
+                    id: Model.ID.make(target.id),
+                  };
+                }
+              }
+              draft.instructions = buildSubagentSystemPrompt(target, autoBatchRec);
+            });
+          }),
+        );
+      }
+
       // 1. Register / update cheepinfra provider & discovered models
       registrations.push(
         await ctx.provider.transform((editor) => {
@@ -799,7 +1013,14 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   (part.metadata as Record<string, unknown> | undefined)?.source === SWARM_GUIDANCE_META_KEY,
               );
               if (!alreadyInjected) {
-                const guidance = buildSwarmSystemGuidance(modelMeta);
+                const autoBatchEnabled = client.isExperimentalAutoBatchTpsEnabled();
+                const autoBatchRec = autoBatchEnabled
+                  ? client.getAutoBatchRecommendation(String(input.model.id))
+                  : undefined;
+                const guidance = buildSwarmSystemGuidance(modelMeta, {
+                  experimentalAutoBatchTps: autoBatchEnabled,
+                  ...(autoBatchRec ? { autoBatch: autoBatchRec } : {}),
+                });
                 input.system.push({
                   type: "text",
                   text: guidance,
@@ -862,6 +1083,26 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           },
           { providerID: config.providerId },
         ),
+      );
+
+      // 2b. Cross-provider delegation hint (strictly non-invasive for other providers)
+      registrations.push(
+        await ctx.session.hook("context", async (input) => {
+          if (String(input.model.providerID) === config.providerId) return;
+          if (!config.injectDelegationGuidance) return;
+          const alreadyInjected = input.system.some(
+            (part) =>
+              (part.metadata as Record<string, unknown> | undefined)?.source ===
+              DELEGATION_GUIDANCE_META_KEY,
+          );
+          if (alreadyInjected) return;
+          const guidance = buildDelegationGuidance(client.getCachedModels());
+          input.system.push({
+            type: "text",
+            text: guidance,
+            metadata: { source: DELEGATION_GUIDANCE_META_KEY },
+          });
+        }),
       );
 
       registrations.push(
@@ -1273,6 +1514,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                     : {}),
                   ...(recordTtft !== null ? { ttftMs: recordTtft } : {}),
                 });
+                emitTelemetryUpdate(false);
               },
             });
             input.response = tappedResponse;
@@ -1523,7 +1765,11 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                     return formatRegisteredToolResult(execOut);
                   },
                   onProgress: (p) => {
+                    if (p.snapshot) {
+                      recordSwarmSnapshot(p.snapshot);
+                    }
                     void toolCtx.progress({
+                      title: formatLiveProgressTitle(p),
                       phase: p.phase,
                       turn: p.turn,
                       waveId: p.waveId,
@@ -1531,10 +1777,17 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                       total: p.total,
                       activeWorkers: p.activeWorkers,
                       batchSize: p.batchSize,
+                      ...(p.liveAggTokPerSec !== undefined ? { liveAggTokPerSec: p.liveAggTokPerSec } : {}),
+                      ...(p.isEstimatedTokPerSec !== undefined
+                        ? { isEstimatedTokPerSec: p.isEstimatedTokPerSec }
+                        : {}),
+                      ...(p.cacheHitPct !== undefined ? { cacheHitPct: p.cacheHitPct } : {}),
                       message: p.message,
                     });
                   },
                 });
+
+                emitTelemetryUpdate(true);
 
                 return {
                   content: formatSwarmWaveMarkdown(waveResult, telemetry),
@@ -1554,6 +1807,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                       : {}),
                     ...(waveResult.avgPhysicalBatchOccupancy !== undefined
                       ? { avgPhysicalBatchOccupancy: waveResult.avgPhysicalBatchOccupancy }
+                      : {}),
+                    ...(waveResult.autoBatchTarget !== undefined
+                      ? { autoBatchTarget: waveResult.autoBatchTarget }
+                      : {}),
+                    ...(waveResult.autoBatchReason !== undefined
+                      ? { autoBatchReason: waveResult.autoBatchReason }
+                      : {}),
+                    ...(waveResult.autoBatchObjective !== undefined
+                      ? { autoBatchObjective: waveResult.autoBatchObjective }
                       : {}),
                     barrierMode: waveResult.barrierMode,
                     wavesExecuted: waveResult.wavesExecuted,
@@ -1580,15 +1842,26 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 cacheKey,
                 signal: toolCtx.signal,
                 onProgress: (p) => {
+                  if (p.snapshot) {
+                    recordSwarmSnapshot(p.snapshot);
+                  }
                   void toolCtx.progress({
+                    title: formatLiveProgressTitle(p),
                     phase: p.phase,
                     completed: p.completed,
                     total: p.total,
                     batchSize: p.batchSize,
+                    ...(p.liveAggTokPerSec !== undefined ? { liveAggTokPerSec: p.liveAggTokPerSec } : {}),
+                    ...(p.isEstimatedTokPerSec !== undefined
+                      ? { isEstimatedTokPerSec: p.isEstimatedTokPerSec }
+                      : {}),
+                    ...(p.cacheHitPct !== undefined ? { cacheHitPct: p.cacheHitPct } : {}),
                     message: p.message,
                   });
                 },
               });
+
+              emitTelemetryUpdate(true);
 
               return {
                 content: formatSwarmMarkdown(result, telemetry),
@@ -1607,6 +1880,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                     : {}),
                   ...(result.avgPhysicalBatchOccupancy !== undefined
                     ? { avgPhysicalBatchOccupancy: result.avgPhysicalBatchOccupancy }
+                    : {}),
+                  ...(result.autoBatchTarget !== undefined
+                    ? { autoBatchTarget: result.autoBatchTarget }
+                    : {}),
+                  ...(result.autoBatchReason !== undefined
+                    ? { autoBatchReason: result.autoBatchReason }
+                    : {}),
+                  ...(result.autoBatchObjective !== undefined
+                    ? { autoBatchObjective: result.autoBatchObjective }
                     : {}),
                   cacheKey: result.cacheKey,
                   durationMs: result.durationMs,
@@ -1672,6 +1954,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
 
               const models = await client.discoverModels({ force: true, signal: toolCtx.signal });
               await ctx.provider.reload().catch(() => undefined);
+              if (typeof ctx.agent?.reload === "function") {
+                await ctx.agent.reload().catch(() => undefined);
+              }
+              emitTelemetryUpdate(true);
               return {
                 content: formatModelsTable(models, config.baseUrl),
                 metadata: {
@@ -1697,10 +1983,26 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             description: "Show cheepinfra session telemetry, peak batch size, prefix cache hit rate, and models.",
             execute: async (invocation) => {
               const models = await client.discoverModels().catch(() => client.getCachedModels());
-              const receipt = telemetry.formatMarkdownReceipt({
+              let receipt = telemetry.formatMarkdownReceipt({
                 baseUrl: config.baseUrl,
                 models,
               });
+              if (client.isExperimentalAutoBatchTpsEnabled()) {
+                const autoBatch = buildAutoBatchSummary();
+                if (autoBatch) {
+                  const peakParts: string[] = [];
+                  if (autoBatch.bestObservedTasksPerHour !== undefined) {
+                    peakParts.push(
+                      `peak ${Math.round(autoBatch.bestObservedTasksPerHour).toLocaleString("en-US")} tasks/hr`,
+                    );
+                  }
+                  if (autoBatch.bestObservedTokPerSec !== undefined) {
+                    peakParts.push(`peak ${autoBatch.bestObservedTokPerSec.toFixed(1)} tok/s`);
+                  }
+                  const suffix = peakParts.length > 0 ? ` · ${peakParts.join(" · ")}` : "";
+                  receipt += `\n- **experimental auto-batch:** enabled · target \`B*=${autoBatch.targetBatchSize}\` (${autoBatch.reason}, objective \`${autoBatch.objective}\`)${suffix}`;
+                }
+              }
               await ctx.session.synthetic({
                 sessionID: invocation.sessionID,
                 text: receipt,
@@ -1736,6 +2038,8 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           });
         }
         activeSessions.clear();
+        activeSwarms.clear();
+        rpcEmit = undefined;
         for (const reg of registrations.reverse()) {
           await reg.dispose().catch(() => undefined);
         }
