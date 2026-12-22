@@ -5,6 +5,7 @@ import type {
   NormalizedModel,
   SessionTelemetrySnapshot,
   SwarmRunResult,
+  SwarmWaveRunResult,
 } from "./types.js";
 
 function roundUsd(value: number): number {
@@ -299,6 +300,102 @@ export class TelemetryTracker {
       this.accumulateModelUsage(run.model, runPrompt, runCached, runCompletion, pricing);
     }
     if (typeof run.barrierMs === "number" && Number.isFinite(run.barrierMs) && run.barrierMs >= 0) {
+      this.recordWaveBarrier(run.barrierMs, run.stragglerRatio);
+    }
+
+    this.lastUpdatedAt = new Date().toISOString();
+  }
+
+  recordSwarmWaveRun(
+    run: SwarmWaveRunResult,
+    pricing?: ModelPricing,
+    extra?: {
+      peakWaveSize?: number;
+      lastWaveSize?: number;
+      requestMeta?: Array<{
+        ttftMs: number | null;
+        reportedBatchSize?: number;
+        recommendedBatchSize?: number;
+        cacheStatus?: CacheStatus;
+        coalescedWaitMs?: number;
+        pinGrantedS?: number;
+      }>;
+    },
+  ): void {
+    this.swarmRuns += 1;
+    this.totalSubagents += run.results.length;
+
+    const peakCandidate = extra?.peakWaveSize ?? run.batchSize;
+    if (peakCandidate > this.peakBatchSize) {
+      this.peakBatchSize = peakCandidate;
+    }
+    const lastCandidate = extra?.lastWaveSize ?? run.batchSize;
+    if (lastCandidate > 0) {
+      this.lastBatchSize = lastCandidate;
+    }
+
+    if (extra?.requestMeta && extra.requestMeta.length > 0) {
+      for (const req of extra.requestMeta) {
+        this.totalRequests += 1;
+        if (typeof req.ttftMs === "number" && Number.isFinite(req.ttftMs) && req.ttftMs >= 0) {
+          this.ttftSumMs += req.ttftMs;
+          this.ttftSamples += 1;
+        }
+        if (typeof req.reportedBatchSize === "number" && req.reportedBatchSize > this.peakBatchSize) {
+          this.peakBatchSize = Math.floor(req.reportedBatchSize);
+        }
+        if (typeof req.recommendedBatchSize === "number" && req.recommendedBatchSize > 0) {
+          this.recommendedBatchSize = Math.floor(req.recommendedBatchSize);
+        }
+        this.recordCacheMeta(req);
+      }
+    } else {
+      const turnReqCount = run.turnSummaries.reduce((acc, s) => acc + s.activeWorkers, 0);
+      this.totalRequests += turnReqCount > 0 ? turnReqCount : run.results.length;
+      for (const r of run.results) {
+        if (typeof r.ttftMs === "number" && Number.isFinite(r.ttftMs) && r.ttftMs >= 0) {
+          this.ttftSumMs += r.ttftMs;
+          this.ttftSamples += 1;
+        }
+        if (typeof r.reportedBatchSize === "number" && r.reportedBatchSize > this.peakBatchSize) {
+          this.peakBatchSize = Math.floor(r.reportedBatchSize);
+        }
+        if (typeof r.recommendedBatchSize === "number" && r.recommendedBatchSize > 0) {
+          this.recommendedBatchSize = Math.floor(r.recommendedBatchSize);
+        }
+        this.recordCacheMeta(r);
+      }
+    }
+
+    const runPrompt = Math.max(0, Math.floor(run.totalPromptTokens));
+    const rawCached = Math.max(0, Math.floor(run.totalCachedTokens));
+    const runCached = runPrompt > 0 ? Math.min(runPrompt, rawCached) : rawCached;
+    const runCompletion = Math.max(0, Math.floor(run.totalCompletionTokens));
+
+    this.promptTokens += runPrompt;
+    this.cachedPromptTokens += runCached;
+    this.completionTokens += runCompletion;
+    if (runPrompt > 0 || runCached > 0 || runCompletion > 0) {
+      this.accumulateModelUsage(run.model, runPrompt, runCached, runCompletion, pricing);
+    }
+
+    let recordedAnyWaveBarrier = false;
+    for (const summary of run.turnSummaries) {
+      if (
+        typeof summary.barrierMs === "number" &&
+        Number.isFinite(summary.barrierMs) &&
+        summary.barrierMs >= 0
+      ) {
+        this.recordWaveBarrier(summary.barrierMs, summary.stragglerRatio);
+        recordedAnyWaveBarrier = true;
+      }
+    }
+    if (
+      !recordedAnyWaveBarrier &&
+      typeof run.barrierMs === "number" &&
+      Number.isFinite(run.barrierMs) &&
+      run.barrierMs >= 0
+    ) {
       this.recordWaveBarrier(run.barrierMs, run.stragglerRatio);
     }
 

@@ -1,3 +1,5 @@
+import type { ChatToolCall } from "./sse.js";
+
 export type ModelLoadState = "ready" | "unloaded" | "loading" | "error";
 export type SwarmRole = "coordinator" | "worker" | "verifier" | "solo";
 export type PrefixBarrierMode = "coalesce" | "warm" | "none";
@@ -168,6 +170,113 @@ export interface SwarmRunResult {
   stragglerRatio?: number;
   estimatedInputSavingsUsd?: number;
   results: SwarmTaskResult[];
+}
+
+export interface ChatToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description?: string;
+    parameters?: Record<string, unknown>;
+  };
+}
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | null;
+  tool_calls?: ChatToolCall[];
+  tool_call_id?: string;
+  name?: string;
+  reasoning_content?: string;
+}
+
+export interface SwarmToolExecutionContext {
+  workerId: string;
+  taskTitle: string;
+  turn: number;
+  toolCall: ChatToolCall;
+  args: unknown;
+  parseError?: string;
+  signal: AbortSignal;
+}
+
+export type SwarmToolExecutor = (
+  ctx: SwarmToolExecutionContext,
+) => Promise<string | Record<string, unknown>>;
+
+export interface SwarmWaveProgressUpdate {
+  phase: "loading" | "warming" | "wave" | "tools" | "done";
+  turn: number;
+  waveId: string;
+  completed: number;
+  total: number;
+  activeWorkers: number;
+  batchSize: number;
+  message: string;
+}
+
+export interface SwarmWaveRunOptions {
+  model: string;
+  tasks: SwarmTaskInput[];
+  tools: ChatToolDefinition[];
+  executeTool: SwarmToolExecutor;
+  sharedContext?: string;
+  maxTurns?: number;
+  toolTimeoutMs?: number;
+  effort?: string;
+  maxTokens?: number;
+  temperature?: number;
+  sessionId?: string;
+  swarmId?: string;
+  role?: SwarmRole;
+  affinityToken?: string;
+  pinTtlS?: number;
+  ephemeral?: boolean;
+  cacheKey?: string;
+  signal?: AbortSignal;
+  onProgress?: (progress: SwarmWaveProgressUpdate) => void;
+}
+
+export interface SwarmWaveTurnSummary {
+  turn: number;
+  waveId: string;
+  activeWorkers: number;
+  toolCallsExecuted: number;
+  toolBarrierMs: number;
+  barrierMs?: number;
+  stragglerRatio?: number;
+}
+
+export interface SwarmWaveWorkerResult extends Omit<SwarmTaskResult, "status"> {
+  status: "ok" | "max_turns" | "error" | "cancelled";
+  turns: number;
+  toolCallsExecuted: number;
+  messages: ChatMessage[];
+  lastToolCalls?: ChatToolCall[];
+}
+
+export interface SwarmWaveRunResult {
+  runId: string;
+  swarmId: string;
+  model: string;
+  effort?: string;
+  batchSize: number;
+  cacheKey: string;
+  barrierMode: PrefixBarrierMode;
+  affinityToken?: string;
+  wavesExecuted: number;
+  turnsExecuted: number;
+  totalToolCallsExecuted: number;
+  durationMs: number;
+  totalPromptTokens: number;
+  totalCachedTokens: number;
+  totalCompletionTokens: number;
+  aggTokPerSec: number | null;
+  barrierMs?: number;
+  stragglerRatio?: number;
+  estimatedInputSavingsUsd?: number;
+  turnSummaries: SwarmWaveTurnSummary[];
+  results: SwarmWaveWorkerResult[];
 }
 
 export interface SessionTelemetrySnapshot {

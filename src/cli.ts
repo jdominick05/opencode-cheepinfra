@@ -9,7 +9,7 @@ import { CheepInfraClient, resolveConfig } from "./core/index.js";
 const PLUGIN_PACKAGE = "opencode-cheepinfra";
 const DEFAULT_BASE_URL = "https://api.cheepinfra.com/v1";
 const DEFAULT_API_KEY_ENV = "CHEEPINFRA_API_KEY";
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 export interface CliIo {
   stdout: (text: string) => void;

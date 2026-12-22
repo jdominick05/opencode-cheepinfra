@@ -1,6 +1,6 @@
 {
   "name": "opencode-cheepinfra",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "OpenCode v2 plugin optimizing agentic coding workflows for cheepinfra Cloud TPU parallel batching and prefix KV-caching.",
   "type": "module",
   "license": "MIT",

@@ -1,0 +1,1320 @@
+import { computeBranchKey, computeHierarchicalCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
+import {
+  buildSwarmRequestHeaders,
+  clampPinTtlS,
+  computePrefixFingerprint,
+  createSwarmId,
+  parseSwarmResponseHeaders,
+} from "./protocol.js";
+import {
+  asRecord,
+  computeJitteredBackoffMs,
+  isAbortError,
+  linkAbortSignals,
+  parseRetryAfterMs,
+  sleep,
+  stepDownWaveSize,
+} from "./retry.js";
+import {
+  SseStreamInspector,
+  ToolCallAccumulator,
+  extractMessageToolCalls,
+  extractUsage,
+  hasFirstTokenPayload,
+} from "./sse.js";
+import { canonicalizeToolDefinitions } from "./stabilizer.js";
+import { TelemetryTracker, computeUsageCostBreakdown } from "./telemetry.js";
+import type {
+  CacheStatus,
+  ChatMessage,
+  ChatToolDefinition,
+  CheepInfraPluginConfig,
+  ModelLoadStatus,
+  NormalizedModel,
+  PrefixBarrierMode,
+  SwarmToolExecutor,
+  SwarmWaveRunOptions,
+  SwarmWaveRunResult,
+  SwarmWaveTurnSummary,
+  SwarmWaveWorkerResult,
+} from "./types.js";
+import type { ChatToolCall } from "./sse.js";
+
+const RETRYABLE_HTTP_STATUSES = new Set<number>([429, 502, 503]);
+const DEFAULT_MAX_TURNS = 6;
+const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
+
+export function computeWaveBarrierMetrics(durationsMs: number[]): {
+  barrierMs?: number;
+  stragglerRatio?: number;
+} {
+  const valid = durationsMs
+    .filter((d) => Number.isFinite(d) && d > 0)
+    .sort((a, b) => a - b);
+  if (valid.length < 2) {
+    return {};
+  }
+  const barrierMs = valid[valid.length - 1];
+  const mid = Math.floor(valid.length / 2);
+  const medianMs =
+    valid.length % 2 === 1 ? valid[mid] : (valid[mid - 1] + valid[mid]) / 2;
+  const stragglerRatio =
+    medianMs > 0 ? Math.round((barrierMs / medianMs) * 100) / 100 : undefined;
+  return {
+    barrierMs,
+    ...(stragglerRatio !== undefined ? { stragglerRatio } : {}),
+  };
+}
+
+export interface PendingToolCall {
+  workerIndex: number;
+  workerId: string;
+  taskTitle: string;
+  turn: number;
+  toolCall: ChatToolCall;
+}
+
+export interface ToolBarrierResult {
+  resultsByWorker: Map<number, ChatMessage[]>;
+  totalToolCalls: number;
+  toolBarrierMs: number;
+  aborted: boolean;
+}
+
+function appendUnansweredToolStubs(messages: ChatMessage[], reason: string): void {
+  if (messages.length === 0) return;
+  const last = messages[messages.length - 1];
+  if (last.role !== "assistant" || !last.tool_calls || last.tool_calls.length === 0) {
+    return;
+  }
+  const content = JSON.stringify({ error: reason });
+  for (const tc of last.tool_calls) {
+    messages.push({
+      role: "tool",
+      tool_call_id: tc.id,
+      name: tc.function.name,
+      content,
+    });
+  }
+}
+
+/**
+ * Executes all emitted tool calls across continuing workers concurrently during
+ * a local tool barrier. Enforces per-call timeouts linked to the parent abort
+ * signal and formats non-abort errors as JSON `{ error }` tool messages so
+ * workers can self-correct on the next turn.
+ */
+export async function executeToolBarrier(
+  pendingCalls: PendingToolCall[],
+  executeTool: SwarmToolExecutor,
+  opts: { toolTimeoutMs: number; signal?: AbortSignal },
+): Promise<ToolBarrierResult> {
+  if (pendingCalls.length === 0) {
+    return {
+      resultsByWorker: new Map(),
+      totalToolCalls: 0,
+      toolBarrierMs: 0,
+      aborted: Boolean(opts.signal?.aborted),
+    };
+  }
+
+  const barrierStartMs = Date.now();
+  const timeoutMs = Math.max(10, Math.floor(opts.toolTimeoutMs));
+  let anyAborted = Boolean(opts.signal?.aborted);
+
+  const settled = await Promise.all(
+    pendingCalls.map(async (entry, orderIdx) => {
+      const { workerIndex, workerId, taskTitle, turn, toolCall } = entry;
+      if (opts.signal?.aborted) {
+        anyAborted = true;
+        return {
+          orderIdx,
+          workerIndex,
+          message: {
+            role: "tool" as const,
+            tool_call_id: toolCall.id,
+            name: toolCall.function.name,
+            content: JSON.stringify({ error: "Aborted" }),
+          },
+        };
+      }
+
+      let args: unknown = {};
+      let parseError: string | undefined;
+      const rawArgs = toolCall.function.arguments ?? "";
+      if (rawArgs.trim().length > 0) {
+        try {
+          args = JSON.parse(rawArgs);
+        } catch (err) {
+          args = undefined;
+          parseError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      const timeoutMsg = `Tool execution timed out after ${timeoutMs}ms`;
+      const { signal, cleanup, didTimeout } = linkAbortSignals(
+        opts.signal,
+        timeoutMs,
+        timeoutMsg,
+      );
+
+      let content: string;
+      try {
+        const result = await new Promise<string | Record<string, unknown>>((resolve, reject) => {
+          const onAbort = () => {
+            reject(
+              didTimeout()
+                ? new DOMException(timeoutMsg, "TimeoutError")
+                : new DOMException("Aborted", "AbortError"),
+            );
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+          Promise.resolve()
+            .then(() =>
+              executeTool({
+                workerId,
+                taskTitle,
+                turn,
+                toolCall,
+                args,
+                ...(parseError !== undefined ? { parseError } : {}),
+                signal,
+              }),
+            )
+            .then(
+              (val) => {
+                signal.removeEventListener("abort", onAbort);
+                resolve(val);
+              },
+              (err) => {
+                signal.removeEventListener("abort", onAbort);
+                reject(err);
+              },
+            );
+        });
+        content = typeof result === "string" ? result : JSON.stringify(result);
+      } catch (err) {
+        if (opts.signal?.aborted) {
+          anyAborted = true;
+          content = JSON.stringify({ error: "Aborted" });
+        } else if (didTimeout()) {
+          content = JSON.stringify({ error: timeoutMsg });
+        } else {
+          const message = err instanceof Error ? err.message : String(err);
+          content = JSON.stringify({ error: message });
+        }
+      } finally {
+        cleanup();
+      }
+
+      return {
+        orderIdx,
+        workerIndex,
+        message: {
+          role: "tool" as const,
+          tool_call_id: toolCall.id,
+          name: toolCall.function.name,
+          content,
+        },
+      };
+    }),
+  );
+
+  settled.sort((a, b) => a.orderIdx - b.orderIdx);
+  const resultsByWorker = new Map<number, ChatMessage[]>();
+  for (const item of settled) {
+    let list = resultsByWorker.get(item.workerIndex);
+    if (!list) {
+      list = [];
+      resultsByWorker.set(item.workerIndex, list);
+    }
+    list.push(item.message);
+  }
+
+  return {
+    resultsByWorker,
+    totalToolCalls: pendingCalls.length,
+    toolBarrierMs: Math.max(1, Date.now() - barrierStartMs),
+    aborted: anyAborted || Boolean(opts.signal?.aborted),
+  };
+}
+
+export interface SwarmWaveSchedulerRequestMeta {
+  ttftMs: number | null;
+  reportedBatchSize?: number;
+  recommendedBatchSize?: number;
+  cacheStatus?: CacheStatus;
+  coalescedWaitMs?: number;
+  pinGrantedS?: number;
+}
+
+export interface SwarmWaveSchedulerDeps {
+  config: CheepInfraPluginConfig;
+  telemetry: TelemetryTracker;
+  fetchImpl: typeof fetch;
+  getCachedModel: (modelId: string) => NormalizedModel | undefined;
+  getRecommendedBatch: (modelId: string) => number | undefined;
+  observeRecommendedBatch: (modelId: string, batchSize: number) => void;
+  getAffinityToken: (scopeKey: string) => string | undefined;
+  observeAffinityToken: (scopeKey: string, token: string) => void;
+  authHeaders: (extra?: Record<string, string>) => Record<string, string>;
+  ensureModelLoaded: (
+    modelId: string,
+    opts?: {
+      effort?: string;
+      onProgress?: (status: ModelLoadStatus) => void;
+      signal?: AbortSignal;
+    },
+  ) => Promise<ModelLoadStatus>;
+  warmPrefix: (opts: {
+    model: string;
+    cacheKey: string;
+    prefixHash: string;
+    prefixBytes: number;
+    prefix: string;
+    tools?: ChatToolDefinition[];
+    swarmId?: string;
+    sessionId?: string;
+    pinTtlS?: number;
+    signal?: AbortSignal;
+  }) => Promise<{ ok: boolean; affinityToken?: string }>;
+  isPrefixWarmUnsupported: () => boolean;
+  completeSwarm: (
+    swarmId: string,
+    opts?: {
+      reason?: "completed" | "cancelled" | "idle" | "cleanup" | "error";
+      cacheKeys?: string[];
+      prefixHashes?: string[];
+      model?: string;
+      sessionId?: string;
+    },
+  ) => Promise<boolean>;
+}
+
+interface WorkerState {
+  originalIndex: number;
+  id: string;
+  title: string;
+  branchKey: string;
+  messages: ChatMessage[];
+  settled: boolean;
+  status: "ok" | "max_turns" | "error" | "cancelled";
+  content: string;
+  reasoning: string;
+  error?: string;
+  ttftMs: number | null;
+  durationMs: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  turns: number;
+  toolCallsExecuted: number;
+  retries: number;
+  lastToolCalls?: ChatToolCall[];
+  reportedBatchSize?: number;
+  recommendedBatchSize?: number;
+  cacheStatus?: CacheStatus;
+  coalescedWaitMs?: number;
+  pinGrantedS?: number;
+  affinityToken?: string;
+}
+
+interface PendingTurnWorker {
+  worker: WorkerState;
+  attempts: number;
+}
+
+type TurnWorkerOutcome =
+  | {
+      kind: "done";
+      worker: WorkerState;
+      ok: boolean;
+      cancelled: boolean;
+      error?: string;
+      content: string;
+      reasoning: string;
+      toolCalls: ChatToolCall[];
+      ttftMs: number | null;
+      durationMs: number;
+      promptTokens: number;
+      cachedTokens: number;
+      completionTokens: number;
+      attempts: number;
+      reportedBatchSize?: number;
+      recommendedBatch?: number;
+      cacheStatus?: CacheStatus;
+      coalescedWaitMs?: number;
+      pinGrantedS?: number;
+      affinityToken?: string;
+    }
+  | {
+      kind: "retry";
+      entry: PendingTurnWorker;
+      status: number;
+      retryAfterMs?: number;
+      recommendedBatch?: number;
+    };
+
+/**
+ * Orchestrates multi-turn, tool-capable swarm waves (`w_1..w_K`) sharing a
+ * canonicalized prefix/tool header, hierarchical `prompt_cache_key`, 3-tier
+ * anti-thundering-herd warmup, adaptive wave splitting/retries, concurrent
+ * local tool barriers, and adaptive cross-turn KV pin TTLs.
+ */
+export async function runMultiTurnSwarmWaves(
+  deps: SwarmWaveSchedulerDeps,
+  opts: SwarmWaveRunOptions,
+): Promise<SwarmWaveRunResult> {
+  const runStartMs = Date.now();
+  const runId = createRunId();
+
+  const modelMeta = deps.getCachedModel(opts.model);
+  const maxAgents = Math.max(
+    1,
+    Math.min(
+      modelMeta?.swarm.maxParallelAgents ?? deps.config.maxSwarmAgentsCap,
+      deps.config.maxSwarmAgentsCap,
+    ),
+  );
+  const tasks = deduplicateTasks(opts.tasks, maxAgents);
+  if (tasks.length === 0) {
+    throw new Error("cheepinfra swarm waves require at least one task with a non-empty prompt.");
+  }
+
+  const maxTurns =
+    typeof opts.maxTurns === "number" && Number.isFinite(opts.maxTurns)
+      ? Math.max(1, Math.floor(opts.maxTurns))
+      : DEFAULT_MAX_TURNS;
+  const toolTimeoutMs =
+    typeof opts.toolTimeoutMs === "number" && Number.isFinite(opts.toolTimeoutMs)
+      ? Math.max(10, Math.floor(opts.toolTimeoutMs))
+      : DEFAULT_TOOL_TIMEOUT_MS;
+
+  const batchSize = tasks.length;
+  const effort = (
+    opts.effort ??
+    deps.config.defaultEffort ??
+    modelMeta?.defaultEffort
+  )?.toLowerCase();
+  const sessionId = opts.sessionId ?? runId;
+  const swarmId = opts.swarmId ?? createSwarmId();
+
+  const canonicalTools = (
+    Array.isArray(opts.tools) && opts.tools.length > 0
+      ? canonicalizeToolDefinitions(opts.tools)
+      : []
+  ) as ChatToolDefinition[];
+
+  const sharedPrefix = opts.sharedContext?.trim() || "";
+  const prefixParts: string[] = [];
+  if (sharedPrefix) {
+    prefixParts.push(`system:${sharedPrefix}`);
+  }
+  if (canonicalTools.length > 0) {
+    prefixParts.push(`tools:${JSON.stringify(canonicalTools)}`);
+  }
+  const prefixText = prefixParts.join("\n\0\n");
+  const prefixFingerprint = prefixText ? computePrefixFingerprint(prefixText) : undefined;
+  const prefixBoundaryMsg = sharedPrefix ? 0 : undefined;
+
+  const cacheKey =
+    opts.cacheKey ??
+    computeHierarchicalCacheKey({
+      projectId: deps.config.providerId,
+      rootSessionId: sessionId,
+      sessionId,
+      canonicalPrefix: prefixText || undefined,
+      isSwarmCohort: true,
+    }).cacheKey;
+
+  const swarmScopeKey = `${opts.model}\0${swarmId}`;
+  const sessionScopeKey = `${opts.model}\0${sessionId}`;
+  let activeAffinityToken =
+    opts.affinityToken ??
+    deps.getAffinityToken(swarmScopeKey) ??
+    deps.getAffinityToken(sessionScopeKey);
+  const recordAffinity = (token: string | undefined) => {
+    if (!token) return;
+    activeAffinityToken = token;
+    deps.observeAffinityToken(swarmScopeKey, token);
+    if (opts.sessionId) {
+      deps.observeAffinityToken(sessionScopeKey, token);
+    }
+  };
+  if (opts.affinityToken) {
+    recordAffinity(opts.affinityToken);
+  }
+
+  const basePinTtlS = opts.pinTtlS ?? deps.config.defaultSwarmPinTtlS;
+  let currentPinTtlS = clampPinTtlS(basePinTtlS, modelMeta?.prefixCache?.maxPinTtlS);
+
+  if (deps.config.autoLoad) {
+    opts.onProgress?.({
+      phase: "loading",
+      turn: 0,
+      waveId: "w_0",
+      completed: 0,
+      total: batchSize,
+      activeWorkers: batchSize,
+      batchSize: 1,
+      message: `Checking model ${opts.model}…`,
+    });
+    await deps.ensureModelLoaded(opts.model, {
+      effort,
+      signal: opts.signal,
+      onProgress: (st) => {
+        opts.onProgress?.({
+          phase: "loading",
+          turn: 0,
+          waveId: "w_0",
+          completed: 0,
+          total: batchSize,
+          activeWorkers: batchSize,
+          batchSize: 1,
+          message:
+            st.status === "loading"
+              ? `Loading ${opts.model} (${st.progressPct}%)`
+              : `Model ${opts.model} ${st.status}`,
+        });
+      },
+    });
+  }
+
+  const masterController = new AbortController();
+  const onParentAbort = () => masterController.abort(opts.signal?.reason);
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      masterController.abort(opts.signal.reason);
+    } else {
+      opts.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  const workers: WorkerState[] = tasks.map((task, idx) => {
+    const initialMessages: ChatMessage[] = [];
+    if (sharedPrefix) {
+      initialMessages.push({ role: "system", content: sharedPrefix });
+    }
+    initialMessages.push({ role: "user", content: task.prompt });
+    return {
+      originalIndex: idx,
+      id: task.id,
+      title: task.title,
+      branchKey: computeBranchKey(task.id),
+      messages: initialMessages,
+      settled: false,
+      status: "ok",
+      content: "",
+      reasoning: "",
+      ttftMs: null,
+      durationMs: 0,
+      promptTokens: 0,
+      cachedTokens: 0,
+      completionTokens: 0,
+      turns: 0,
+      toolCallsExecuted: 0,
+      retries: 0,
+    };
+  });
+
+  const cancelUnsettled = () => {
+    for (const w of workers) {
+      if (!w.settled) {
+        w.settled = true;
+        w.status = "cancelled";
+        w.error = w.error ?? "Aborted";
+        appendUnansweredToolStubs(w.messages, "Aborted before tool execution");
+      }
+    }
+  };
+
+  let barrierMode: PrefixBarrierMode = "none";
+  let globalWaveCount = 0;
+  let turnsExecuted = 0;
+  let totalToolCallsExecuted = 0;
+  let peakWaveSize = 0;
+  let lastWaveSize = 0;
+  const turnSummaries: SwarmWaveTurnSummary[] = [];
+  const requestMeta: SwarmWaveSchedulerRequestMeta[] = [];
+
+  const hintedBatch =
+    deps.getRecommendedBatch(opts.model) ?? modelMeta?.swarm.recommendedBatchSize;
+  let currentWaveSize =
+    hintedBatch !== undefined ? Math.max(1, Math.min(batchSize, hintedBatch)) : batchSize;
+
+  const getSettledCount = () => workers.reduce((acc, w) => acc + (w.settled ? 1 : 0), 0);
+
+  try {
+    // 3-tier anti-thundering-herd warmup on Turn 1
+    // Precedence: Path A (coalesce) -> Path B (/v1/prefix/warm) -> Path C (leader-stagger)
+    if (
+      prefixText &&
+      prefixFingerprint &&
+      batchSize >= 2 &&
+      !masterController.signal.aborted
+    ) {
+      const supportsSingleFlight =
+        deps.config.sendExtensionHeaders &&
+        modelMeta?.prefixCache?.supportsSingleFlight === true;
+      const supportsWarm =
+        deps.config.sendExtensionHeaders &&
+        modelMeta?.prefixCache?.supportsPrefixWarm === true &&
+        !deps.isPrefixWarmUnsupported();
+
+      if (supportsSingleFlight) {
+        barrierMode = "coalesce";
+      } else if (supportsWarm && prefixFingerprint.prefixBytes >= deps.config.warmThresholdBytes) {
+        opts.onProgress?.({
+          phase: "warming",
+          turn: 1,
+          waveId: "w_1",
+          completed: 0,
+          total: batchSize,
+          activeWorkers: batchSize,
+          batchSize,
+          message: `Warming shared prefix (${prefixFingerprint.prefixBytes} bytes)…`,
+        });
+        const warmRes = await deps.warmPrefix({
+          model: opts.model,
+          cacheKey,
+          prefixHash: prefixFingerprint.prefixHash,
+          prefixBytes: prefixFingerprint.prefixBytes,
+          prefix: sharedPrefix,
+          ...(canonicalTools.length > 0 ? { tools: canonicalTools } : {}),
+          swarmId,
+          sessionId,
+          pinTtlS: currentPinTtlS,
+          signal: masterController.signal,
+        });
+        if (masterController.signal.aborted) {
+          cancelUnsettled();
+        } else if (warmRes.ok) {
+          barrierMode = "warm";
+          recordAffinity(warmRes.affinityToken);
+        } else {
+          barrierMode = "none";
+        }
+      } else {
+        barrierMode = "none";
+      }
+    }
+
+    let prefixKnownWarm = barrierMode === "warm" || barrierMode === "coalesce";
+
+    for (let turn = 1; turn <= maxTurns; turn += 1) {
+      const activeWorkers = workers.filter((w) => !w.settled);
+      if (activeWorkers.length === 0) break;
+      if (masterController.signal.aborted) {
+        cancelUnsettled();
+        break;
+      }
+
+      turnsExecuted = turn;
+      const activeCount = activeWorkers.length;
+      const turnFirstWaveId = `w_${globalWaveCount + 1}`;
+      const queue: PendingTurnWorker[] = activeWorkers.map((worker) => ({
+        worker,
+        attempts: 0,
+      }));
+      const turnDurationsMs: number[] = [];
+      const turnToolCalls: PendingToolCall[] = [];
+
+      while (queue.length > 0) {
+        if (masterController.signal.aborted) {
+          cancelUnsettled();
+          break;
+        }
+
+        globalWaveCount += 1;
+        const waveId = `w_${globalWaveCount}`;
+        const waveLimit = Math.max(1, Math.min(queue.length, currentWaveSize));
+        const wave = queue.splice(0, waveLimit);
+        lastWaveSize = wave.length;
+        if (wave.length > peakWaveSize) peakWaveSize = wave.length;
+
+        const useLeaderStagger =
+          !prefixKnownWarm &&
+          wave.length >= 2 &&
+          Boolean(prefixText) &&
+          Boolean(prefixFingerprint);
+
+        let leaderReady: Promise<void> | undefined;
+        let signalLeaderReady: (() => void) | undefined;
+        let staggerCleanup: (() => void) | undefined;
+
+        if (useLeaderStagger) {
+          let resolved = false;
+          let resolveFn!: () => void;
+          leaderReady = new Promise<void>((resolve) => {
+            resolveFn = resolve;
+          });
+          const onStaggerAbort = () => {
+            signalLeaderReady?.();
+          };
+          const staggerTimer = setTimeout(() => {
+            signalLeaderReady?.();
+          }, deps.config.leaderStaggerCapMs);
+          staggerCleanup = () => {
+            clearTimeout(staggerTimer);
+            masterController.signal.removeEventListener("abort", onStaggerAbort);
+          };
+          signalLeaderReady = () => {
+            if (resolved) return;
+            resolved = true;
+            staggerCleanup?.();
+            resolveFn();
+          };
+          if (masterController.signal.aborted) {
+            signalLeaderReady();
+          } else {
+            masterController.signal.addEventListener("abort", onStaggerAbort, { once: true });
+          }
+        }
+
+        opts.onProgress?.({
+          phase: "wave",
+          turn,
+          waveId,
+          completed: getSettledCount(),
+          total: batchSize,
+          activeWorkers: activeCount,
+          batchSize: wave.length,
+          message: `Turn ${turn} (${waveId}): dispatching ${wave.length} worker(s) (active ${activeCount})…`,
+        });
+
+        let outcomes: TurnWorkerOutcome[];
+        try {
+          outcomes = await Promise.all(
+            wave.map(async (entry, waveIdx): Promise<TurnWorkerOutcome> => {
+              const { worker, attempts } = entry;
+              const isLeader = useLeaderStagger && waveIdx === 0;
+              if (useLeaderStagger && waveIdx > 0 && leaderReady) {
+                await leaderReady;
+                if (masterController.signal.aborted) {
+                  return {
+                    kind: "done",
+                    worker,
+                    ok: false,
+                    cancelled: true,
+                    error: "Aborted",
+                    content: "",
+                    reasoning: "",
+                    toolCalls: [],
+                    ttftMs: null,
+                    durationMs: 0,
+                    promptTokens: 0,
+                    cachedTokens: 0,
+                    completionTokens: 0,
+                    attempts,
+                  };
+                }
+              }
+
+              const workerStart = Date.now();
+              const indexStr = `${worker.originalIndex + 1}/${batchSize}`;
+              const payload: Record<string, unknown> = {
+                model: opts.model,
+                messages: worker.messages,
+                stream: true,
+                stream_options: { include_usage: true },
+                prompt_cache_key: cacheKey,
+              };
+              if (canonicalTools.length > 0) {
+                payload.tools = canonicalTools;
+              }
+              if (effort) payload.reasoning_effort = effort;
+              if (typeof opts.maxTokens === "number") payload.max_tokens = opts.maxTokens;
+              if (typeof opts.temperature === "number") payload.temperature = opts.temperature;
+
+              const { signal: reqSignal, cleanup } = linkAbortSignals(
+                masterController.signal,
+                deps.config.requestTimeoutMs,
+                "Request timed out",
+              );
+
+              let content = "";
+              let reasoning = "";
+              let toolCalls: ChatToolCall[] = [];
+              let ttftMs: number | null = null;
+              let promptTokens = 0;
+              let cachedTokens = 0;
+              let completionTokens = 0;
+              let reportedBatchSize: number | undefined;
+              let recommendedBatch: number | undefined;
+              let cacheStatus: CacheStatus | undefined;
+              let coalescedWaitMs: number | undefined;
+              let pinGrantedS: number | undefined;
+              let responseAffinityToken: string | undefined;
+
+              try {
+                const extHeaders = buildSwarmRequestHeaders({
+                  sendExtensionHeaders: deps.config.sendExtensionHeaders,
+                  protocolVersion: modelMeta?.protocolVersion,
+                  phase: "subagent",
+                  runId,
+                  batchHint: wave.length,
+                  agentIndex: indexStr,
+                  sessionId,
+                  cacheKey,
+                  swarmId,
+                  branchKey: worker.branchKey,
+                  waveId,
+                  swarmSize: activeCount,
+                  swarmRemaining: activeCount,
+                  role: opts.role ?? "worker",
+                  ...(prefixFingerprint
+                    ? {
+                        prefixHash: prefixFingerprint.prefixHash,
+                        prefixBytes: prefixFingerprint.prefixBytes,
+                        ...(prefixBoundaryMsg !== undefined ? { prefixBoundaryMsg } : {}),
+                      }
+                    : {}),
+                  prefixBarrier: barrierMode,
+                  ...(activeAffinityToken ? { affinityToken: activeAffinityToken } : {}),
+                  pinTtlS: currentPinTtlS,
+                });
+
+                const resp = await deps.fetchImpl(`${deps.config.baseUrl}/chat/completions`, {
+                  method: "POST",
+                  headers: deps.authHeaders({
+                    "Content-Type": "application/json",
+                    Accept: "text/event-stream",
+                    ...extHeaders,
+                  }),
+                  body: JSON.stringify(payload),
+                  signal: reqSignal,
+                });
+
+                const parsedHeaders = parseSwarmResponseHeaders(resp.headers);
+                reportedBatchSize = parsedHeaders.batchSize;
+                recommendedBatch = parsedHeaders.recommendedBatchSize;
+                if (recommendedBatch !== undefined) {
+                  deps.observeRecommendedBatch(opts.model, recommendedBatch);
+                }
+                if (parsedHeaders.ttftMs !== undefined) ttftMs = parsedHeaders.ttftMs;
+                cacheStatus = parsedHeaders.cacheStatus;
+                coalescedWaitMs = parsedHeaders.coalescedWaitMs;
+                pinGrantedS = parsedHeaders.pinGrantedS;
+                responseAffinityToken = parsedHeaders.affinityToken;
+                if (responseAffinityToken) {
+                  recordAffinity(responseAffinityToken);
+                }
+
+                if (!resp.ok) {
+                  if (
+                    RETRYABLE_HTTP_STATUSES.has(resp.status) &&
+                    attempts < deps.config.maxRetries &&
+                    !masterController.signal.aborted
+                  ) {
+                    await resp.body?.cancel().catch(() => undefined);
+                    const retryAfterMs = parseRetryAfterMs(
+                      resp.headers.get("retry-after"),
+                      deps.config.retryMaxDelayMs,
+                    );
+                    return {
+                      kind: "retry",
+                      entry,
+                      status: resp.status,
+                      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+                      ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                    };
+                  }
+                  await resp.body?.cancel().catch(() => undefined);
+                  throw new Error(
+                    attempts > 0
+                      ? `HTTP ${resp.status} after ${attempts} ${attempts === 1 ? "retry" : "retries"}`
+                      : `HTTP ${resp.status}`,
+                  );
+                }
+
+                const contentType = (resp.headers.get("content-type") ?? "").toLowerCase();
+                if (contentType.includes("text/event-stream") && resp.body) {
+                  const reader = resp.body.getReader();
+                  const inspector = new SseStreamInspector();
+                  const toolAcc = new ToolCallAccumulator();
+                  let sawDone = false;
+
+                  const onEvent = (evt: {
+                    firstToken: boolean;
+                    contentDelta: string;
+                    reasoningDelta: string;
+                    toolCallDeltas?: Array<{
+                      index: number;
+                      id?: string;
+                      type?: string;
+                      function?: { name?: string; arguments?: string };
+                    }>;
+                    usage?: {
+                      promptTokens?: number;
+                      cachedTokens?: number;
+                      completionTokens?: number;
+                    };
+                    done: boolean;
+                  }) => {
+                    if (evt.done) {
+                      sawDone = true;
+                      return;
+                    }
+                    if (evt.firstToken) {
+                      prefixKnownWarm = true;
+                      if (ttftMs === null) {
+                        ttftMs = Math.max(0, Date.now() - workerStart);
+                      }
+                      if (isLeader) {
+                        signalLeaderReady?.();
+                      }
+                    }
+                    if (evt.reasoningDelta) reasoning += evt.reasoningDelta;
+                    if (evt.contentDelta) content += evt.contentDelta;
+                    if (evt.toolCallDeltas && evt.toolCallDeltas.length > 0) {
+                      toolAcc.addDeltas(evt.toolCallDeltas);
+                    }
+                    if (evt.usage) {
+                      if (evt.usage.promptTokens !== undefined) promptTokens = evt.usage.promptTokens;
+                      if (evt.usage.completionTokens !== undefined) {
+                        completionTokens = evt.usage.completionTokens;
+                      }
+                      if (evt.usage.cachedTokens !== undefined) cachedTokens = evt.usage.cachedTokens;
+                    }
+                  };
+
+                  while (!sawDone) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (inspector.feed(value, onEvent)) {
+                      sawDone = true;
+                    }
+                  }
+                  inspector.finish(onEvent);
+                  toolCalls = toolAcc.finalize();
+                } else {
+                  const jsonBody = asRecord(await resp.json());
+                  prefixKnownWarm = true;
+                  if (isLeader) {
+                    signalLeaderReady?.();
+                  }
+                  const choices = Array.isArray(jsonBody.choices) ? jsonBody.choices : [];
+                  if (choices.length > 0) {
+                    const msg = asRecord(asRecord(choices[0]).message);
+                    if (hasFirstTokenPayload(msg) && ttftMs === null) {
+                      ttftMs = Math.max(0, Date.now() - workerStart);
+                    }
+                    if (typeof msg.reasoning_content === "string") {
+                      reasoning = msg.reasoning_content;
+                    } else if (typeof msg.reasoning === "string") {
+                      reasoning = msg.reasoning;
+                    } else if (typeof msg.reasoning_text === "string") {
+                      reasoning = msg.reasoning_text;
+                    }
+                    if (typeof msg.content === "string") {
+                      content = msg.content;
+                    }
+                    toolCalls = extractMessageToolCalls(msg);
+                  }
+                  const parsedUsage = extractUsage(jsonBody.usage);
+                  if (parsedUsage) {
+                    if (parsedUsage.promptTokens !== undefined) promptTokens = parsedUsage.promptTokens;
+                    if (parsedUsage.completionTokens !== undefined) {
+                      completionTokens = parsedUsage.completionTokens;
+                    }
+                    if (parsedUsage.cachedTokens !== undefined) cachedTokens = parsedUsage.cachedTokens;
+                  }
+                }
+
+                const durationMs = Math.max(1, Date.now() - workerStart);
+                prefixKnownWarm = true;
+
+                return {
+                  kind: "done",
+                  worker,
+                  ok: true,
+                  cancelled: false,
+                  content,
+                  reasoning,
+                  toolCalls,
+                  ttftMs,
+                  durationMs,
+                  promptTokens,
+                  cachedTokens,
+                  completionTokens,
+                  attempts,
+                  ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
+                  ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                  ...(cacheStatus !== undefined ? { cacheStatus } : {}),
+                  ...(coalescedWaitMs !== undefined ? { coalescedWaitMs } : {}),
+                  ...(pinGrantedS !== undefined ? { pinGrantedS } : {}),
+                  ...(responseAffinityToken !== undefined ? { affinityToken: responseAffinityToken } : {}),
+                };
+              } catch (err) {
+                const durationMs = Math.max(1, Date.now() - workerStart);
+                const cancelled = isAbortError(err, opts.signal);
+                return {
+                  kind: "done",
+                  worker,
+                  ok: false,
+                  cancelled,
+                  error: err instanceof Error ? err.message : String(err),
+                  content,
+                  reasoning,
+                  toolCalls: [],
+                  ttftMs,
+                  durationMs,
+                  promptTokens,
+                  cachedTokens,
+                  completionTokens,
+                  attempts,
+                  ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
+                  ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
+                  ...(cacheStatus !== undefined ? { cacheStatus } : {}),
+                  ...(coalescedWaitMs !== undefined ? { coalescedWaitMs } : {}),
+                  ...(pinGrantedS !== undefined ? { pinGrantedS } : {}),
+                  ...(responseAffinityToken !== undefined ? { affinityToken: responseAffinityToken } : {}),
+                };
+              } finally {
+                if (isLeader) {
+                  signalLeaderReady?.();
+                }
+                cleanup();
+              }
+            }),
+          );
+        } finally {
+          staggerCleanup?.();
+        }
+
+        const toRetry: Array<Extract<TurnWorkerOutcome, { kind: "retry" }>> = [];
+        let observedRecBatch: number | undefined;
+
+        for (const outcome of outcomes) {
+          if (outcome.recommendedBatch !== undefined) {
+            observedRecBatch =
+              observedRecBatch === undefined
+                ? outcome.recommendedBatch
+                : Math.min(observedRecBatch, outcome.recommendedBatch);
+          }
+
+          if (outcome.kind === "retry") {
+            toRetry.push(outcome);
+            continue;
+          }
+
+          const w = outcome.worker;
+          w.turns += 1;
+          w.retries += outcome.attempts;
+          w.durationMs += outcome.durationMs;
+          w.promptTokens += outcome.promptTokens;
+          w.cachedTokens += outcome.cachedTokens;
+          w.completionTokens += outcome.completionTokens;
+          if (w.ttftMs === null && outcome.ttftMs !== null) {
+            w.ttftMs = outcome.ttftMs;
+          }
+          if (outcome.reportedBatchSize !== undefined) w.reportedBatchSize = outcome.reportedBatchSize;
+          if (outcome.recommendedBatch !== undefined) {
+            w.recommendedBatchSize = outcome.recommendedBatch;
+          }
+          if (outcome.cacheStatus !== undefined) w.cacheStatus = outcome.cacheStatus;
+          if (outcome.coalescedWaitMs !== undefined) w.coalescedWaitMs = outcome.coalescedWaitMs;
+          if (outcome.pinGrantedS !== undefined) w.pinGrantedS = outcome.pinGrantedS;
+          if (outcome.affinityToken !== undefined) w.affinityToken = outcome.affinityToken;
+
+          requestMeta.push({
+            ttftMs: outcome.ttftMs,
+            ...(outcome.reportedBatchSize !== undefined
+              ? { reportedBatchSize: outcome.reportedBatchSize }
+              : {}),
+            ...(outcome.recommendedBatch !== undefined
+              ? { recommendedBatchSize: outcome.recommendedBatch }
+              : {}),
+            ...(outcome.cacheStatus !== undefined ? { cacheStatus: outcome.cacheStatus } : {}),
+            ...(outcome.coalescedWaitMs !== undefined
+              ? { coalescedWaitMs: outcome.coalescedWaitMs }
+              : {}),
+            ...(outcome.pinGrantedS !== undefined ? { pinGrantedS: outcome.pinGrantedS } : {}),
+          });
+
+          if (!outcome.ok) {
+            w.content = outcome.content;
+            w.reasoning = outcome.reasoning;
+            w.error = outcome.error;
+            w.status = outcome.cancelled ? "cancelled" : "error";
+            w.settled = true;
+            continue;
+          }
+
+          turnDurationsMs.push(outcome.durationMs);
+          w.content = outcome.content;
+          w.reasoning = outcome.reasoning;
+
+          if (outcome.toolCalls.length > 0) {
+            w.lastToolCalls = outcome.toolCalls;
+            const assistantMsg: ChatMessage = {
+              role: "assistant",
+              content: outcome.content.length > 0 ? outcome.content : null,
+              tool_calls: outcome.toolCalls,
+              ...(outcome.reasoning ? { reasoning_content: outcome.reasoning } : {}),
+            };
+            w.messages.push(assistantMsg);
+
+            if (turn === maxTurns) {
+              w.status = "max_turns";
+              w.settled = true;
+              appendUnansweredToolStubs(w.messages, `Reached maxTurns (${maxTurns})`);
+            } else {
+              for (const tc of outcome.toolCalls) {
+                turnToolCalls.push({
+                  workerIndex: w.originalIndex,
+                  workerId: w.id,
+                  taskTitle: w.title,
+                  turn,
+                  toolCall: tc,
+                });
+              }
+            }
+          } else {
+            w.lastToolCalls = undefined;
+            w.messages.push({
+              role: "assistant",
+              content: outcome.content,
+              ...(outcome.reasoning ? { reasoning_content: outcome.reasoning } : {}),
+            });
+            w.status = "ok";
+            w.settled = true;
+          }
+        }
+
+        if (observedRecBatch !== undefined) {
+          currentWaveSize = Math.max(1, Math.min(maxAgents, observedRecBatch));
+        }
+
+        if (toRetry.length > 0) {
+          const sawSaturation = toRetry.some((r) => r.status === 429 || r.status === 503);
+          if (sawSaturation && (observedRecBatch === undefined || observedRecBatch >= wave.length)) {
+            const steppedDown = stepDownWaveSize(wave.length, modelMeta);
+            if (steppedDown < currentWaveSize) {
+              currentWaveSize = steppedDown;
+              deps.observeRecommendedBatch(opts.model, currentWaveSize);
+            }
+          }
+
+          let delayMs = 0;
+          for (const item of toRetry) {
+            const candidateDelay = computeJitteredBackoffMs(
+              item.entry.attempts,
+              deps.config.retryBaseDelayMs,
+              deps.config.retryMaxDelayMs,
+              item.retryAfterMs,
+            );
+            if (candidateDelay > delayMs) delayMs = candidateDelay;
+          }
+
+          const requeued = toRetry.map((item) => ({
+            ...item.entry,
+            attempts: item.entry.attempts + 1,
+          }));
+          queue.unshift(...requeued);
+
+          opts.onProgress?.({
+            phase: "wave",
+            turn,
+            waveId,
+            completed: getSettledCount(),
+            total: batchSize,
+            activeWorkers: activeCount,
+            batchSize: Math.min(queue.length, currentWaveSize),
+            message: `Backpressure detected: retrying ${requeued.length} worker(s) at B=${Math.min(queue.length, currentWaveSize)} after ${delayMs}ms…`,
+          });
+
+          try {
+            await sleep(delayMs, masterController.signal);
+          } catch (sleepErr) {
+            if (isAbortError(sleepErr, opts.signal)) {
+              cancelUnsettled();
+              break;
+            }
+            throw sleepErr;
+          }
+        }
+      }
+
+      const turnBarrier = computeWaveBarrierMetrics(turnDurationsMs);
+      let toolBarrierMs = 0;
+
+      if (turnToolCalls.length > 0 && !masterController.signal.aborted) {
+        opts.onProgress?.({
+          phase: "tools",
+          turn,
+          waveId: turnFirstWaveId,
+          completed: getSettledCount(),
+          total: batchSize,
+          activeWorkers: activeWorkers.filter((w) => !w.settled).length,
+          batchSize: turnToolCalls.length,
+          message: `Turn ${turn}: executing ${turnToolCalls.length} tool call(s) concurrently…`,
+        });
+
+        const barrierRes = await executeToolBarrier(turnToolCalls, opts.executeTool, {
+          toolTimeoutMs,
+          signal: masterController.signal,
+        });
+        toolBarrierMs = barrierRes.toolBarrierMs;
+        totalToolCallsExecuted += barrierRes.totalToolCalls;
+
+        for (const [workerIdx, toolMessages] of barrierRes.resultsByWorker.entries()) {
+          const w = workers[workerIdx];
+          if (!w || w.settled) continue;
+          w.messages.push(...toolMessages);
+          w.toolCallsExecuted += toolMessages.length;
+        }
+
+        const adaptiveRaw =
+          toolBarrierMs > 0
+            ? Math.max(basePinTtlS, Math.ceil((toolBarrierMs / 1000) * 2))
+            : basePinTtlS;
+        currentPinTtlS = clampPinTtlS(adaptiveRaw, modelMeta?.prefixCache?.maxPinTtlS);
+
+        if (barrierRes.aborted) {
+          cancelUnsettled();
+        }
+      } else if (turnToolCalls.length > 0 && masterController.signal.aborted) {
+        cancelUnsettled();
+      }
+
+      turnSummaries.push({
+        turn,
+        waveId: turnFirstWaveId,
+        activeWorkers: activeCount,
+        toolCallsExecuted: turnToolCalls.length,
+        toolBarrierMs,
+        ...(turnBarrier.barrierMs !== undefined ? { barrierMs: turnBarrier.barrierMs } : {}),
+        ...(turnBarrier.stragglerRatio !== undefined
+          ? { stragglerRatio: turnBarrier.stragglerRatio }
+          : {}),
+      });
+    }
+
+    const results: SwarmWaveWorkerResult[] = workers.map((w) => {
+      const tokPerSec =
+        w.completionTokens > 0 && w.durationMs > 0
+          ? Math.round((w.completionTokens / (w.durationMs / 1000)) * 10) / 10
+          : null;
+      return {
+        id: w.id,
+        title: w.title,
+        status: w.settled ? w.status : "cancelled",
+        content: w.content,
+        reasoning: w.reasoning,
+        ...(w.error !== undefined ? { error: w.error } : {}),
+        ttftMs: w.ttftMs,
+        durationMs: w.durationMs,
+        promptTokens: w.promptTokens,
+        cachedTokens: w.cachedTokens,
+        completionTokens: w.completionTokens,
+        tokPerSec,
+        turns: w.turns,
+        toolCallsExecuted: w.toolCallsExecuted,
+        messages: w.messages,
+        ...(w.lastToolCalls !== undefined ? { lastToolCalls: w.lastToolCalls } : {}),
+        ...(w.reportedBatchSize !== undefined ? { reportedBatchSize: w.reportedBatchSize } : {}),
+        ...(w.recommendedBatchSize !== undefined
+          ? { recommendedBatchSize: w.recommendedBatchSize }
+          : {}),
+        ...(w.cacheStatus !== undefined ? { cacheStatus: w.cacheStatus } : {}),
+        ...(w.coalescedWaitMs !== undefined ? { coalescedWaitMs: w.coalescedWaitMs } : {}),
+        ...(w.pinGrantedS !== undefined ? { pinGrantedS: w.pinGrantedS } : {}),
+        ...(w.affinityToken !== undefined ? { affinityToken: w.affinityToken } : {}),
+        ...(w.retries > 0 ? { retries: w.retries } : {}),
+      };
+    });
+
+    const totalDurationMs = Math.max(1, Date.now() - runStartMs);
+    const totalPromptTokens = results.reduce((acc, r) => acc + r.promptTokens, 0);
+    const totalCachedTokens = results.reduce((acc, r) => acc + r.cachedTokens, 0);
+    const totalCompletionTokens = results.reduce((acc, r) => acc + r.completionTokens, 0);
+    const aggTokPerSec =
+      totalCompletionTokens > 0
+        ? Math.round((totalCompletionTokens / (totalDurationMs / 1000)) * 10) / 10
+        : null;
+
+    const barrierValues = turnSummaries
+      .map((s) => s.barrierMs)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0);
+    const stragglerValues = turnSummaries
+      .map((s) => s.stragglerRatio)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+    const barrierMs = barrierValues.length > 0 ? Math.max(...barrierValues) : undefined;
+    const stragglerRatio =
+      stragglerValues.length > 0
+        ? Math.round((stragglerValues.reduce((a, b) => a + b, 0) / stragglerValues.length) * 100) /
+          100
+        : undefined;
+
+    const estimatedInputSavingsUsd =
+      modelMeta?.pricing && totalPromptTokens > 0
+        ? computeUsageCostBreakdown(
+            {
+              promptTokens: totalPromptTokens,
+              cachedTokens: totalCachedTokens,
+              completionTokens: totalCompletionTokens,
+            },
+            modelMeta.pricing,
+          ).inputSavingsUsd
+        : undefined;
+
+    const runResult: SwarmWaveRunResult = {
+      runId,
+      swarmId,
+      model: opts.model,
+      ...(effort ? { effort } : {}),
+      batchSize,
+      cacheKey,
+      barrierMode,
+      ...(activeAffinityToken ? { affinityToken: activeAffinityToken } : {}),
+      wavesExecuted: Math.max(1, globalWaveCount),
+      turnsExecuted: Math.max(1, turnsExecuted),
+      totalToolCallsExecuted,
+      durationMs: totalDurationMs,
+      totalPromptTokens,
+      totalCachedTokens,
+      totalCompletionTokens,
+      aggTokPerSec,
+      ...(barrierMs !== undefined ? { barrierMs } : {}),
+      ...(stragglerRatio !== undefined ? { stragglerRatio } : {}),
+      ...(estimatedInputSavingsUsd !== undefined ? { estimatedInputSavingsUsd } : {}),
+      turnSummaries,
+      results,
+    };
+
+    deps.telemetry.recordSwarmWaveRun(runResult, modelMeta?.pricing, {
+      peakWaveSize: peakWaveSize || batchSize,
+      lastWaveSize: lastWaveSize || batchSize,
+      requestMeta,
+    });
+
+    opts.onProgress?.({
+      phase: "done",
+      turn: turnsExecuted,
+      waveId: `w_${Math.max(1, globalWaveCount)}`,
+      completed: batchSize,
+      total: batchSize,
+      activeWorkers: 0,
+      batchSize: peakWaveSize || batchSize,
+      message: `Finished ${batchSize} worker(s) across ${runResult.turnsExecuted} turn(s) (${totalToolCallsExecuted} tool calls)`,
+    });
+
+    return runResult;
+  } finally {
+    opts.signal?.removeEventListener("abort", onParentAbort);
+    if (deps.config.sendExtensionHeaders && opts.ephemeral !== false) {
+      void deps.completeSwarm(swarmId, {
+        reason: masterController.signal.aborted ? "cancelled" : "completed",
+        cacheKeys: [cacheKey],
+        ...(prefixFingerprint ? { prefixHashes: [prefixFingerprint.prefixHash] } : {}),
+        model: opts.model,
+        sessionId,
+      });
+    }
+  }
+}
