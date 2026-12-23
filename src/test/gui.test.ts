@@ -83,7 +83,12 @@ describe("Desktop GUI plugin (./gui-experimental, Contract 1.22)", () => {
     assert.equal(/<script/i.test(svg), false);
     assert.equal(/foreignObject/i.test(svg), false);
     assert.equal(/<image/i.test(svg), false);
-    assert.equal(/http:\/\//.test(svg.replace("http://www.w3.org/2000/svg", "")), false);
+    const withoutNamespace = svg.split("http://www.w3.org/2000/svg").join("");
+    assert.equal(/http:\/\//.test(withoutNamespace), false);
+    assert.equal(/https:\/\//.test(withoutNamespace), false);
+    assert.equal(/\bhref\s*=/.test(withoutNamespace), false);
+    assert.equal(/\son\w+\s*=/i.test(withoutNamespace), false);
+    assert.match(svg, /<title>Swarm<\/title>/);
   });
 
   it("executes gui/init.js against a Contract 1.22 mock host cleanly", async () => {
@@ -400,7 +405,7 @@ describe("Desktop GUI plugin (./gui-experimental, Contract 1.22)", () => {
       ),
     );
 
-    // Panel renders all 4 separated concurrency/batch metrics + v0.5.0 hierarchical telemetry
+    // Panel renders all 4 separated concurrency/batch metrics + hierarchical telemetry
     const panelTree = panels.get("swarm-inspector").render(viewMock, { sessionId: "ses_1" });
     const panelJson = JSON.stringify(panelTree);
     assert.match(panelJson, /Requested/);

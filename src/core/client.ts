@@ -77,7 +77,7 @@ import type {
 export { parseRetryAfterMs };
 
 const VALID_LOAD_STATES = new Set<ModelLoadState>(["ready", "unloaded", "loading", "error"]);
-const RETRYABLE_HTTP_STATUSES = new Set<number>([429, 502, 503]);
+const RETRYABLE_HTTP_STATUSES = new Set<number>([429, 502, 503, 504]);
 
 function asStringArray(val: unknown): string[] {
   if (!Array.isArray(val)) return [];
@@ -1758,6 +1758,7 @@ export class CheepInfraClient {
               let content = "";
               let reasoning = "";
               let ttftMs: number | null = null;
+              let ttftRecorded = false;
               let promptTokens = 0;
               let cachedTokens = 0;
               let completionTokens = 0;
@@ -2004,8 +2005,11 @@ export class CheepInfraClient {
                     }
                     if (evt.firstToken) {
                       prefixKnownWarm = true;
-                      if (ttftMs === null) {
-                        ttftMs = Math.max(0, Date.now() - workerStart);
+                      if (!ttftRecorded) {
+                        ttftRecorded = true;
+                        if (ttftMs === null) {
+                          ttftMs = Math.max(0, Date.now() - workerStart);
+                        }
                         tracker.ttftMs = ttftMs;
                         this.researchTelemetry?.recordRequestTtft({
                           agentId: task.id,

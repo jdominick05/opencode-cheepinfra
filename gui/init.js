@@ -104,6 +104,18 @@ function formatUsd(amount) {
  */
 function formatElapsed(ms) {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "0.0s";
+  const totalSeconds = Math.floor(ms / 1000);
+  if (totalSeconds >= 3600) {
+    const h = Math.floor(totalSeconds / 3600);
+    const m = Math.floor((totalSeconds % 3600) / 60);
+    const s = totalSeconds % 60;
+    return h + ":" + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+  }
+  if (totalSeconds >= 60) {
+    const m = Math.floor(totalSeconds / 60);
+    const s = totalSeconds % 60;
+    return m + ":" + String(s).padStart(2, "0");
+  }
   return (ms / 1000).toFixed(1) + "s";
 }
 
@@ -157,7 +169,9 @@ function describeWorkerActivity(worker) {
   }
   if (worker.state === "warming") return "warming…";
   if (worker.state === "done") return "done " + formatElapsed(worker.elapsedMs);
-  if (worker.state === "error") return "error";
+  if (worker.state === "error") {
+    return worker.error ? "error: " + String(worker.error).slice(0, 60) : "error";
+  }
   if (worker.state === "cancelled") return "cancelled";
   return "queued";
 }
@@ -225,7 +239,7 @@ function readOccupancyLabel(telemetry) {
 function readRequestedLabel(telemetry) {
   const req = telemetry && telemetry.requestedConcurrency;
   const peak = req ? asOptionalNumber(req.peak) : null;
-  return peak !== null && peak > 0 ? String(Math.floor(peak)) : "0";
+  return peak !== null && peak > 0 ? String(Math.floor(peak)) : "unreported";
 }
 
 /**
@@ -235,7 +249,7 @@ function readRequestedLabel(telemetry) {
 function readSimultaneousLabel(telemetry) {
   const act = telemetry && telemetry.actualSimultaneousExecution;
   const peak = act ? asOptionalNumber(act.peak) : null;
-  return peak !== null && peak > 0 ? String(Math.floor(peak)) : "0";
+  return peak !== null && peak > 0 ? String(Math.floor(peak)) : "unreported";
 }
 
 /**
@@ -254,11 +268,12 @@ function readTreatmentLabel(telemetry) {
  */
 function readBudgetLabel(telemetry) {
   const budget = telemetry && telemetry.globalBudget;
-  if (!budget) return "0/8 (reclaimed 0)";
-  const active = asOptionalNumber(budget.currentActive) || 0;
-  const max = asOptionalNumber(budget.maxActiveSequences) || 8;
-  const reclaimed = asOptionalNumber(budget.slotReclamations) || 0;
-  const peak = asOptionalNumber(budget.peakActive) || 0;
+  if (!budget) return "unreported";
+  const active = asOptionalNumber(budget.currentActive) ?? 0;
+  const max = asOptionalNumber(budget.maxActiveSequences);
+  const reclaimed = asOptionalNumber(budget.slotReclamations) ?? 0;
+  const peak = asOptionalNumber(budget.peakActive) ?? 0;
+  if (max === null) return "unreported";
   return (
     String(Math.floor(active)) +
     "/" +
@@ -425,10 +440,10 @@ module.exports = plugin.defineWindow((ctx) => {
     if (list.length === 0) return null;
     if (sessionId) {
       for (let i = 0; i < list.length; i += 1) {
-        const swarm = list[i];
-        if (!swarm.sessionId || swarm.sessionId === sessionId) {
-          return swarm;
-        }
+        if (list[i].sessionId === sessionId) return list[i];
+      }
+      for (let i = 0; i < list.length; i += 1) {
+        if (!list[i].sessionId) return list[i];
       }
       return null;
     }
@@ -465,10 +480,10 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     if (routedId) {
       for (let i = 0; i < state.recentSwarms.length; i += 1) {
-        const rec = state.recentSwarms[i];
-        if (!rec.sessionId || rec.sessionId === routedId) {
-          return { swarm: rec, others };
-        }
+        if (state.recentSwarms[i].sessionId === routedId) return { swarm: state.recentSwarms[i], others };
+      }
+      for (let i = 0; i < state.recentSwarms.length; i += 1) {
+        if (!state.recentSwarms[i].sessionId) return { swarm: state.recentSwarms[i], others };
       }
       return { swarm: null, others };
     }
@@ -527,7 +542,7 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire();
 
     if (snapshot) {
-      const tps = formatTps(snapshot.liveAggTokPerSec, false);
+      const tps = formatTps(snapshot.liveAggTokPerSec, snapshot.isEstimatedTokPerSec);
       const cacheStr = String(Math.round(snapshot.cacheHitPct || 0)) + "% cached";
       const savingsPart =
         typeof snapshot.estimatedInputSavingsUsd === "number" &&
@@ -535,8 +550,12 @@ module.exports = plugin.defineWindow((ctx) => {
           ? " · saved " + formatUsd(snapshot.estimatedInputSavingsUsd)
           : "";
       const summary = tps + " · " + cacheStr + savingsPart;
+      const hasBadWorkers = (snapshot.workers || []).some(
+        (w) => w.state === "error" || w.state === "cancelled",
+      );
+      const partial = snapshot.completed < snapshot.total || hasBadWorkers;
       Toast.Success(
-        "Swarm finished (" + String(snapshot.completed) + "/" + String(snapshot.total) + ")",
+        "Swarm finished (" + String(snapshot.completed) + "/" + String(snapshot.total) + ")" + (partial ? " (partial)" : ""),
         summary,
       );
     }
@@ -733,6 +752,11 @@ module.exports = plugin.defineWindow((ctx) => {
             }),
           );
         }
+        if (workers.length === 0) {
+          workerNodes.push(
+            ui.text("Waiting for workers…", { size: 11, color: "text-weak" }),
+          );
+        }
 
         return ui.col(
           {
@@ -830,7 +854,10 @@ module.exports = plugin.defineWindow((ctx) => {
           ui.row({ key: "pm-" + m.id, w: "full", justify: "between", align: "center", py: 2 }, [
             ui.text(m.displayName || m.id, { size: 12, color: "text-base", truncate: true, maxW: 170 }),
             ui.badge({
-              text: "B=" + String(m.maxParallelAgents),
+              text:
+                typeof m.maxParallelAgents === "number" && m.maxParallelAgents > 0
+                  ? "B=" + String(Math.floor(m.maxParallelAgents))
+                  : "—",
               variant: m.status === "ready" ? "subtle" : "neutral",
               mono: true,
             }),
@@ -845,7 +872,7 @@ module.exports = plugin.defineWindow((ctx) => {
             ]),
             ui.badge({
               text: String(cachePct) + "% cache · " + saved,
-              variant: "success",
+              variant: cachePct > 0 ? "success" : "neutral",
               mono: true,
             }),
           ]),
@@ -914,7 +941,14 @@ module.exports = plugin.defineWindow((ctx) => {
             ]),
             ui.badge({
               text: swarm ? (swarm.phase === "done" ? "completed" : swarm.phase) : "idle",
-              variant: swarm && swarm.phase !== "done" ? "accent" : "neutral",
+              variant:
+                swarm && (swarm.phase === "error" || swarm.phase === "cancelled")
+                  ? "danger"
+                  : swarm && swarm.phase === "done"
+                    ? "success"
+                    : swarm
+                      ? "accent"
+                      : "neutral",
             }),
           ]),
         ];
@@ -957,7 +991,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 ]),
                 ui.row({ w: "full", justify: "between", align: "center", gap: 8 }, [
                   ui.text(
-                    w.activeTool ? "tool: " + w.activeTool : describeWorkerActivity(w),
+                    w.state === "tool" && w.activeTool
+                      ? "tool: " + w.activeTool
+                      : describeWorkerActivity(w),
                     { size: 11, color: "text-weak", truncate: true },
                   ),
                   ui.text(
@@ -982,7 +1018,14 @@ module.exports = plugin.defineWindow((ctx) => {
                 "Workers (" + String(swarm.completed) + "/" + String(swarm.total) + ")",
                 { size: 12, weight: "semibold", color: "text-strong" },
               ),
-              ...workerCards,
+              ...(workerCards.length > 0
+                ? workerCards
+                : [
+                    ui.text("No worker reports yet.", {
+                      size: 11,
+                      color: "text-weak",
+                    }),
+                  ]),
             ]),
           );
         } else {
@@ -1127,11 +1170,12 @@ module.exports = plugin.defineWindow((ctx) => {
               ui.col({ gap: 1, shrink: true }, [
                 ui.text(m.displayName || m.id, { size: 12, color: "text-strong", truncate: true }),
                 ui.text(
-                  "max B=" +
-                    String(m.maxParallelAgents) +
-                    " · buckets [" +
-                    (m.optimalBatchSizes || []).join(", ") +
-                    "]",
+                  (typeof m.maxParallelAgents === "number" && m.maxParallelAgents > 0
+                    ? "max B=" + String(Math.floor(m.maxParallelAgents))
+                    : "max B=—") +
+                    (Array.isArray(m.optimalBatchSizes) && m.optimalBatchSizes.length > 0
+                      ? " · buckets [" + m.optimalBatchSizes.join(", ") + "]"
+                      : ""),
                   { size: 11, color: "text-weaker", mono: true },
                 ),
               ]),
