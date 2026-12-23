@@ -4,6 +4,8 @@ import type { ConcurrencyBudgetSnapshot } from "./concurrency-budget.js";
 import type { ExperimentRunState, ResearchExperimentConfig } from "./experiment.js";
 import type { GeneralizedPrefixCeiling } from "./hierarchy.js";
 
+import type { WorkerRoleId } from "./worker-roles.js";
+
 export type TopologyTreatment = "single_agent" | "flat_swarm" | "hierarchical_delegation";
 
 export interface SwarmEscalation {
@@ -219,6 +221,8 @@ export interface SwarmTaskInput {
   id?: string;
   title: string;
   prompt: string;
+  roleType?: WorkerRoleId;
+  allowedWriteFiles?: readonly string[];
 }
 
 export interface SwarmTaskResult {

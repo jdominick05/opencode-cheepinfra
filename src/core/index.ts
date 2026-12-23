@@ -12,6 +12,7 @@ export * from "./hierarchy.js";
 export * from "./prompts.js";
 export { linkAbortSignals } from "./retry.js";
 export * from "./workspace-isolation.js";
+export * from "./worker-roles.js";
 export * from "./research-telemetry.js";
 export * from "./scheduler.js";
 export * from "./client.js";
