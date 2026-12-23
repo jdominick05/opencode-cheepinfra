@@ -26,6 +26,7 @@ import {
   createLiveAutoBatchTracker,
   createLiveWorkerTrackers,
   resetLiveWorkerForRetry,
+  transitionLiveWorker,
 } from "./live-snapshot.js";
 import {
   buildSwarmRequestHeaders,
@@ -770,8 +771,7 @@ export async function runMultiTurnSwarmWaves(
         w.status = "cancelled";
         w.error = w.error ?? "Aborted";
         const tr = trackers[w.originalIndex];
-        if (tr) {
-          tr.state = "cancelled";
+        if (tr && transitionLiveWorker(tr, "cancelled")) {
           tr.error = w.error;
           tr.activeTool = undefined;
           tr.finishedAtMs = Date.now();
@@ -843,6 +843,7 @@ export async function runMultiTurnSwarmWaves(
       runId,
       swarmId,
       sessionId: opts.sessionId,
+      rootSessionId: opts.rootSessionId,
       model: opts.model,
       mode: "waves",
       executionPath: "runSwarmWaves",
@@ -1238,12 +1239,15 @@ export async function runMultiTurnSwarmWaves(
                   ...(useSeed ? { seed: configuredSeed } : {}),
                   ...(effort ? { reasoningEffort: effort } : { reasoningEffort: null }),
                 });
-                tracker.state = "warming";
-                tracker.activeTool = undefined;
-                tracker.turn = turn;
-                tracker.startedAtMs = workerStart;
-                tracker.streamedChars = 0;
-                tracker.currentTurnExactTokens = undefined;
+                if (transitionLiveWorker(tracker, "warming")) {
+                  tracker.activeTool = undefined;
+                  tracker.turn = turn;
+                  tracker.startedAtMs = workerStart;
+                  tracker.streamingStartedAtMs = undefined;
+                  tracker.streamedChars = 0;
+                  tracker.currentTurnExactTokens = undefined;
+                  tracker.turnMaxEffectiveTokens = undefined;
+                }
                 emitWaveProgress(
                   "wave",
                   turn,
@@ -1406,10 +1410,11 @@ export async function runMultiTurnSwarmWaves(
                     }
                     if (evt.firstToken) {
                       prefixKnownWarm = true;
+                      const firstTokenNow = Date.now();
                       if (!ttftRecorded) {
                         ttftRecorded = true;
                         if (ttftMs === null) {
-                          ttftMs = Math.max(0, Date.now() - workerStart);
+                          ttftMs = Math.max(0, firstTokenNow - workerStart);
                         }
                         tracker.ttftMs = ttftMs;
                         deps.researchTelemetry?.recordRequestTtft({
@@ -1421,8 +1426,10 @@ export async function runMultiTurnSwarmWaves(
                           responseId,
                         });
                       }
-                      if (tracker.state !== "streaming") {
-                        tracker.state = "streaming";
+                      if (tracker.streamingStartedAtMs === undefined) {
+                        tracker.streamingStartedAtMs = firstTokenNow;
+                      }
+                      if (tracker.state !== "streaming" && transitionLiveWorker(tracker, "streaming")) {
                         deps.researchTelemetry?.setAgentState(worker.id, "streaming");
                         emitWaveProgress(
                           "wave",
@@ -1439,19 +1446,31 @@ export async function runMultiTurnSwarmWaves(
                     }
                     if (evt.reasoningDelta) {
                       reasoning += evt.reasoningDelta;
+                      if (tracker.streamingStartedAtMs === undefined) {
+                        tracker.streamingStartedAtMs = Date.now();
+                      }
                       tracker.streamedChars += evt.reasoningDelta.length;
                     }
                     if (evt.contentDelta) {
                       content += evt.contentDelta;
+                      if (tracker.streamingStartedAtMs === undefined) {
+                        tracker.streamingStartedAtMs = Date.now();
+                      }
                       tracker.streamedChars += evt.contentDelta.length;
                     }
                     if (evt.toolCallDeltas && evt.toolCallDeltas.length > 0) {
                       toolAcc.addDeltas(evt.toolCallDeltas);
                       for (const tcDelta of evt.toolCallDeltas) {
                         if (tcDelta.function?.name) {
+                          if (tracker.streamingStartedAtMs === undefined) {
+                            tracker.streamingStartedAtMs = Date.now();
+                          }
                           tracker.streamedChars += tcDelta.function.name.length;
                         }
                         if (tcDelta.function?.arguments) {
+                          if (tracker.streamingStartedAtMs === undefined) {
+                            tracker.streamingStartedAtMs = Date.now();
+                          }
                           tracker.streamedChars += tcDelta.function.arguments.length;
                         }
                       }
@@ -1733,7 +1752,10 @@ export async function runMultiTurnSwarmWaves(
           if (tr) {
             tr.priorExactTokens = w.completionTokens;
             tr.currentTurnExactTokens = undefined;
+            tr.turnMaxEffectiveTokens = undefined;
             tr.streamedChars = 0;
+            tr.streamingStartedAtMs = undefined;
+            tr.startedAtMs = undefined;
             tr.promptTokens = w.promptTokens;
             tr.cachedTokens = w.cachedTokens;
             tr.durationMs = w.durationMs;
@@ -1831,8 +1853,7 @@ export async function runMultiTurnSwarmWaves(
             deps.researchTelemetry?.setAgentState(w.id, outcome.cancelled ? "cancelled" : "error", {
               detail: outcome.error,
             });
-            if (tr) {
-              tr.state = outcome.cancelled ? "cancelled" : "error";
+            if (tr && transitionLiveWorker(tr, outcome.cancelled ? "cancelled" : "error")) {
               tr.error = outcome.error;
               tr.activeTool = undefined;
               tr.finishedAtMs = Date.now();
@@ -1857,13 +1878,15 @@ export async function runMultiTurnSwarmWaves(
             if (turn === maxTurns) {
               w.status = "max_turns";
               w.settled = true;
-              if (tr) {
-                tr.state = "done";
+              if (tr && transitionLiveWorker(tr, "done")) {
                 tr.activeTool = undefined;
                 tr.finishedAtMs = Date.now();
               }
               appendUnansweredToolStubs(w.messages, `Reached maxTurns (${maxTurns})`);
             } else {
+              if (tr) {
+                transitionLiveWorker(tr, "queued");
+              }
               for (const tc of outcome.toolCalls) {
                 turnToolCalls.push({
                   workerIndex: w.originalIndex,
@@ -1884,8 +1907,7 @@ export async function runMultiTurnSwarmWaves(
             w.status = "ok";
             w.settled = true;
             deps.researchTelemetry?.setAgentState(w.id, "done");
-            if (tr) {
-              tr.state = "done";
+            if (tr && transitionLiveWorker(tr, "done")) {
               tr.activeTool = undefined;
               tr.finishedAtMs = Date.now();
             }
@@ -1985,7 +2007,13 @@ export async function runMultiTurnSwarmWaves(
           }
 
           const requeued = toRetry.map((item) => {
-            resetLiveWorkerForRetry(trackers[item.entry.worker.originalIndex]);
+            const w = item.entry.worker;
+            resetLiveWorkerForRetry(trackers[w.originalIndex], {
+              durationMs: w.durationMs,
+              promptTokens: w.promptTokens,
+              cachedTokens: w.cachedTokens,
+              priorExactTokens: w.completionTokens,
+            });
             return {
               ...item.entry,
               attempts: item.isSeedStripRetry ? item.entry.attempts : item.entry.attempts + 1,
@@ -2042,8 +2070,9 @@ export async function runMultiTurnSwarmWaves(
             const tr = trackers[entry.workerIndex];
             if (!tr) return;
             activeToolCounts.set(entry.workerIndex, (activeToolCounts.get(entry.workerIndex) ?? 0) + 1);
-            tr.state = "tool";
-            tr.activeTool = entry.toolCall.function.name;
+            if (transitionLiveWorker(tr, "tool")) {
+              tr.activeTool = entry.toolCall.function.name;
+            }
             emitWaveProgress(
               "tools",
               turn,
@@ -2066,7 +2095,7 @@ export async function runMultiTurnSwarmWaves(
             if (remaining === 0) {
               tr.activeTool = undefined;
               if (!workers[entry.workerIndex]?.settled) {
-                tr.state = "queued";
+                transitionLiveWorker(tr, "queued");
                 deps.researchTelemetry?.setAgentState(entry.workerId, "queued");
               }
             }

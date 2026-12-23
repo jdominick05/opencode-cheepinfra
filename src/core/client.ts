@@ -31,6 +31,7 @@ import {
   createLiveAutoBatchTracker,
   createLiveWorkerTrackers,
   resetLiveWorkerForRetry,
+  transitionLiveWorker,
 } from "./live-snapshot.js";
 import {
   SWARM_PROTOCOL_VERSION,
@@ -1461,6 +1462,7 @@ export class CheepInfraClient {
         runId,
         swarmId,
         sessionId: opts.sessionId,
+        rootSessionId: opts.rootSessionId,
         model: opts.model,
         mode: "single_shot",
         executionPath: "runParallelSwarm",
@@ -1519,8 +1521,7 @@ export class CheepInfraClient {
       for (const pending of queue.splice(0)) {
         completedCount += 1;
         const tr = trackers[pending.originalIndex];
-        if (tr) {
-          tr.state = "cancelled";
+        if (tr && transitionLiveWorker(tr, "cancelled")) {
           tr.error = "Aborted";
           tr.finishedAtMs = Date.now();
         }
@@ -1690,9 +1691,10 @@ export class CheepInfraClient {
                 await leaderReady;
                 if (masterController.signal.aborted) {
                   completedCount += 1;
-                  tracker.state = "cancelled";
-                  tracker.error = "Aborted";
-                  tracker.finishedAtMs = Date.now();
+                  if (transitionLiveWorker(tracker, "cancelled")) {
+                    tracker.error = "Aborted";
+                    tracker.finishedAtMs = Date.now();
+                  }
                   emitLiveProgress(
                     "swarm",
                     wave.length,
@@ -1853,10 +1855,13 @@ export class CheepInfraClient {
                   ...(useSeed ? { seed: configuredSeed } : {}),
                   ...(effort ? { reasoningEffort: effort } : { reasoningEffort: null }),
                 });
-                tracker.state = "warming";
-                tracker.startedAtMs = workerStart;
-                tracker.streamedChars = 0;
-                tracker.currentTurnExactTokens = undefined;
+                if (transitionLiveWorker(tracker, "warming")) {
+                  tracker.startedAtMs = workerStart;
+                  tracker.streamingStartedAtMs = undefined;
+                  tracker.streamedChars = 0;
+                  tracker.currentTurnExactTokens = undefined;
+                  tracker.turnMaxEffectiveTokens = undefined;
+                }
                 emitLiveProgress("swarm", wave.length, `Warming ${task.title}…`);
 
                 const resp = await this.fetchImpl(`${this.config.baseUrl}/chat/completions`, {
@@ -2005,10 +2010,11 @@ export class CheepInfraClient {
                     }
                     if (evt.firstToken) {
                       prefixKnownWarm = true;
+                      const firstTokenNow = Date.now();
                       if (!ttftRecorded) {
                         ttftRecorded = true;
                         if (ttftMs === null) {
-                          ttftMs = Math.max(0, Date.now() - workerStart);
+                          ttftMs = Math.max(0, firstTokenNow - workerStart);
                         }
                         tracker.ttftMs = ttftMs;
                         this.researchTelemetry?.recordRequestTtft({
@@ -2020,8 +2026,10 @@ export class CheepInfraClient {
                           responseId,
                         });
                       }
-                      if (tracker.state !== "streaming") {
-                        tracker.state = "streaming";
+                      if (tracker.streamingStartedAtMs === undefined) {
+                        tracker.streamingStartedAtMs = firstTokenNow;
+                      }
+                      if (tracker.state !== "streaming" && transitionLiveWorker(tracker, "streaming")) {
                         this.researchTelemetry?.setAgentState(task.id, "streaming");
                         emitLiveProgress("swarm", wave.length, `Streaming ${task.title}…`);
                       }
@@ -2031,10 +2039,16 @@ export class CheepInfraClient {
                     }
                     if (evt.reasoningDelta) {
                       reasoning += evt.reasoningDelta;
+                      if (tracker.streamingStartedAtMs === undefined) {
+                        tracker.streamingStartedAtMs = Date.now();
+                      }
                       tracker.streamedChars += evt.reasoningDelta.length;
                     }
                     if (evt.contentDelta) {
                       content += evt.contentDelta;
+                      if (tracker.streamingStartedAtMs === undefined) {
+                        tracker.streamingStartedAtMs = Date.now();
+                      }
                       tracker.streamedChars += evt.contentDelta.length;
                     }
                     if (evt.usage) {
@@ -2142,13 +2156,14 @@ export class CheepInfraClient {
                     ? Math.round((completionTokens / (durationMs / 1000)) * 10) / 10
                     : null;
                 completedCount += 1;
-                tracker.state = "done";
-                tracker.finishedAtMs = Date.now();
-                tracker.durationMs = durationMs;
-                tracker.ttftMs = ttftMs;
-                tracker.promptTokens = promptTokens;
-                tracker.cachedTokens = cachedTokens;
-                tracker.currentTurnExactTokens = completionTokens;
+                if (transitionLiveWorker(tracker, "done")) {
+                  tracker.finishedAtMs = Date.now();
+                  tracker.durationMs = durationMs;
+                  tracker.ttftMs = ttftMs;
+                  tracker.promptTokens = promptTokens;
+                  tracker.cachedTokens = cachedTokens;
+                  tracker.currentTurnExactTokens = completionTokens;
+                }
                 this.researchTelemetry?.recordRequestOutcome({
                   agentId: task.id,
                   role: opts.role ?? "worker",
@@ -2225,14 +2240,16 @@ export class CheepInfraClient {
                 leaseReleaseReason = cancelled ? "abort" : "error";
                 const finalBackendRequestId = backendRequestId ?? responseId;
                 completedCount += 1;
-                tracker.state = cancelled ? "cancelled" : "error";
-                tracker.error = err instanceof Error ? err.message : String(err);
-                tracker.finishedAtMs = Date.now();
-                tracker.durationMs = durationMs;
-                tracker.ttftMs = ttftMs;
-                tracker.promptTokens = promptTokens;
-                tracker.cachedTokens = cachedTokens;
-                tracker.currentTurnExactTokens = completionTokens;
+                const errMsg = err instanceof Error ? err.message : String(err);
+                if (transitionLiveWorker(tracker, cancelled ? "cancelled" : "error")) {
+                  tracker.error = errMsg;
+                  tracker.finishedAtMs = Date.now();
+                  tracker.durationMs = durationMs;
+                  tracker.ttftMs = ttftMs;
+                  tracker.promptTokens = promptTokens;
+                  tracker.cachedTokens = cachedTokens;
+                  tracker.currentTurnExactTokens = completionTokens;
+                }
                 this.researchTelemetry?.recordRequestOutcome({
                   agentId: task.id,
                   role: opts.role ?? "worker",
@@ -2254,10 +2271,10 @@ export class CheepInfraClient {
                   acceleratorWideOccupancy,
                   fanoutBudget,
                   ...(effort ? { reasoningEffort: effort } : { reasoningEffort: null }),
-                  error: tracker.error,
+                  error: errMsg,
                 });
                 this.researchTelemetry?.setAgentState(task.id, cancelled ? "cancelled" : "error", {
-                  detail: tracker.error,
+                  detail: errMsg,
                 });
                 emitLiveProgress(
                   "swarm",
