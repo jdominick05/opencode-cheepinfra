@@ -192,9 +192,27 @@ export const WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "remove_file",
 ]);
 
-const TEST_TOOL_NAMES = new Set(["run_tests", "test"]);
+const TEST_TOOL_NAMES = new Set([
+  "run_tests",
+  "test",
+  "pytest",
+  "jest",
+  "vitest",
+  "cargo_test",
+  "go_test",
+  "npm_test",
+]);
 
-const SHELL_BYPASS_TOOL_NAMES = new Set(["bash", "shell", "exec", "sh", "terminal"]);
+const SHELL_BYPASS_TOOL_NAMES = new Set([
+  "bash",
+  "shell",
+  "exec",
+  "sh",
+  "terminal",
+  "run_command",
+  "run_shell",
+  "command",
+]);
 
 export const RESEARCH_GATHER_ROLE_IDS: readonly ResearchGatherRoleId[] = Object.freeze([
   "source_discovery",
@@ -276,6 +294,116 @@ export function normalizeScopedRelPath(raw: string): string {
 }
 
 /**
+ * Synthesizes a strict fail-closed read-only policy for workers with no
+ * explicit role or ownership declaration.
+ */
+export function buildDefaultReadOnlyPolicy(
+  workerId: string,
+  roleId: AnyWorkerRoleId = "research_read_only",
+): WorkerOwnershipPolicy {
+  return {
+    workerId,
+    roleId,
+    category: "research",
+    permissionMode: "read_only",
+    canWrite: false,
+    canRunTests: false,
+    allowedWriteFiles: [],
+  };
+}
+
+/**
+ * Constructs fail-closed `WorkerOwnershipPolicy` entries for a task list
+ * using each task's `roleType` and `allowedWriteFiles`. Any worker without
+ * explicit write ownership receives a strict read-only policy when
+ * `readOnlyByDefault` is true (default).
+ */
+export function buildWorkerPoliciesFromTasks(
+  tasks: readonly SwarmTaskInput[],
+  opts?: { defaultRoleType?: AnyWorkerRoleId; readOnlyByDefault?: boolean },
+): Map<string, WorkerOwnershipPolicy> {
+  const policies = new Map<string, WorkerOwnershipPolicy>();
+  const readOnlyByDefault = opts?.readOnlyByDefault !== false;
+  const fallbackRole: AnyWorkerRoleId = opts?.defaultRoleType ?? "research_read_only";
+
+  for (let i = 0; i < tasks.length; i += 1) {
+    const task = tasks[i];
+    const workerId = (task.id ?? "").trim() || `t${i + 1}`;
+    const sortedFiles = [
+      ...new Set((task.allowedWriteFiles ?? []).map(normalizeScopedRelPath).filter(Boolean)),
+    ].sort();
+    const roleId: AnyWorkerRoleId = task.roleType ?? fallbackRole;
+
+    if (typeof roleId === "string" && roleId in WORKER_ROLE_BY_ID) {
+      const def = WORKER_ROLE_BY_ID[roleId as WorkerRoleId];
+      const canWrite = def.defaultCanWrite && sortedFiles.length > 0;
+      const permissionMode: WorkerPermissionMode = canWrite
+        ? def.permissionMode
+        : def.canRunTests
+          ? "read_and_test"
+          : "read_only";
+      policies.set(workerId, {
+        workerId,
+        roleId,
+        category: def.category,
+        permissionMode,
+        canWrite,
+        canRunTests: def.canRunTests,
+        allowedWriteFiles: canWrite ? sortedFiles : [],
+      });
+      continue;
+    }
+
+    if (typeof roleId === "string" && roleId in RESEARCH_GATHER_ROLE_BY_ID) {
+      const def = RESEARCH_GATHER_ROLE_BY_ID[roleId as ResearchGatherRoleId];
+      policies.set(workerId, {
+        workerId,
+        roleId,
+        category: def.category,
+        permissionMode: def.canRunTests ? "read_and_test" : "read_only",
+        canWrite: false,
+        canRunTests: def.canRunTests,
+        allowedWriteFiles: [],
+      });
+      continue;
+    }
+
+    if (sortedFiles.length > 0) {
+      const isTestRole = typeof task.roleType === "string" && /^test/i.test(task.roleType);
+      policies.set(workerId, {
+        workerId,
+        roleId,
+        category: isTestRole ? "testing" : "implementation",
+        permissionMode: isTestRole ? "scoped_test" : "scoped_source",
+        canWrite: true,
+        canRunTests: true,
+        allowedWriteFiles: sortedFiles,
+      });
+      continue;
+    }
+
+    if (roleId === "verifier" || roleId === "verifier_reviewer" || roleId === "test_investigator") {
+      policies.set(workerId, {
+        workerId,
+        roleId,
+        category: roleId === "test_investigator" ? "testing" : "verification",
+        permissionMode: "read_and_test",
+        canWrite: false,
+        canRunTests: true,
+        allowedWriteFiles: [],
+      });
+      continue;
+    }
+
+    if (readOnlyByDefault) {
+      policies.set(workerId, buildDefaultReadOnlyPolicy(workerId, roleId));
+    }
+  }
+
+  return policies;
+}
+
+/**
  * Validates a set of worker ownership policies:
  * 1. Verifies zero overlapping `allowedWriteFiles` across writable workers.
  * 2. When `singleImplementerOnly` is active (default: `true` unless
@@ -351,11 +479,11 @@ export function checkWorkerToolPermission(
     };
   }
 
-  if (SHELL_BYPASS_TOOL_NAMES.has(tool) && policy.canWrite === false && !policy.canRunTests) {
+  if (SHELL_BYPASS_TOOL_NAMES.has(tool) && policy.canWrite === false) {
     return {
       allowed: false,
       code: "read_only",
-      reason: `Shell tool "${tool}" is disabled for read-only worker "${policy.workerId}" (role "${policy.roleId}", ${policy.permissionMode}) to prevent workspace mutation bypass.`,
+      reason: `Shell tool "${tool}" is disabled for non-writable worker "${policy.workerId}" (role "${policy.roleId}", ${policy.permissionMode}) to prevent workspace mutation bypass.`,
     };
   }
 

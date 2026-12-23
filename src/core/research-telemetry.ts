@@ -449,7 +449,7 @@ export class ResearchTelemetryRecorder {
     configSnapshot?: ExperimentConfigSnapshot;
     budgetSnapshotProvider?: () => ConcurrencyBudgetSnapshot;
   }) {
-    this.pluginVersion = opts?.pluginVersion ?? "0.6.1";
+    this.pluginVersion = opts?.pluginVersion ?? "0.6.2";
     this.configSnapshot = opts?.configSnapshot ?? null;
     this.experimentId = opts?.experimentId ?? opts?.configSnapshot?.experimentId ?? "exp_default";
     this.budgetSnapshotProvider = opts?.budgetSnapshotProvider;

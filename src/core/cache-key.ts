@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { SwarmTaskInput } from "./types.js";
+import { computePrefixFingerprint, type PrefixFingerprint } from "./protocol.js";
+import type { ChatMessage, ChatToolDefinition, SwarmTaskInput } from "./types.js";
 
 export function computePrefixCacheKey(
   projectId: string,
@@ -15,6 +16,33 @@ export function computePrefixCacheKey(
     hash.update(sharedPrefix);
   }
   return `ci_pfx_${hash.digest("hex").slice(0, 16)}`;
+}
+
+/**
+ * Shared canonical prefix fingerprint computed over an exact ordered message
+ * list plus optional canonicalized tool definitions. Used by both
+ * `IncrementalPrefillQueue` (`/v1/prefix/warm`) and `runSwarmWaves` /
+ * `runParallelSwarm` so `x-cheepinfra-prefix-hash` and
+ * `x-cheepinfra-prefix-bytes` match exactly between warm and main requests.
+ */
+export function computeCanonicalMessagesPrefixFingerprint(
+  messages: readonly ChatMessage[],
+  tools?: readonly ChatToolDefinition[],
+): PrefixFingerprint {
+  const parts: string[] = [];
+  for (const msg of messages) {
+    const content =
+      typeof msg.content === "string"
+        ? msg.content
+        : msg.content === null || msg.content === undefined
+          ? ""
+          : JSON.stringify(msg.content);
+    parts.push(`${msg.role}:${content}`);
+  }
+  if (tools && tools.length > 0) {
+    parts.push(`tools:${JSON.stringify(tools)}`);
+  }
+  return computePrefixFingerprint(parts.join("\n\0\n"));
 }
 
 /**

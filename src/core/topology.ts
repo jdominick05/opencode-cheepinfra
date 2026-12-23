@@ -404,9 +404,9 @@ export class SwarmTopologyTracker {
     const reqId = requestId.trim();
     if (!id || !reqId) return;
     const rootSessionId = this.resolveRootSessionId(id);
-    const rootMap = this.inflightByRoot.get(rootSessionId);
+    const rootMap = this.pruneInflight(rootSessionId, nowMs);
     const entry = rootMap?.get(reqId);
-    if (!entry) return;
+    if (!entry || entry.sessionId !== id) return;
     const ttl = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_INFLIGHT_TTL_MS;
     entry.expiresAtMs = nowMs + ttl;
   }
@@ -425,6 +425,8 @@ export class SwarmTopologyTracker {
     if (!targetId) return;
 
     if (rootMap) {
+      const entry = rootMap.get(targetId);
+      if (entry && entry.sessionId !== id) return;
       rootMap.delete(targetId);
       if (rootMap.size === 0) {
         this.inflightByRoot.delete(rootSessionId);
@@ -480,8 +482,12 @@ export class SwarmTopologyTracker {
     const rootSessionId = id ? this.resolveRootSessionId(id) : id;
     const usedTasks = this.roots.get(rootSessionId)?.totalDelegatedTasks ?? 0;
     const req = Math.max(0, Math.floor(Number.isFinite(requestedTasks) ? requestedTasks : 0));
-    const maxHierarchyDepth = Math.max(1, Math.floor(limits.maxHierarchyDepth));
-    const maxHierarchyTasks = Math.max(1, Math.floor(limits.maxHierarchyTasks));
+    const maxHierarchyDepth = Number.isFinite(limits.maxHierarchyDepth)
+      ? Math.max(1, Math.floor(limits.maxHierarchyDepth))
+      : 1;
+    const maxHierarchyTasks = Number.isFinite(limits.maxHierarchyTasks)
+      ? Math.max(1, Math.floor(limits.maxHierarchyTasks))
+      : 1;
 
     if (spawnDepth > maxHierarchyDepth) {
       return {

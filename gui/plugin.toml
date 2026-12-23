@@ -1,8 +1,8 @@
 id = "cheepinfra"
 name = "cheepinfra"
-version = "0.6.1"
+version = "0.6.2"
 contract = "1.22"
-description = "Live parallel Swarming banner, worker strip, Swarm Inspector panel, model badges, cache savings chip, and experimental Auto-Batch toggle for cheepinfra."
+description = "Live parallel swarm telemetry, prefix cache savings, and auto-batch controls for cheepinfra."
 entry = "init.js"
 capabilities = ["server-rpc"]
 license = "MIT"

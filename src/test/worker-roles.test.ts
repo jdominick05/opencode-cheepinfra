@@ -350,6 +350,7 @@ describe("8 distinct worker types (B=8 full-bucket role architecture)", () => {
           reasoningEffort: "medium",
           strictReasoningEffort: true,
           toolPermissions: "edit_isolated",
+          allowMultiImplementer: true,
         }),
         model: "m8",
         sharedContext: "SHARED_B8_PREFIX",

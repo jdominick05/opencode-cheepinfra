@@ -16,6 +16,7 @@ import {
   buildSubagentSystemPrompt,
   buildSwarmRequestHeaders,
   buildSwarmSystemGuidance,
+  buildWorkerPoliciesFromTasks,
   canonicalizeToolMap,
   computeHierarchicalCacheKey,
   computeIsolatedCacheKey,
@@ -51,6 +52,7 @@ import {
   type WorkerWorkspace,
   type WorkspaceIntegrationReport,
 } from "./core/index.js";
+import { escapeMdCell, formatBlockquote, formatPricePer1M } from "./core/telemetry.js";
 import { cheepinfraRpc } from "./rpc.js";
 
 const SWARM_GUIDANCE_META_KEY = "cheepinfra-swarm-guidance";
@@ -251,9 +253,9 @@ function buildProviderInfo(config: CheepInfraPluginConfig): Provider.Info {
 }
 
 function formatOccupancyMetric(peak?: number | null, avg?: number | null): string {
-  if (peak === undefined || peak === null) return "— (unreported)";
+  if (peak === undefined || peak === null || !Number.isFinite(peak)) return "— (unreported)";
   const peakStr = `${(peak * 100).toFixed(1)}%`;
-  if (avg === undefined || avg === null) return peakStr;
+  if (avg === undefined || avg === null || !Number.isFinite(avg)) return peakStr;
   return `peak ${peakStr} · avg ${(avg * 100).toFixed(1)}%`;
 }
 
@@ -261,24 +263,39 @@ function formatEscalationsMarkdown(escalations?: SwarmEscalation[]): string[] {
   if (!escalations || escalations.length === 0) return [];
   const lines: string[] = [
     "",
-    `> **escalation needed (${escalations.length}):** halt and request frontier/user decision before proceeding.`,
+    formatBlockquote(
+      `**escalation needed (${escalations.length}):** `,
+      "halt and request frontier/user decision before proceeding.",
+    ),
   ];
   for (const esc of escalations) {
-    const src = esc.taskTitle ? `${esc.taskTitle}${esc.workerId ? ` (\`${esc.workerId}\`)` : ""}` : esc.workerId ?? "worker";
-    const opts = esc.options.length > 0 ? ` · options: ${esc.options.join(" | ")}` : "";
+    const safeTitle = esc.taskTitle ? escapeMdCell(esc.taskTitle) : undefined;
+    const safeWorkerId = esc.workerId ? escapeMdCell(esc.workerId) : undefined;
+    const src = safeTitle
+      ? `${safeTitle}${safeWorkerId ? ` (\`${safeWorkerId}\`)` : ""}`
+      : safeWorkerId ?? "worker";
+    const opts =
+      esc.options.length > 0
+        ? ` · options: ${esc.options.map((o) => o.replace(/(?:\r?\n)+/g, " ")).join(" | ")}`
+        : "";
     const files =
       esc.affectedFiles && esc.affectedFiles.length > 0
-        ? ` · files: ${esc.affectedFiles.join(", ")}`
+        ? ` · files: ${esc.affectedFiles.map((f) => f.replace(/(?:\r?\n)+/g, " ")).join(", ")}`
         : "";
-    lines.push(`> - **${src}:** ${esc.blockingDecision} — ${esc.reason}${opts}${files}`);
+    lines.push(
+      formatBlockquote(`- **${src}:** `, `${esc.blockingDecision} — ${esc.reason}${opts}${files}`),
+    );
   }
   return lines;
 }
 
 function formatVerificationMarkdown(report?: SwarmVerificationReport): string[] {
   if (!report || report.status === "skipped") return [];
+  const durStr = Number.isFinite(report.durationMs)
+    ? `${(report.durationMs / 1000).toFixed(2)}s`
+    : "—";
   const lines: string[] = [
-    `- **verification:** \`${report.status}\` (${report.passed ? "passed" : "failed-closed"} · ${(report.durationMs / 1000).toFixed(2)}s)${report.verifierSummary ? ` — ${report.verifierSummary}` : ""}`,
+    `- **verification:** \`${report.status}\` (${report.passed ? "passed" : "failed-closed"} · ${durStr})${report.verifierSummary ? ` — ${report.verifierSummary}` : ""}`,
   ];
   for (const c of report.checks) {
     const exitPart = c.exitCode !== undefined ? ` (exit ${c.exitCode})` : "";
@@ -297,24 +314,31 @@ function formatAmortizationLine(result: {
   topologyTreatment?: string;
 }): string | undefined {
   const parts: string[] = [];
-  if (result.effectivePromptTokPerSec !== undefined && result.effectivePromptTokPerSec !== null) {
+  if (
+    result.effectivePromptTokPerSec !== undefined &&
+    result.effectivePromptTokPerSec !== null &&
+    Number.isFinite(result.effectivePromptTokPerSec)
+  ) {
     parts.push(`effective prompt \`${result.effectivePromptTokPerSec.toFixed(1)} tok/s\``);
   }
   if (
     result.firstWaveCacheEfficiencyPct !== undefined &&
-    result.firstWaveCacheEfficiencyPct !== null
+    result.firstWaveCacheEfficiencyPct !== null &&
+    Number.isFinite(result.firstWaveCacheEfficiencyPct)
   ) {
     parts.push(
       `wave-1 cache efficiency \`${result.firstWaveCacheEfficiencyPct.toFixed(2)}%\`` +
         (result.firstWaveCacheHitPct !== null &&
         result.firstWaveCacheHitPct !== undefined &&
+        Number.isFinite(result.firstWaveCacheHitPct) &&
         result.firstWaveTheoreticalMaxCachePct !== null &&
-        result.firstWaveTheoreticalMaxCachePct !== undefined
+        result.firstWaveTheoreticalMaxCachePct !== undefined &&
+        Number.isFinite(result.firstWaveTheoreticalMaxCachePct)
           ? ` (${result.firstWaveCacheHitPct.toFixed(2)}% / ${result.firstWaveTheoreticalMaxCachePct.toFixed(2)}%)`
           : ""),
     );
   }
-  if (result.hierarchyDepth !== undefined) {
+  if (result.hierarchyDepth !== undefined && Number.isFinite(result.hierarchyDepth)) {
     parts.push(`depth \`${result.hierarchyDepth}\``);
   }
   if (result.inheritedSharedContext) {
@@ -328,44 +352,53 @@ function formatAmortizationLine(result: {
 
 function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker): string {
   const snap = telemetry.snapshot();
-  const durS = (result.durationMs / 1000).toFixed(2);
-  const tpsStr = result.aggTokPerSec !== null ? `${result.aggTokPerSec.toFixed(1)} tok/s` : "—";
-  const cachePct =
-    result.totalPromptTokens > 0
-      ? ((result.totalCachedTokens / result.totalPromptTokens) * 100).toFixed(1)
-      : "0.0";
+  const durStr = Number.isFinite(result.durationMs)
+    ? `${(result.durationMs / 1000).toFixed(2)}s`
+    : "—";
+  const tpsStr =
+    result.aggTokPerSec !== null && Number.isFinite(result.aggTokPerSec)
+      ? `${result.aggTokPerSec.toFixed(1)} tok/s`
+      : "—";
+  const cacheHitStr =
+    result.totalPromptTokens > 0 && Number.isFinite(result.totalPromptTokens)
+      ? `${((result.totalCachedTokens / result.totalPromptTokens) * 100).toFixed(1)}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})`
+      : "—";
 
   const waveInfo =
     result.waveCount && result.waveCount > 1
       ? ` (${result.waveCount} waves @ \`B=${result.effectiveWaveSize ?? result.batchSize}\`)`
       : "";
   const savingsPart =
-    result.estimatedInputSavingsUsd !== undefined && result.estimatedInputSavingsUsd > 0
+    result.estimatedInputSavingsUsd !== undefined &&
+    Number.isFinite(result.estimatedInputSavingsUsd) &&
+    result.estimatedInputSavingsUsd > 0
       ? ` · **cache savings (est.):** ${formatUsd(result.estimatedInputSavingsUsd)}`
       : "";
   const barrierPart =
-    result.barrierMs !== undefined
-      ? ` · **barrier:** ${(result.barrierMs / 1000).toFixed(2)}s${result.stragglerRatio !== undefined ? ` (${result.stragglerRatio.toFixed(2)}x straggler)` : ""}`
+    result.barrierMs !== undefined && Number.isFinite(result.barrierMs)
+      ? ` · **barrier:** ${Math.round(result.barrierMs)} ms${result.stragglerRatio !== undefined && Number.isFinite(result.stragglerRatio) ? ` (${result.stragglerRatio.toFixed(2)}x straggler)` : ""}`
       : "";
   const serverBatchStr =
-    result.peakServerBatchSize !== undefined ? `\`B=${result.peakServerBatchSize}\`` : "— (unreported)";
+    result.peakServerBatchSize !== undefined && Number.isFinite(result.peakServerBatchSize)
+      ? `\`B=${result.peakServerBatchSize}\``
+      : "— (unreported)";
   const occupancyStr = formatOccupancyMetric(
     result.peakPhysicalBatchOccupancy,
     result.avgPhysicalBatchOccupancy,
   );
   const autoBatchPart =
-    result.autoBatchTarget !== undefined
+    result.autoBatchTarget !== undefined && Number.isFinite(result.autoBatchTarget)
       ? ` · **auto-batch:** \`B*=${result.autoBatchTarget}\` (${result.autoBatchReason ?? "default"})`
       : "";
   const sessionServerBatchStr =
-    snap.serverReportedBatchSize.peak !== null
+    snap.serverReportedBatchSize.peak !== null && Number.isFinite(snap.serverReportedBatchSize.peak)
       ? `\`B=${snap.serverReportedBatchSize.peak}\``
       : "— (unreported)";
 
   const lines: string[] = [
     `### cheepinfra swarm receipt`,
-    `- **run:** \`${result.runId}\` · **path:** \`${result.executionPath}\` · **model:** \`${result.model}\`${result.effort ? ` · **effort:** \`${result.effort}\`` : ""}`,
-    `- **batch:** \`B=${result.batchSize}\`${waveInfo}${autoBatchPart} · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart}${barrierPart} · **duration:** ${durS}s`,
+    `- **run:** \`${escapeMdCell(result.runId)}\` · **path:** \`${result.executionPath}\` · **model:** \`${escapeMdCell(result.model)}\`${result.effort ? ` · **effort:** \`${escapeMdCell(result.effort)}\`` : ""}`,
+    `- **batch:** \`B=${result.batchSize}\`${waveInfo}${autoBatchPart} · **throughput:** ${tpsStr} · **cache hit:** ${cacheHitStr}${savingsPart}${barrierPart} · **duration:** ${durStr}`,
     `- **requested concurrency:** \`${result.requestedConcurrency}\` · **actual simultaneous execution:** \`${result.peakSimultaneousAgents}\` · **server batch:** ${serverBatchStr} · **physical occupancy:** ${occupancyStr}`,
     `- **session peak:** server ${sessionServerBatchStr} · requested \`${snap.requestedConcurrency.peak}\` · simultaneous \`${snap.actualSimultaneousExecution.peak}\` · **total subagents:** ${snap.totalSubagents}`,
   ];
@@ -377,14 +410,16 @@ function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker
 
   for (const r of result.results) {
     const icon = r.status === "ok" ? "ok" : r.status === "cancelled" ? "cancelled" : "error";
-    const statsParts: string[] = [`${(r.durationMs / 1000).toFixed(2)}s`];
-    if (r.ttftMs !== null) statsParts.push(`ttft ${Math.round(r.ttftMs)}ms`);
-    if (r.tokPerSec !== null) statsParts.push(`${r.tokPerSec.toFixed(1)} tok/s`);
-    lines.push(`#### [${icon}] ${r.title} (\`${r.id}\` · ${statsParts.join(" · ")})`);
+    const statsParts: string[] = [
+      Number.isFinite(r.durationMs) ? `${(r.durationMs / 1000).toFixed(2)}s` : "—",
+    ];
+    if (r.ttftMs !== null && Number.isFinite(r.ttftMs)) statsParts.push(`ttft ${Math.round(r.ttftMs)}ms`);
+    if (r.tokPerSec !== null && Number.isFinite(r.tokPerSec)) statsParts.push(`${r.tokPerSec.toFixed(1)} tok/s`);
+    lines.push(`#### [${icon}] ${escapeMdCell(r.title)} (\`${escapeMdCell(r.id)}\` · ${statsParts.join(" · ")})`);
     if (r.status === "error") {
-      lines.push(`> error: ${r.error ?? "unknown error"}`);
+      lines.push(formatBlockquote("error: ", r.error ?? "unknown error"));
     } else if (r.status === "cancelled") {
-      lines.push(`> cancelled before completion`);
+      lines.push(formatBlockquote("", "cancelled before completion"));
     } else {
       lines.push(r.content.trim() || "_(empty response)_");
     }
@@ -394,47 +429,64 @@ function formatSwarmMarkdown(result: SwarmRunResult, telemetry: TelemetryTracker
   return lines.join("\n").trimEnd();
 }
 
-function formatSwarmWaveMarkdown(result: SwarmWaveRunResult, telemetry: TelemetryTracker): string {
+function formatSwarmWaveMarkdown(
+  result: SwarmWaveRunResult,
+  telemetry: TelemetryTracker,
+  workspaceIntegration?: string,
+): string {
   const snap = telemetry.snapshot();
-  const durS = (result.durationMs / 1000).toFixed(2);
-  const tpsStr = result.aggTokPerSec !== null ? `${result.aggTokPerSec.toFixed(1)} tok/s` : "—";
-  const cachePct =
-    result.totalPromptTokens > 0
-      ? ((result.totalCachedTokens / result.totalPromptTokens) * 100).toFixed(1)
-      : "0.0";
+  const durStr = Number.isFinite(result.durationMs)
+    ? `${(result.durationMs / 1000).toFixed(2)}s`
+    : "—";
+  const tpsStr =
+    result.aggTokPerSec !== null && Number.isFinite(result.aggTokPerSec)
+      ? `${result.aggTokPerSec.toFixed(1)} tok/s`
+      : "—";
+  const cacheHitStr =
+    result.totalPromptTokens > 0 && Number.isFinite(result.totalPromptTokens)
+      ? `${((result.totalCachedTokens / result.totalPromptTokens) * 100).toFixed(1)}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})`
+      : "—";
   const savingsPart =
-    result.estimatedInputSavingsUsd !== undefined && result.estimatedInputSavingsUsd > 0
+    result.estimatedInputSavingsUsd !== undefined &&
+    Number.isFinite(result.estimatedInputSavingsUsd) &&
+    result.estimatedInputSavingsUsd > 0
       ? ` · **cache savings (est.):** ${formatUsd(result.estimatedInputSavingsUsd)}`
       : "";
   const barrierPart =
-    result.barrierMs !== undefined
-      ? ` · **barrier:** ${(result.barrierMs / 1000).toFixed(2)}s${result.stragglerRatio !== undefined ? ` (${result.stragglerRatio.toFixed(2)}x straggler)` : ""}`
+    result.barrierMs !== undefined && Number.isFinite(result.barrierMs)
+      ? ` · **barrier:** ${Math.round(result.barrierMs)} ms${result.stragglerRatio !== undefined && Number.isFinite(result.stragglerRatio) ? ` (${result.stragglerRatio.toFixed(2)}x straggler)` : ""}`
       : "";
   const serverBatchStr =
-    result.peakServerBatchSize !== undefined ? `\`B=${result.peakServerBatchSize}\`` : "— (unreported)";
+    result.peakServerBatchSize !== undefined && Number.isFinite(result.peakServerBatchSize)
+      ? `\`B=${result.peakServerBatchSize}\``
+      : "— (unreported)";
   const occupancyStr = formatOccupancyMetric(
     result.peakPhysicalBatchOccupancy,
     result.avgPhysicalBatchOccupancy,
   );
   const autoBatchPart =
-    result.autoBatchTarget !== undefined
+    result.autoBatchTarget !== undefined && Number.isFinite(result.autoBatchTarget)
       ? ` · **auto-batch:** \`B*=${result.autoBatchTarget}\` (${result.autoBatchReason ?? "default"})`
       : "";
   const sessionServerBatchStr =
-    snap.serverReportedBatchSize.peak !== null
+    snap.serverReportedBatchSize.peak !== null && Number.isFinite(snap.serverReportedBatchSize.peak)
       ? `\`B=${snap.serverReportedBatchSize.peak}\``
       : "— (unreported)";
 
   const lines: string[] = [
     `### cheepinfra swarm waves receipt`,
-    `- **run:** \`${result.runId}\` · **path:** \`${result.executionPath}\` · **model:** \`${result.model}\`${result.effort ? ` · **effort:** \`${result.effort}\`` : ""}`,
+    `- **run:** \`${escapeMdCell(result.runId)}\` · **path:** \`${result.executionPath}\` · **model:** \`${escapeMdCell(result.model)}\`${result.effort ? ` · **effort:** \`${escapeMdCell(result.effort)}\`` : ""}`,
     `- **waves:** ${result.wavesExecuted} · **turns:** ${result.turnsExecuted} · **tool calls:** ${result.totalToolCallsExecuted} · **barrier mode:** \`${result.barrierMode}\``,
-    `- **batch:** \`B=${result.batchSize}\`${autoBatchPart} · **throughput:** ${tpsStr} · **cache hit:** ${cachePct}% (${result.totalCachedTokens.toLocaleString("en-US")}/${result.totalPromptTokens.toLocaleString("en-US")})${savingsPart}${barrierPart} · **duration:** ${durS}s`,
+    `- **batch:** \`B=${result.batchSize}\`${autoBatchPart} · **throughput:** ${tpsStr} · **cache hit:** ${cacheHitStr}${savingsPart}${barrierPart} · **duration:** ${durStr}`,
     `- **requested concurrency:** \`${result.requestedConcurrency}\` · **actual simultaneous execution:** \`${result.peakSimultaneousAgents}\` · **server batch:** ${serverBatchStr} · **physical occupancy:** ${occupancyStr}`,
     `- **session peak:** server ${sessionServerBatchStr} · requested \`${snap.requestedConcurrency.peak}\` · simultaneous \`${snap.actualSimultaneousExecution.peak}\` · **total subagents:** ${snap.totalSubagents}`,
   ];
   const amortLine = formatAmortizationLine(result);
   if (amortLine) lines.push(amortLine);
+  if (workspaceIntegration && workspaceIntegration.trim()) {
+    const trimmed = workspaceIntegration.trim();
+    lines.push(trimmed.startsWith("- ") ? trimmed : `- **workspace isolation:** ${trimmed}`);
+  }
   lines.push(...formatVerificationMarkdown(result.verification));
   lines.push(...formatEscalationsMarkdown(result.escalations));
 
@@ -442,8 +494,19 @@ function formatSwarmWaveMarkdown(result: SwarmWaveRunResult, telemetry: Telemetr
     lines.push("", "| turn | wave | active | simultaneous | tool calls | tool barrier | wave barrier | straggler |");
     lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
     for (const s of result.turnSummaries) {
+      const toolBarrierStr = Number.isFinite(s.toolBarrierMs)
+        ? `${Math.round(s.toolBarrierMs)} ms`
+        : "—";
+      const waveBarrierStr =
+        s.barrierMs !== undefined && Number.isFinite(s.barrierMs)
+          ? `${Math.round(s.barrierMs)} ms`
+          : "—";
+      const stragglerStr =
+        s.stragglerRatio !== undefined && Number.isFinite(s.stragglerRatio)
+          ? `${s.stragglerRatio.toFixed(2)}x`
+          : "—";
       lines.push(
-        `| ${s.turn} | \`${s.waveId}\` | ${s.activeWorkers} | ${s.peakSimultaneousAgents ?? "—"} | ${s.toolCallsExecuted} | ${s.toolBarrierMs} ms | ${s.barrierMs !== undefined ? `${s.barrierMs} ms` : "—"} | ${s.stragglerRatio !== undefined ? `${s.stragglerRatio.toFixed(2)}x` : "—"} |`,
+        `| ${s.turn} | \`${escapeMdCell(s.waveId)}\` | ${s.activeWorkers} | ${s.peakSimultaneousAgents ?? "—"} | ${s.toolCallsExecuted} | ${toolBarrierStr} | ${waveBarrierStr} | ${stragglerStr} |`,
       );
     }
   }
@@ -453,15 +516,15 @@ function formatSwarmWaveMarkdown(result: SwarmWaveRunResult, telemetry: Telemetr
     const statsParts: string[] = [
       `${r.turns}t`,
       `${r.toolCallsExecuted} tools`,
-      `${(r.durationMs / 1000).toFixed(2)}s`,
+      Number.isFinite(r.durationMs) ? `${(r.durationMs / 1000).toFixed(2)}s` : "—",
     ];
-    if (r.ttftMs !== null) statsParts.push(`ttft ${Math.round(r.ttftMs)}ms`);
-    if (r.tokPerSec !== null) statsParts.push(`${r.tokPerSec.toFixed(1)} tok/s`);
-    lines.push(`#### [${r.status}] ${r.title} (\`${r.id}\` · ${statsParts.join(" · ")})`);
+    if (r.ttftMs !== null && Number.isFinite(r.ttftMs)) statsParts.push(`ttft ${Math.round(r.ttftMs)}ms`);
+    if (r.tokPerSec !== null && Number.isFinite(r.tokPerSec)) statsParts.push(`${r.tokPerSec.toFixed(1)} tok/s`);
+    lines.push(`#### [${r.status}] ${escapeMdCell(r.title)} (\`${escapeMdCell(r.id)}\` · ${statsParts.join(" · ")})`);
     if (r.status === "error") {
-      lines.push(`> error: ${r.error ?? "unknown error"}`);
+      lines.push(formatBlockquote("error: ", r.error ?? "unknown error"));
     } else if (r.status === "cancelled") {
-      lines.push(`> cancelled before completion`);
+      lines.push(formatBlockquote("", "cancelled before completion"));
     } else if (r.status === "max_turns") {
       lines.push(r.content.trim() || `_(reached max_turns after ${r.turns} turns)_`);
     } else {
@@ -484,12 +547,25 @@ function formatModelsTable(models: NormalizedModel[], baseUrl: string): string {
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   ];
   for (const m of models) {
-    const mods = (m.inputModalities.length > 0 ? m.inputModalities : ["text"]).join(", ");
+    const mods = escapeMdCell(
+      (m.inputModalities.length > 0 ? m.inputModalities : ["text"]).join(", "),
+    );
+    const efforts = m.effortLevels.length > 0 ? escapeMdCell(m.effortLevels.join(", ")) : "—";
+    const batches =
+      m.swarm.optimalBatchSizes.length > 0
+        ? `[${m.swarm.optimalBatchSizes.join(", ")}]`
+        : "—";
+    const ctxStr = Number.isFinite(m.contextWindow)
+      ? m.contextWindow.toLocaleString("en-US")
+      : "—";
+    const outStr = Number.isFinite(m.maxOutputTokens)
+      ? m.maxOutputTokens.toLocaleString("en-US")
+      : "—";
     const priceStr = m.pricing
-      ? `$${m.pricing.inputPer1M} / ${m.pricing.cacheReadPer1M !== undefined ? `$${m.pricing.cacheReadPer1M}` : "—"} / $${m.pricing.outputPer1M}`
+      ? `${formatPricePer1M(m.pricing.inputPer1M)} / ${formatPricePer1M(m.pricing.cacheReadPer1M)} / ${formatPricePer1M(m.pricing.outputPer1M)}`
       : "—";
     lines.push(
-      `| \`${m.id}\` | ${m.status} | ${mods} | ${m.effortLevels.join(", ")} | ${m.swarm.maxParallelAgents} | [${m.swarm.optimalBatchSizes.join(", ")}] | ${m.contextWindow.toLocaleString("en-US")} / ${m.maxOutputTokens.toLocaleString("en-US")} | ${priceStr} | ${m.supportsToolCalls ? "yes" : "no"} | ${m.supportsPrefixCache ? "yes" : "no"} |`,
+      `| \`${escapeMdCell(m.id)}\` | ${escapeMdCell(m.status)} | ${mods} | ${efforts} | ${m.swarm.maxParallelAgents} | ${batches} | ${ctxStr} / ${outStr} | ${priceStr} | ${m.supportsToolCalls ? "yes" : "no"} | ${m.supportsPrefixCache ? "yes" : "no"} |`,
     );
   }
   return lines.join("\n");
@@ -505,6 +581,7 @@ function parseSwarmInput(
   tools?: string[];
   toolPermissions: ToolPermissionProfile;
   workspaceIsolation: boolean;
+  allowMultiImplementer?: boolean;
   maxTurns: number;
   toolTimeoutMs: number;
   sharedContext?: string;
@@ -534,7 +611,30 @@ function parseSwarmInput(
       throw new Error(`Task "${title}" is missing a non-empty prompt.`);
     }
     const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : undefined;
-    return { id, title, prompt };
+    const rawRoleType =
+      typeof item.role_type === "string" && item.role_type.trim()
+        ? item.role_type.trim()
+        : typeof item.roleType === "string" && item.roleType.trim()
+          ? item.roleType.trim()
+          : undefined;
+    const rawAllowedFiles = item.allowed_write_files ?? item.allowedWriteFiles;
+    let allowedWriteFiles: string[] | undefined;
+    if (rawAllowedFiles !== undefined) {
+      if (!Array.isArray(rawAllowedFiles)) {
+        throw new Error(`Task "${title}" \`allowed_write_files\` must be an array of strings.`);
+      }
+      allowedWriteFiles = rawAllowedFiles
+        .filter((f): f is string => typeof f === "string")
+        .map((f) => f.trim())
+        .filter((f) => f.length > 0);
+    }
+    return {
+      id,
+      title,
+      prompt,
+      ...(rawRoleType ? { roleType: rawRoleType } : {}),
+      ...(allowedWriteFiles !== undefined ? { allowedWriteFiles } : {}),
+    };
   });
 
   let tools: string[] | undefined;
@@ -611,6 +711,12 @@ function parseSwarmInput(
     typeof obj.workspace_isolation === "boolean"
       ? obj.workspace_isolation
       : toolPermissions === "edit_isolated";
+  const allowMultiImplementer =
+    typeof obj.allow_multi_implementer === "boolean"
+      ? obj.allow_multi_implementer
+      : typeof obj.allowMultiImplementer === "boolean"
+        ? obj.allowMultiImplementer
+        : undefined;
 
   return {
     tasks,
@@ -618,6 +724,7 @@ function parseSwarmInput(
     ...(tools !== undefined ? { tools } : {}),
     toolPermissions,
     workspaceIsolation,
+    ...(allowMultiImplementer !== undefined ? { allowMultiImplementer } : {}),
     maxTurns,
     toolTimeoutMs,
     sharedContext: typeof obj.shared_context === "string" ? obj.shared_context : undefined,
@@ -771,9 +878,12 @@ function formatLiveProgressTitle(p: {
   liveAggTokPerSec?: number | null;
   isEstimatedTokPerSec?: boolean;
 }): string {
+  const rate = p.liveAggTokPerSec;
+  const roundedRate =
+    typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? Math.round(rate) : 0;
   const tpsText =
-    p.liveAggTokPerSec !== undefined && p.liveAggTokPerSec !== null && p.liveAggTokPerSec > 0
-      ? ` ${p.isEstimatedTokPerSec ? "~" : ""}${Math.round(p.liveAggTokPerSec).toLocaleString("en-US")} tok/s`
+    roundedRate > 0
+      ? ` ${p.isEstimatedTokPerSec ? "~" : ""}${roundedRate.toLocaleString("en-US")} tok/s`
       : "";
   if (p.phase === "done") {
     return `Swarm complete${tpsText} (${p.completed}/${p.total})`;
@@ -785,7 +895,7 @@ function formatLiveProgressTitle(p: {
     return `Warming prefix (${p.completed}/${p.total})…`;
   }
   if (p.phase === "tools") {
-    return `Running tools${p.turn ? ` T${p.turn}` : ""} (${p.completed}/${p.total})…`;
+    return `Running tools${p.turn ? ` T${p.turn}` : ""}${tpsText} (${p.completed}/${p.total})…`;
   }
   return `Swarming…${tpsText} (${p.completed}/${p.total})`;
 }
@@ -828,7 +938,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       const researchTelemetry = experimentSnapshot
         ? new ResearchTelemetryRecorder({
             experimentId: experimentSnapshot.experimentId,
-            pluginVersion: "0.6.1",
+            pluginVersion: "0.6.2",
             configSnapshot: experimentSnapshot,
             budgetSnapshotProvider: () => client.getConcurrencyBudget().snapshot(),
           })
@@ -853,11 +963,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         firstTurnPromptTokens: null,
         reasoningEffortSent: null,
       };
+      const buildPluginHookAuditSnapshot = (): PluginHookAudit => ({
+        ...pluginHookAudit,
+        registeredTools: [...pluginHookAudit.registeredTools],
+      });
       const syncHookAudit = (): void => {
-        researchTelemetry?.recordPluginHookAudit({
-          ...pluginHookAudit,
-          registeredTools: [...pluginHookAudit.registeredTools],
-        });
+        researchTelemetry?.recordPluginHookAudit(buildPluginHookAuditSnapshot());
       };
       const activeLeasesByToken = new Map<string, ConcurrencyLease>();
       const pendingReqTokensBySession = new Map<string, string[]>();
@@ -914,6 +1025,13 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           }
         | undefined;
       let lastTelemetryEmitMs = 0;
+      let telemetryThrottleTimer: ReturnType<typeof setTimeout> | undefined;
+      let pendingTelemetryIncludeModels = false;
+      let lastEmittedModelsKey = "";
+      let inFlightStatusDiscover: Promise<void> | undefined;
+      let lastStatusDiscoverAttemptMs = 0;
+      const GET_STATUS_DISCOVER_TIMEOUT_MS = 2_500;
+      const GET_STATUS_DISCOVER_COOLDOWN_MS = 10_000;
 
       const emitRpcSafe = (event: string, data: Record<string, unknown>): void => {
         if (!rpcEmit || disposed) return;
@@ -943,17 +1061,54 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         };
       };
 
-      const emitTelemetryUpdate = (force = false): void => {
-        const now = Date.now();
-        if (!force && now - lastTelemetryEmitMs < TELEMETRY_EMIT_THROTTLE_MS) return;
-        lastTelemetryEmitMs = now;
+      const flushTelemetryUpdate = (includeModels: boolean): void => {
+        if (disposed) return;
+        lastTelemetryEmitMs = Date.now();
         const models = client.getCachedModels();
+        const modelsKey = models.map((m) => `${m.id}:${m.status}`).join("|");
+        const shouldIncludeModels =
+          includeModels || (models.length > 0 && modelsKey !== lastEmittedModelsKey);
+        if (shouldIncludeModels) {
+          lastEmittedModelsKey = modelsKey;
+        }
         const autoBatch = buildAutoBatchSummary();
         emitRpcSafe("telemetry_update", {
           telemetry: telemetry.snapshot(models),
           experimentalAutoBatchTps: client.isExperimentalAutoBatchTpsEnabled(),
           ...(autoBatch ? { autoBatch } : {}),
+          pluginHookAudit: buildPluginHookAuditSnapshot(),
+          ...(shouldIncludeModels ? { models: serializeModelsForRpc(models) } : {}),
         });
+      };
+
+      const emitTelemetryUpdate = (force = false, opts?: { includeModels?: boolean }): void => {
+        if (disposed) return;
+        if (opts?.includeModels) {
+          pendingTelemetryIncludeModels = true;
+        }
+        const now = Date.now();
+        const elapsed = now - lastTelemetryEmitMs;
+        if (force || elapsed >= TELEMETRY_EMIT_THROTTLE_MS) {
+          if (telemetryThrottleTimer !== undefined) {
+            clearTimeout(telemetryThrottleTimer);
+            telemetryThrottleTimer = undefined;
+          }
+          const includeModels = pendingTelemetryIncludeModels;
+          pendingTelemetryIncludeModels = false;
+          flushTelemetryUpdate(includeModels);
+          return;
+        }
+        if (telemetryThrottleTimer === undefined) {
+          const remainingMs = Math.max(1, TELEMETRY_EMIT_THROTTLE_MS - elapsed);
+          telemetryThrottleTimer = setTimeout(() => {
+            telemetryThrottleTimer = undefined;
+            if (disposed) return;
+            const includeModels = pendingTelemetryIncludeModels;
+            pendingTelemetryIncludeModels = false;
+            flushTelemetryUpdate(includeModels);
+          }, remainingMs);
+          telemetryThrottleTimer.unref?.();
+        }
       };
 
       const recordSwarmSnapshot = (snapshot: LiveSwarmSnapshot): void => {
@@ -1157,8 +1312,56 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       if (typeof ctx.rpc?.register === "function") {
         try {
           const rpcReg = await ctx.rpc.register(cheepinfraRpc, {
-            getStatus: async () => {
-              const models = client.getCachedModels();
+            getStatus: async (_input, rpcCtx) => {
+              let models = client.getCachedModels();
+              if (models.length === 0 && !disposed) {
+                const now = Date.now();
+                if (
+                  !inFlightStatusDiscover &&
+                  now - lastStatusDiscoverAttemptMs >= GET_STATUS_DISCOVER_COOLDOWN_MS
+                ) {
+                  lastStatusDiscoverAttemptMs = now;
+                  const discoverController = new AbortController();
+                  const onDisposeAbort = () => discoverController.abort();
+                  eventController.signal.addEventListener("abort", onDisposeAbort, { once: true });
+                  const timeoutHandle = setTimeout(
+                    () => discoverController.abort(),
+                    GET_STATUS_DISCOVER_TIMEOUT_MS,
+                  );
+                  timeoutHandle.unref?.();
+                  inFlightStatusDiscover = client
+                    .discoverModels({ signal: discoverController.signal })
+                    .then((discovered) => {
+                      if (!disposed && discovered.length > 0) {
+                        emitTelemetryUpdate(false, { includeModels: true });
+                      }
+                    })
+                    .catch(() => undefined)
+                    .finally(() => {
+                      clearTimeout(timeoutHandle);
+                      eventController.signal.removeEventListener("abort", onDisposeAbort);
+                      inFlightStatusDiscover = undefined;
+                    });
+                }
+                if (inFlightStatusDiscover) {
+                  const activeDiscover = inFlightStatusDiscover;
+                  if (rpcCtx?.signal) {
+                    if (!rpcCtx.signal.aborted) {
+                      await new Promise<void>((resolve) => {
+                        const onRpcAbort = () => resolve();
+                        rpcCtx.signal!.addEventListener("abort", onRpcAbort, { once: true });
+                        void activeDiscover.finally(() => {
+                          rpcCtx.signal!.removeEventListener("abort", onRpcAbort);
+                          resolve();
+                        });
+                      });
+                    }
+                  } else {
+                    await activeDiscover;
+                  }
+                  models = client.getCachedModels();
+                }
+              }
               const autoBatch = buildAutoBatchSummary();
               return {
                 providerId: config.providerId,
@@ -1168,10 +1371,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 models: serializeModelsForRpc(models),
                 ...(autoBatch ? { autoBatch } : {}),
                 telemetry: telemetry.snapshot(models) as unknown as Record<string, unknown>,
-                pluginHookAudit: {
-                  ...pluginHookAudit,
-                  registeredTools: [...pluginHookAudit.registeredTools],
-                },
+                pluginHookAudit: buildPluginHookAuditSnapshot(),
                 activeSwarms: [...activeSwarms.values()],
                 recentSwarms: [...recentSwarms],
               };
@@ -1302,6 +1502,8 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           async (input) => {
             const sessionId = String(input.sessionID);
             const agent = input.agent ? String(input.agent) : undefined;
+            const prevProviderMatched = pluginHookAudit.providerIdMatched;
+            const prevGuidanceInjected = pluginHookAudit.systemGuidanceInjected;
             pluginHookAudit.providerIdMatched = true;
             await ensureSessionRegistered(sessionId, agent);
             const modelMeta = client.getCachedModel(String(input.model.id));
@@ -1329,6 +1531,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               }
             }
             syncHookAudit();
+            if (
+              !prevProviderMatched ||
+              prevGuidanceInjected !== pluginHookAudit.systemGuidanceInjected
+            ) {
+              emitTelemetryUpdate(false);
+            }
 
             let staticSystemParts = input.system;
             if (config.stabilizePrompt) {
@@ -1643,6 +1851,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                       );
                       throw strictEffortError;
                     }
+                    const prevEffortSent = pluginHookAudit.reasoningEffortSent;
                     if (pinnedEffort) {
                       if (body.reasoning_effort !== pinnedEffort) {
                         body.reasoning_effort = pinnedEffort;
@@ -1657,6 +1866,9 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                       pluginHookAudit.reasoningEffortSent = body.reasoning_effort.trim().toLowerCase();
                     }
                     syncHookAudit();
+                    if (prevEffortSent !== pluginHookAudit.reasoningEffortSent) {
+                      emitTelemetryUpdate(false);
+                    }
 
                     // Title-helper controls (cap / suppress)
                     if (input.kind === "title") {
@@ -2091,6 +2303,17 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                       id: { type: "string", description: "Optional stable identifier for the subtask." },
                       title: { type: "string", description: "Short label for the subtask." },
                       prompt: { type: "string", description: "Self-contained prompt for this subtask." },
+                      role_type: {
+                        type: "string",
+                        description:
+                          "Optional worker role type (e.g. source_discovery, dependency_tracer, test_investigator, architecture_analyst, implementer_core).",
+                      },
+                      allowed_write_files: {
+                        type: "array",
+                        items: { type: "string" },
+                        description:
+                          "Optional strict relative file allowlist for writable workers. Read-only workers omit or pass [].",
+                      },
                     },
                     required: ["title", "prompt"],
                   },
@@ -2117,6 +2340,11 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   type: "boolean",
                   description:
                     'When true (default when tool_permissions="edit_isolated"), isolate concurrent edits in detached git worktrees and integrate patches cleanly after completion.',
+                },
+                allow_multi_implementer: {
+                  type: "boolean",
+                  description:
+                    "Optional explicit opt-in to allow >1 scoped_source writable worker in the same swarm wave (default false; single-implementer guardrail fails closed).",
                 },
                 max_turns: {
                   type: "integer",
@@ -2199,6 +2427,22 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               }
 
               let dispatched = false;
+              let activeRunId: string | undefined;
+              let lastSnapshot: LiveSwarmSnapshot | undefined;
+              let emittedComplete = false;
+              let resolvedRootSessionId: string | undefined;
+              const trackSwarmSnapshot = (rawSnapshot: LiveSwarmSnapshot): void => {
+                const snapshot: LiveSwarmSnapshot =
+                  rawSnapshot.rootSessionId || !resolvedRootSessionId
+                    ? rawSnapshot
+                    : { ...rawSnapshot, rootSessionId: resolvedRootSessionId };
+                activeRunId = snapshot.runId;
+                lastSnapshot = snapshot;
+                if (snapshot.phase === "done") {
+                  emittedComplete = true;
+                }
+                recordSwarmSnapshot(snapshot);
+              };
               const reservedTasks = limitCheck.requestedTasks;
               const runTreatment =
                 limitCheck.spawnDepth >= 2 ? "hierarchical_delegation" : "flat_swarm";
@@ -2207,6 +2451,9 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               let models = client.getCachedModels();
               if (models.length === 0) {
                 models = await client.discoverModels({ signal: toolCtx.signal }).catch(() => []);
+                if (models.length > 0) {
+                  emitTelemetryUpdate(true, { includeModels: true });
+                }
               }
               const targetModel =
                 parsed.model ??
@@ -2224,6 +2471,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 defaultToolLoopPinTtlS: config.defaultToolLoopPinTtlS,
                 maxPinTtlS: modelMeta?.prefixCache?.maxPinTtlS,
               });
+              resolvedRootSessionId = topo.rootSessionId;
               const inheritedCtx = topology.resolveInheritedSharedContext(
                 sessionId,
                 parsed.sharedContext,
@@ -2514,6 +2762,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
 
                 try {
                 const normalizedTasks = deduplicateTasks(parsed.tasks);
+                const hasOwnershipFields = normalizedTasks.some(
+                  (t) =>
+                    t.roleType !== undefined ||
+                    (Array.isArray(t.allowedWriteFiles) && t.allowedWriteFiles.length > 0),
+                );
+                const workerPolicies =
+                  hasOwnershipFields || parsed.toolPermissions === "read_only"
+                    ? buildWorkerPoliciesFromTasks(normalizedTasks, { readOnlyByDefault: true })
+                    : undefined;
                 if (worktreeManager) {
                   for (let i = 0; i < normalizedTasks.length; i += 1) {
                     const t = normalizedTasks[i];
@@ -2532,12 +2789,19 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   tasks: normalizedTasks,
                   tools: bridgedDefs,
                   workerWorkspaces,
+                  ...(workerPolicies ? { workerPolicies } : {}),
+                  singleImplementerOnly: config.singleImplementerOnly,
+                  ...(parsed.allowMultiImplementer !== undefined
+                    ? { allowMultiImplementer: parsed.allowMultiImplementer }
+                    : {}),
+                  requireDirtyCheck: Boolean(worktreeManager),
                   sharedContext: resolvedSharedContext,
                   maxTurns: parsed.maxTurns,
                   toolTimeoutMs: parsed.toolTimeoutMs,
                   effort: parsed.effort ?? config.defaultEffort,
                   maxTokens: parsed.maxTokens,
                   sessionId,
+                  rootSessionId: topo.rootSessionId,
                   swarmId: topo.swarmId,
                   cacheKey,
                   affinityToken: rootAffinityToken,
@@ -2616,7 +2880,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   },
                   onProgress: (p) => {
                     if (p.snapshot) {
-                      recordSwarmSnapshot(p.snapshot);
+                      trackSwarmSnapshot(p.snapshot);
                     }
                     void toolCtx.progress({
                       title: formatLiveProgressTitle(p),
@@ -2663,12 +2927,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 waveResult.topologyTreatment = runTreatment;
                 emitTelemetryUpdate(true);
 
-                const worktreeSummaryLine = workspaceIntegration
-                  ? `\n- **workspace isolation:** \`${workspaceIntegration.integrated ? "integrated" : "conflict"}\` (${workspaceIntegration.mergedFiles.length} merged · ${workspaceIntegration.conflicts.length} conflict(s))`
-                  : "";
+                const worktreeSummary = workspaceIntegration
+                  ? `\`${workspaceIntegration.integrated ? "integrated" : "conflict"}\` (${workspaceIntegration.mergedFiles.length} merged · ${workspaceIntegration.conflicts.length} conflict(s))`
+                  : undefined;
 
                 return {
-                  content: `${formatSwarmWaveMarkdown(waveResult, telemetry)}${worktreeSummaryLine}`,
+                  content: formatSwarmWaveMarkdown(waveResult, telemetry, worktreeSummary),
                   metadata: {
                     runId: waveResult.runId,
                     executionPath: waveResult.executionPath,
@@ -2741,13 +3005,14 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                 effort: parsed.effort ?? config.defaultEffort,
                 maxTokens: parsed.maxTokens,
                 sessionId,
+                rootSessionId: topo.rootSessionId,
                 swarmId: topo.swarmId,
                 cacheKey,
                 affinityToken: rootAffinityToken,
                 signal: toolCtx.signal,
                 onProgress: (p) => {
                   if (p.snapshot) {
-                    recordSwarmSnapshot(p.snapshot);
+                    trackSwarmSnapshot(p.snapshot);
                   }
                   void toolCtx.progress({
                     title: formatLiveProgressTitle(p),
@@ -2832,6 +3097,44 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   topology.releaseHierarchyTasks(sessionId, reservedTasks);
                 }
                 throw err;
+              } finally {
+                if (activeRunId && (activeSwarms.has(activeRunId) || !emittedComplete)) {
+                  const base = lastSnapshot ?? activeSwarms.get(activeRunId);
+                  activeSwarms.delete(activeRunId);
+                  if (base) {
+                    const terminalState: "cancelled" | "error" = toolCtx.signal?.aborted
+                      ? "cancelled"
+                      : "error";
+                    const workers = base.workers.map((w) => {
+                      if (w.state === "done" || w.state === "error" || w.state === "cancelled") {
+                        return w;
+                      }
+                      return {
+                        ...w,
+                        state: terminalState,
+                        ...(terminalState === "error" && !w.error
+                          ? { error: "Swarm terminated before completion" }
+                          : {}),
+                      };
+                    });
+                    const completed = workers.filter(
+                      (w) => w.state === "done" || w.state === "error" || w.state === "cancelled",
+                    ).length;
+                    const terminalSnapshot: LiveSwarmSnapshot = {
+                      ...base,
+                      ...(resolvedRootSessionId && !base.rootSessionId
+                        ? { rootSessionId: resolvedRootSessionId }
+                        : {}),
+                      phase: "done",
+                      activeWorkers: 0,
+                      completed,
+                      workers,
+                      updatedAt: new Date().toISOString(),
+                    };
+                    emittedComplete = true;
+                    recordSwarmSnapshot(terminalSnapshot);
+                  }
+                }
               }
             },
           });
@@ -2895,7 +3198,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
               if (typeof ctx.agent?.reload === "function") {
                 await ctx.agent.reload().catch(() => undefined);
               }
-              emitTelemetryUpdate(true);
+              emitTelemetryUpdate(true, { includeModels: true });
               return {
                 content: formatModelsTable(models, config.baseUrl),
                 metadata: {
@@ -2920,25 +3223,51 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
             name: "cheepinfra-status",
             description: "Show cheepinfra session telemetry, peak batch size, prefix cache hit rate, and models.",
             execute: async (invocation) => {
-              const models = await client.discoverModels().catch(() => client.getCachedModels());
-              let receipt = telemetry.formatMarkdownReceipt({
-                baseUrl: config.baseUrl,
-                models,
+              let liveRefreshFailed = false;
+              const models = await client.discoverModels().catch(() => {
+                liveRefreshFailed = true;
+                return client.getCachedModels();
               });
+              if (!liveRefreshFailed) {
+                emitTelemetryUpdate(true, { includeModels: true });
+              }
+              let autoBatchLine: string | undefined;
               if (client.isExperimentalAutoBatchTpsEnabled()) {
                 const autoBatch = buildAutoBatchSummary();
                 if (autoBatch) {
                   const peakParts: string[] = [];
-                  if (autoBatch.bestObservedTasksPerHour !== undefined) {
+                  if (
+                    autoBatch.bestObservedTasksPerHour !== undefined &&
+                    Number.isFinite(autoBatch.bestObservedTasksPerHour)
+                  ) {
                     peakParts.push(
                       `peak ${Math.round(autoBatch.bestObservedTasksPerHour).toLocaleString("en-US")} tasks/hr`,
                     );
                   }
-                  if (autoBatch.bestObservedTokPerSec !== undefined) {
+                  if (
+                    autoBatch.bestObservedTokPerSec !== undefined &&
+                    Number.isFinite(autoBatch.bestObservedTokPerSec)
+                  ) {
                     peakParts.push(`peak ${autoBatch.bestObservedTokPerSec.toFixed(1)} tok/s`);
                   }
                   const suffix = peakParts.length > 0 ? ` · ${peakParts.join(" · ")}` : "";
-                  receipt += `\n- **experimental auto-batch:** enabled · target \`B*=${autoBatch.targetBatchSize}\` (${autoBatch.reason}, objective \`${autoBatch.objective}\`)${suffix}`;
+                  autoBatchLine = `- **experimental auto-batch:** enabled · target \`B*=${autoBatch.targetBatchSize}\` (${autoBatch.reason}, objective \`${autoBatch.objective}\`)${suffix}`;
+                }
+              }
+              let receipt = telemetry.formatMarkdownReceipt({
+                baseUrl: config.baseUrl,
+                models,
+                ...(autoBatchLine ? { autoBatchLine } : {}),
+              });
+              if (liveRefreshFailed) {
+                const endpointLine = `- **endpoint:** \`${config.baseUrl}\``;
+                if (receipt.includes(endpointLine)) {
+                  receipt = receipt.replace(
+                    endpointLine,
+                    `${endpointLine} (cached — live refresh failed)`,
+                  );
+                } else {
+                  receipt = `${receipt}\n\n- **models:** (cached — live refresh failed)`;
                 }
               }
               await ctx.session.synthetic({
@@ -2956,6 +3285,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       // 5. Return deterministic cleanup
       return async () => {
         disposed = true;
+        if (telemetryThrottleTimer !== undefined) {
+          clearTimeout(telemetryThrottleTimer);
+          telemetryThrottleTimer = undefined;
+        }
+        pendingTelemetryIncludeModels = false;
+        lastEmittedModelsKey = "";
         eventController.abort();
         void eventIterator?.return?.().catch(() => undefined);
         eventIterator = undefined;
@@ -2981,6 +3316,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         }
         activeSessions.clear();
         activeSwarms.clear();
+        recentSwarms.length = 0;
         client.detachResearchTelemetry();
         rpcEmit = undefined;
         for (const reg of registrations.reverse()) {

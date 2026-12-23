@@ -1,11 +1,16 @@
-import { computeHierarchicalCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
+import {
+  computeCanonicalMessagesPrefixFingerprint,
+  computeHierarchicalCacheKey,
+  createRunId,
+  deduplicateTasks,
+} from "./cache-key.js";
 import type { CheepInfraClient } from "./client.js";
 import {
   formatTenantScopedProjectId,
   type ExperimentRunState,
   type OrchestrationMode,
 } from "./experiment.js";
-import { clampPinTtlS, computePrefixFingerprint, createSwarmId } from "./protocol.js";
+import { clampPinTtlS, createSwarmId, type PrefixFingerprint } from "./protocol.js";
 import type { ResearchTelemetryRecorder, TokenTotalsBucket } from "./research-telemetry.js";
 import { canonicalizeToolDefinitions } from "./stabilizer.js";
 import type {
@@ -18,6 +23,7 @@ import type {
 } from "./types.js";
 import {
   WRITE_TOOL_NAMES,
+  buildDefaultReadOnlyPolicy,
   buildResearchGatherPlan,
   type AnyWorkerRoleId,
   type WorkerOwnershipPolicy,
@@ -76,6 +82,8 @@ export interface ContextAcquisitionRunOptions {
   researchTools?: ChatToolDefinition[];
   executeResearchTool?: SwarmToolExecutor;
   researchMaxTurns?: number;
+  researchWorkerWorkspaces?: Map<string, string>;
+  requireDirtyCheck?: boolean;
   mainTools?: ChatToolDefinition[];
   executeMainTool?: SwarmToolExecutor;
   mainMaxTurns?: number;
@@ -290,6 +298,7 @@ export interface IncrementalPrefillStats {
   prefillWarmAlignedTokensLast: number | null;
   lastCompletedWarmAffinityToken?: string;
   lastCompletedWarmMessages?: ChatMessage[];
+  lastWarmedPrefixFingerprint?: PrefixFingerprint;
   intervals: Array<{ start: number; end: number }>;
 }
 
@@ -324,6 +333,7 @@ export class IncrementalPrefillQueue {
   private warmAlignedTokensLast: number | null = null;
   private lastAffinityToken?: string;
   private lastWarmMessages?: ChatMessage[];
+  private lastWarmedPrefixFingerprint?: PrefixFingerprint;
   private readonly intervals: Array<{ start: number; end: number }> = [];
 
   constructor(opts: {
@@ -389,8 +399,7 @@ export class IncrementalPrefillQueue {
     const payloadMessages = this.assembler.snapshotMessages();
     const charsSnapshot = this.assembler.getMessageCharCount();
     const prefixText = this.assembler.buildCanonicalPrefixText();
-    const toolsText = this.tools.length > 0 ? `\n\0\ntools:${JSON.stringify(this.tools)}` : "";
-    const fp = computePrefixFingerprint(prefixText + toolsText);
+    const fp = computeCanonicalMessagesPrefixFingerprint(payloadMessages, this.tools);
 
     this.dirty = false;
     this.pendingCoalesceCount = 0;
@@ -422,6 +431,7 @@ export class IncrementalPrefillQueue {
           this.warmSucceeded += 1;
           this.lastWarmedChars = charsSnapshot;
           this.lastWarmMessages = payloadMessages;
+          this.lastWarmedPrefixFingerprint = fp;
           if (res.affinityToken) {
             this.lastAffinityToken = res.affinityToken;
           }
@@ -490,6 +500,9 @@ export class IncrementalPrefillQueue {
       prefillWarmAlignedTokensLast: this.warmAlignedTokensLast,
       ...(this.lastAffinityToken ? { lastCompletedWarmAffinityToken: this.lastAffinityToken } : {}),
       ...(this.lastWarmMessages ? { lastCompletedWarmMessages: this.lastWarmMessages } : {}),
+      ...(this.lastWarmedPrefixFingerprint
+        ? { lastWarmedPrefixFingerprint: this.lastWarmedPrefixFingerprint }
+        : {}),
       intervals: [...this.intervals],
     };
   }
@@ -538,10 +551,14 @@ export async function runContextAcquisitionPipeline(
   }).cacheKey;
 
   const modelMeta = opts.client.getCachedModel(opts.model);
-  const pinTtlS = clampPinTtlS(
-    opts.pinTtlS ?? 60,
-    Math.min(120, modelMeta?.prefixCache?.maxPinTtlS ?? 120),
-  );
+  const cacheSharing = expCfg?.cacheControls?.cacheSharing !== false;
+  const cachePinning = expCfg?.cacheControls?.cachePinning !== false;
+  const pinTtlS = cachePinning
+    ? clampPinTtlS(
+        opts.pinTtlS ?? 60,
+        Math.min(120, modelMeta?.prefixCache?.maxPinTtlS ?? 120),
+      )
+    : 0;
 
   const canonicalMainTools = (
     Array.isArray(opts.mainTools) && opts.mainTools.length > 0
@@ -551,11 +568,22 @@ export async function runContextAcquisitionPipeline(
 
   const plan =
     opts.researchTasks && opts.researchTasks.length > 0
-      ? {
-          tasks: deduplicateTasks(opts.researchTasks),
-          policies: opts.researchPolicies ?? new Map<string, WorkerOwnershipPolicy>(),
-          workerCount: opts.researchTasks.length,
-        }
+      ? (() => {
+          const deduped = deduplicateTasks(opts.researchTasks);
+          const policies = new Map<string, WorkerOwnershipPolicy>();
+          for (const t of deduped) {
+            const explicit = opts.researchPolicies?.get(t.id);
+            policies.set(
+              t.id,
+              explicit ?? buildDefaultReadOnlyPolicy(t.id, t.roleType ?? "research_read_only"),
+            );
+          }
+          return {
+            tasks: deduped,
+            policies,
+            workerCount: deduped.length,
+          };
+        })()
       : buildResearchGatherPlan({
           taskId: opts.taskId,
           taskTitle: opts.taskTitle,
@@ -582,21 +610,28 @@ export async function runContextAcquisitionPipeline(
   });
 
   const isPrefillMode = opts.mode === "research_gather_prefill";
-  const prefillQueue = isPrefillMode
-    ? new IncrementalPrefillQueue({
-        client: opts.client,
-        model: opts.model,
-        cacheKey: mainCacheKey,
-        tools: canonicalMainTools,
-        swarmId: mainSwarmId,
-        sessionId,
-        pinTtlS,
-        minNewTokens: prefillMinNewTokens,
-        assembler,
-        researchTelemetry: opts.researchTelemetry,
-        signal: opts.signal,
-      })
-    : undefined;
+  if (isPrefillMode && !cacheSharing) {
+    opts.researchTelemetry?.recordFallback({
+      kind: "prefill_warm_skipped_cache_sharing_disabled",
+      detail: "Skipping incremental /v1/prefix/warm calls because cacheControls.cacheSharing=false.",
+    });
+  }
+  const prefillQueue =
+    isPrefillMode && cacheSharing
+      ? new IncrementalPrefillQueue({
+          client: opts.client,
+          model: opts.model,
+          cacheKey: mainCacheKey,
+          tools: canonicalMainTools,
+          swarmId: mainSwarmId,
+          sessionId,
+          pinTtlS,
+          minNewTokens: prefillMinNewTokens,
+          assembler,
+          researchTelemetry: opts.researchTelemetry,
+          signal: opts.signal,
+        })
+      : undefined;
 
   const seenCompleted = new Set<string>();
   const workerCompletionTimestampsMs: number[] = [];
@@ -677,6 +712,10 @@ export async function runContextAcquisitionPipeline(
         role: "worker",
         hierarchyDepth: 1,
         workerPolicies: plan.policies,
+        workerWorkspaces: opts.researchWorkerWorkspaces,
+        requireDirtyCheck:
+          opts.requireDirtyCheck ??
+          Boolean(opts.researchWorkerWorkspaces && opts.researchWorkerWorkspaces.size > 0),
         singleImplementerOnly: true,
         checkDirtyFiles: opts.checkDirtyFiles,
         runState: opts.runState,
@@ -760,6 +799,9 @@ export async function runContextAcquisitionPipeline(
     ...assembledMessages,
     { role: "user", content: implTrigger },
   ];
+  const mainPrefixFingerprint =
+    prefillStats.lastWarmedPrefixFingerprint ??
+    computeCanonicalMessagesPrefixFingerprint(mainInitialMessages, canonicalMainTools);
 
   const mainWorkerId = `${opts.taskId}_main_impl`;
   let timeToFirstEditMs: number | null = null;
@@ -820,6 +862,7 @@ export async function runContextAcquisitionPipeline(
         swarmId: mainSwarmId,
         cacheKey: mainCacheKey,
         affinityToken: prefillStats.lastCompletedWarmAffinityToken,
+        prefixFingerprint: mainPrefixFingerprint,
         stabilizePrompt: false,
         pinTtlS,
         parentAgentId: rootSessionId,
@@ -842,6 +885,7 @@ export async function runContextAcquisitionPipeline(
         swarmId: mainSwarmId,
         cacheKey: mainCacheKey,
         affinityToken: prefillStats.lastCompletedWarmAffinityToken,
+        prefixFingerprint: mainPrefixFingerprint,
         stabilizePrompt: false,
         pinTtlS,
         parentAgentId: rootSessionId,

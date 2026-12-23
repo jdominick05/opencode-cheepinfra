@@ -1,19 +1,28 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { promisify } from "node:util";
 import {
   CheepInfraClient,
   buildEightWorkerPlan,
   buildResearchGatherPlan,
+  buildWorkerPoliciesFromTasks,
+  checkWorkerToolPermission,
   createExperimentSnapshot,
   createHeadlessExperimentRunner,
-  createTreatmentConfig,
   resolveConfig,
+  revertUnauthorizedFiles,
   runContextAcquisitionPipeline,
   validateResearchEventLine,
   validateResearchReceipt,
   type ChatToolDefinition,
 } from "../core/index.js";
+
+const execFileAsync = promisify(execFile);
 
 function startServer(
   handler: (req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>,
@@ -660,6 +669,16 @@ describe("context-acquisition pipeline & ownership guardrails (v0.7.0-rc1)", () 
         capturedHeaders["x-cheepinfra-affinity-token"],
         `aff_warm_${warmBodies.length}`,
       );
+      assert.equal(
+        capturedHeaders["x-cheepinfra-prefix-hash"],
+        lastWarm.headers["x-cheepinfra-prefix-hash"],
+        "Main turn 1 x-cheepinfra-prefix-hash MUST match the final /v1/prefix/warm call",
+      );
+      assert.equal(
+        capturedHeaders["x-cheepinfra-prefix-bytes"],
+        lastWarm.headers["x-cheepinfra-prefix-bytes"],
+        "Main turn 1 x-cheepinfra-prefix-bytes MUST match the final /v1/prefix/warm call",
+      );
       assert.ok((lastWarm.body.pin_ttl_s ?? 0) <= 120);
 
       const ca = out.receipt.measured.contextAcquisition!;
@@ -828,6 +847,424 @@ describe("context-acquisition pipeline & ownership guardrails (v0.7.0-rc1)", () 
       assert.ok(res.evidenceBriefs.length >= 1 && res.evidenceBriefs.length < 4, `Expected partial briefs (1..3), got ${res.evidenceBriefs.length}`);
     } finally {
       await slowMock.close();
+    }
+  });
+
+  it("denies shell tools for all canWrite=false roles (including test_investigator) and enforces read-only policies on custom researchTasks", async () => {
+    const plan = buildResearchGatherPlan({
+      taskId: "SH",
+      taskTitle: "Shell denial test",
+      workerCount: 4,
+    });
+    const testInv = plan.policies.get("sh_test_investigator")!;
+    assert.equal(testInv.canWrite, false);
+    assert.equal(testInv.canRunTests, true);
+
+    for (const shellTool of ["bash", "shell", "exec", "sh", "terminal", "run_command", "run_shell", "command"]) {
+      const dec = checkWorkerToolPermission(testInv, shellTool);
+      assert.equal(dec.allowed, false, `Expected ${shellTool} denied for test_investigator`);
+    }
+    for (const testTool of ["run_tests", "test", "pytest", "jest", "vitest", "cargo_test", "go_test", "npm_test"]) {
+      const dec = checkWorkerToolPermission(testInv, testTool);
+      assert.equal(dec.allowed, true, `Expected ${testTool} allowed for test_investigator`);
+    }
+
+    // Custom researchTasks without researchPolicies MUST still fail closed on writes & shell
+    let wroteFile = false;
+    let ranShell = false;
+    let seq = 0;
+    const mock = await startServer(async (req, res) => {
+      const url = req.url ?? "/";
+      if (url.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "mc", status: "ready", cheepinfra: { swarm: { enabled: true, max_parallel_agents: 4, optimal_batch_sizes: [1, 4] } } }] }));
+        return;
+      }
+      if (url.includes("/complete")) {
+        req.resume();
+        res.writeHead(204).end();
+        return;
+      }
+      const body = await readJsonBody<{ messages?: Array<{ role: string; content: string | null }> }>(req);
+      const hasTool = Boolean(body.messages?.some((m) => m.role === "tool"));
+      const text = JSON.stringify(body.messages ?? []);
+      const isMain = text.includes("[evidence | role=");
+      const id = ++seq;
+      res.writeHead(200, { "content-type": "application/json" });
+      if (!isMain && !hasTool) {
+        res.end(
+          JSON.stringify({
+            id: `c_${id}`,
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: `tc_${id}`,
+                      type: "function",
+                      function: {
+                        name: text.includes("Custom A") ? "write_file" : "bash",
+                        arguments: JSON.stringify(
+                          text.includes("Custom A")
+                            ? { path: "escape.ts", content: "bad" }
+                            : { command: "rm -rf /" },
+                        ),
+                      },
+                    },
+                  ],
+                },
+                finish_reason: "tool_calls",
+              },
+            ],
+            usage: { prompt_tokens: 30, completion_tokens: 10 },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ id: `c_${id}`, choices: [{ message: { role: "assistant", content: "ok" } }], usage: { prompt_tokens: 40, completion_tokens: 5 } }));
+    });
+    try {
+      const client = new CheepInfraClient(resolveConfig({ baseUrl: mock.baseUrl, autoLoad: false }));
+      await client.discoverModels({ force: true });
+      await runContextAcquisitionPipeline({
+        client,
+        model: "mc",
+        mode: "research_gather",
+        taskId: "cust",
+        taskTitle: "Custom research",
+        taskPrompt: "Inspect safely",
+        researchTasks: [
+          { id: "ca", title: "Custom A", prompt: "Custom A prompt" },
+          { id: "cb", title: "Custom B", prompt: "Custom B prompt" },
+        ],
+        researchTools: [
+          ...READ_WRITE_TOOLS,
+          { type: "function", function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } } } },
+        ],
+        executeResearchTool: async (ctx) => {
+          if (ctx.toolCall.function.name === "write_file") wroteFile = true;
+          if (ctx.toolCall.function.name === "bash") ranShell = true;
+          return "ok";
+        },
+      });
+      assert.equal(wroteFile, false, "Custom research task without researchPolicies must NOT execute write_file");
+      assert.equal(ranShell, false, "Custom research task without researchPolicies must NOT execute bash");
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("skips T2 incremental warms when cacheSharing=false and emits diagnostic fallback", async () => {
+    let warmCalls = 0;
+    const mock = await startServer(async (req, res) => {
+      const url = req.url ?? "/";
+      if (url.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "mnc", status: "ready", cheepinfra: { swarm: { enabled: true, max_parallel_agents: 4, optimal_batch_sizes: [1, 4] }, prefix_cache: { supports_prefix_warm: true } } }] }));
+        return;
+      }
+      if (url.includes("/prefix/warm")) {
+        warmCalls += 1;
+        req.resume();
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (url.includes("/complete")) {
+        req.resume();
+        res.writeHead(204).end();
+        return;
+      }
+      await readJsonBody(req);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "c1", choices: [{ message: { role: "assistant", content: "long ".repeat(140) } }], usage: { prompt_tokens: 100, completion_tokens: 140 } }));
+    });
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: mock.baseUrl, autoLoad: false },
+      });
+      const out = await runner.run({
+        experiment: {
+          experimentId: "exp_t2_nocache",
+          assignedTreatment: "flat_swarm",
+          orchestrationMode: "research_gather_prefill",
+          researchGatherWorkers: 2,
+          cacheControls: { cacheSharing: false, cachePinning: false, prefixInheritance: false, prefixBarrier: "none" },
+        },
+        model: "mnc",
+        tasks: [{ id: "nc1", title: "No cache sharing", prompt: "Inspect" }],
+      });
+      assert.equal(warmCalls, 0, "T2 must skip /v1/prefix/warm when cacheSharing=false");
+      assert.ok(
+        out.receipt.fallbackEvents.some((e) => e.kind === "prefill_warm_skipped_cache_sharing_disabled"),
+        "Expected diagnostic fallback when skipping warms under cacheSharing=false",
+      );
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("isolates research workers in git worktrees without integrating research edits into target repo", async () => {
+    const repoDir = await mkdtemp(path.join(os.tmpdir(), "cheepinfra-res-wt-"));
+    const seenResearchWorktrees: string[] = [];
+    await writeFile(path.join(repoDir, "app.ts"), "export const v = 1;\n", "utf8");
+    await execFileAsync("git", ["init"], { cwd: repoDir });
+    await execFileAsync("git", ["config", "user.email", "test@cheepinfra.local"], { cwd: repoDir });
+    await execFileAsync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    await execFileAsync("git", ["add", "-A"], { cwd: repoDir });
+    await execFileAsync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+    let seq = 0;
+    const mock = await startServer(async (req, res) => {
+      const url = req.url ?? "/";
+      if (url.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "mrw", status: "ready", cheepinfra: { swarm: { enabled: true, max_parallel_agents: 4, optimal_batch_sizes: [1, 4] } } }] }));
+        return;
+      }
+      if (url.includes("/complete")) {
+        req.resume();
+        res.writeHead(204).end();
+        return;
+      }
+      const body = await readJsonBody<{ messages?: Array<{ role: string; content: string | null }> }>(req);
+      const hasTool = Boolean(body.messages?.some((m) => m.role === "tool"));
+      const text = JSON.stringify(body.messages ?? []);
+      const isMain = text.includes("[evidence | role=");
+      const id = ++seq;
+      res.writeHead(200, { "content-type": "application/json" });
+      if (!isMain && !hasTool) {
+        res.end(
+          JSON.stringify({
+            id: `c_${id}`,
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: `tc_${id}`,
+                      type: "function",
+                      function: { name: "read_file", arguments: JSON.stringify({ path: "app.ts" }) },
+                    },
+                  ],
+                },
+                finish_reason: "tool_calls",
+              },
+            ],
+            usage: { prompt_tokens: 30, completion_tokens: 10 },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ id: `c_${id}`, choices: [{ message: { role: "assistant", content: "ok" } }], usage: { prompt_tokens: 40, completion_tokens: 5 } }));
+    });
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: mock.baseUrl, autoLoad: false },
+        executeTool: async (ctx) => {
+          if (ctx.worktreePath && !ctx.workerId.endsWith("_main_impl")) {
+            seenResearchWorktrees.push(ctx.worktreePath);
+            assert.notEqual(
+              path.resolve(ctx.worktreePath),
+              path.resolve(repoDir),
+              "Research worker must run inside an isolated worktree, NOT target repoDir",
+            );
+          }
+          return "content";
+        },
+      });
+      const out = await runner.run({
+        experiment: {
+          experimentId: "exp_res_wt",
+          assignedTreatment: "flat_swarm",
+          orchestrationMode: "research_gather",
+          researchGatherWorkers: 2,
+          toolPermissions: "edit_isolated",
+        },
+        model: "mrw",
+        tasks: [{ id: "rw1", title: "Gather isolated", prompt: "Inspect app.ts" }],
+        researchTools: [
+          {
+            type: "function",
+            function: {
+              name: "read_file",
+              parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+            },
+          },
+        ],
+        tools: READ_WRITE_TOOLS,
+        worktreeIsolation: { enabled: true, repoDir, applyToTarget: true },
+      });
+      assert.equal(out.completedCount, 3);
+      assert.equal(seenResearchWorktrees.length, 2);
+      assert.equal(new Set(seenResearchWorktrees).size, 2);
+      // Only main_impl worktree participates in patch integration (research worktrees excluded)
+      assert.equal(out.workspaceIntegration?.workerPatches.length, 1);
+      assert.equal(await readFile(path.join(repoDir, "app.ts"), "utf8"), "export const v = 1;\n");
+    } finally {
+      await mock.close();
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("revertUnauthorizedFiles reverts only unauthorized files while preserving authorized edits and rejecting unsafe paths", async () => {
+    const repoDir = await mkdtemp(path.join(os.tmpdir(), "cheepinfra-revert-"));
+    try {
+      await writeFile(path.join(repoDir, "authorized.ts"), "orig-auth\n", "utf8");
+      await writeFile(path.join(repoDir, "forbidden.ts"), "orig-forb\n", "utf8");
+      await execFileAsync("git", ["init"], { cwd: repoDir });
+      await execFileAsync("git", ["config", "user.email", "test@cheepinfra.local"], { cwd: repoDir });
+      await execFileAsync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      await execFileAsync("git", ["add", "-A"], { cwd: repoDir });
+      await execFileAsync("git", ["commit", "-m", "base"], { cwd: repoDir });
+
+      // Modify authorized file, modify tracked forbidden file, and create untracked forbidden file
+      await writeFile(path.join(repoDir, "authorized.ts"), "edited-auth\n", "utf8");
+      await writeFile(path.join(repoDir, "forbidden.ts"), "mutated-forb\n", "utf8");
+      await writeFile(path.join(repoDir, "sneaky.ts"), "untracked-bad\n", "utf8");
+
+      const errors = await revertUnauthorizedFiles(repoDir, [
+        "forbidden.ts",
+        "sneaky.ts",
+        "../outside.ts",
+        "-badflag",
+      ]);
+      // Unsafe paths must be reported as errors (never swallowed)
+      assert.equal(errors.length, 2);
+      assert.match(errors[0], /parent traversal|unsafe/);
+      assert.match(errors[1], /flag-like|unsafe/);
+
+      // Authorized edit MUST remain intact!
+      assert.equal(await readFile(path.join(repoDir, "authorized.ts"), "utf8"), "edited-auth\n");
+      // Tracked unauthorized edit MUST be restored to HEAD
+      assert.equal(
+        (await readFile(path.join(repoDir, "forbidden.ts"), "utf8")).replace(/\r\n/g, "\n"),
+        "orig-forb\n",
+      );
+      // Untracked unauthorized file MUST be deleted
+      await assert.rejects(() => readFile(path.join(repoDir, "sneaky.ts"), "utf8"));
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates orchestrationMode compatibility and enforces workerPolicies on HeadlessExperimentRunner flat/hierarchical paths", async () => {
+    const mock = await startServer(async (req, res) => {
+      const url = req.url ?? "/";
+      if (url.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "mv", status: "ready", cheepinfra: { swarm: { enabled: true, max_parallel_agents: 8, optimal_batch_sizes: [1, 4, 8] } } }] }));
+        return;
+      }
+      if (url.includes("/complete")) {
+        req.resume();
+        res.writeHead(204).end();
+        return;
+      }
+      await readJsonBody(req);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "cv", choices: [{ message: { role: "assistant", content: "ok" } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+    });
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl: mock.baseUrl, autoLoad: false },
+        executeTool: async () => "ok",
+      });
+
+      // Incompatible (assignedTreatment, orchestrationMode) combinations
+      await assert.rejects(
+        () =>
+          runner.run({
+            experiment: { experimentId: "bad1", assignedTreatment: "single_agent", orchestrationMode: "research_gather" },
+            model: "mv",
+            tasks: [{ id: "t1", title: "T1", prompt: "p" }],
+          }),
+        /Incompatible config/,
+      );
+      await assert.rejects(
+        () =>
+          runner.run({
+            experiment: { experimentId: "bad2", assignedTreatment: "flat_swarm", orchestrationMode: "solo" },
+            model: "mv",
+            tasks: [{ id: "t1", title: "T1", prompt: "p" }],
+          }),
+        /Incompatible config/,
+      );
+      await assert.rejects(
+        () =>
+          runner.run({
+            experiment: { experimentId: "bad3", assignedTreatment: "flat_swarm", orchestrationMode: "research_gather" },
+            model: "mv",
+            tasks: [
+              { id: "t1", title: "T1", prompt: "p1" },
+              { id: "t2", title: "T2", prompt: "p2" },
+            ],
+          }),
+        /tasks\.length === 1/,
+      );
+      await assert.rejects(
+        () =>
+          runner.run({
+            experiment: { experimentId: "bad4", assignedTreatment: "hierarchical_delegation", orchestrationMode: "research_gather_prefill" },
+            model: "mv",
+            branches: [{ id: "b1", title: "B1", tasks: [{ id: "t1", title: "T1", prompt: "p" }] }],
+          }),
+        /rejects non-empty `branches`/,
+      );
+      await assert.rejects(
+        () =>
+          runner.run({
+            experiment: { experimentId: "bad5", assignedTreatment: "single_agent", orchestrationMode: "impl_swarm" },
+            model: "mv",
+            tasks: [{ id: "t1", title: "T1", prompt: "p" }],
+          }),
+        /Incompatible config/,
+      );
+
+      // HeadlessExperimentRunner flat path enforces singleImplementerOnly guardrail when tasks declare ownership
+      const multiPlan = buildEightWorkerPlan({
+        taskId: "HF",
+        taskTitle: "Multi-impl flat",
+        srcFiles: ["a.ts", "b.ts"],
+      });
+      await assert.rejects(
+        () =>
+          runner.run({
+            experiment: { experimentId: "hf_block", assignedTreatment: "flat_swarm", toolPermissions: "full" },
+            model: "mv",
+            tasks: [...multiPlan.tasks],
+            tools: READ_WRITE_TOOLS,
+          }),
+        /Single-implementer guardrail violation/,
+      );
+
+      // Explicit opt-in passes
+      const okOut = await runner.run({
+        experiment: {
+          experimentId: "hf_allow",
+          assignedTreatment: "flat_swarm",
+          toolPermissions: "full",
+          allowMultiImplementer: true,
+        },
+        model: "mv",
+        tasks: [...multiPlan.tasks],
+        tools: READ_WRITE_TOOLS,
+      });
+      assert.equal(okOut.completedCount, 8);
+
+      // buildWorkerPoliciesFromTasks synthesizes read-only defaults for unspecified workers
+      const built = buildWorkerPoliciesFromTasks([
+        { id: "w_impl", title: "Impl", prompt: "edit", roleType: "implementer_core", allowedWriteFiles: ["src/a.ts"] },
+        { id: "w_other", title: "Other", prompt: "read" },
+      ]);
+      assert.equal(built.get("w_impl")?.canWrite, true);
+      assert.equal(built.get("w_other")?.canWrite, false);
+      assert.equal(built.get("w_other")?.permissionMode, "read_only");
+    } finally {
+      await mock.close();
     }
   });
 });

@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { AutoBatchObservation, AutoBatchRecommendation } from "./auto-batch.js";
 import {
   computeBranchKey,
+  computeCanonicalMessagesPrefixFingerprint,
   computeHierarchicalCacheKey,
   computeIsolatedCacheKey,
   createRunId,
@@ -29,6 +31,7 @@ import {
   createLiveAutoBatchTracker,
   createLiveWorkerTrackers,
   resetLiveWorkerForRetry,
+  transitionLiveWorker,
 } from "./live-snapshot.js";
 import {
   buildSwarmRequestHeaders,
@@ -82,7 +85,7 @@ import type { ChatToolCall } from "./sse.js";
 
 const execFileAsync = promisify(execFile);
 
-const RETRYABLE_HTTP_STATUSES = new Set<number>([429, 502, 503]);
+const RETRYABLE_HTTP_STATUSES = new Set<number>([429, 502, 503, 504]);
 const DEFAULT_MAX_TURNS = 6;
 const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
 
@@ -98,9 +101,11 @@ function extractToolTargetPath(args: unknown, worktreePath?: string): string | u
   return normalizeScopedRelPath(trimmed);
 }
 
-async function listGitDirtyFiles(worktreePath: string): Promise<string[]> {
+async function listGitDirtyFilesStrict(
+  worktreePath: string,
+): Promise<{ ok: true; files: string[] } | { ok: false; error: string }> {
   try {
-    const { stdout } = await execFileAsync("git", ["status", "--porcelain"], {
+    const { stdout } = await execFileAsync("git", ["status", "--porcelain", "-uall"], {
       cwd: worktreePath,
       maxBuffer: 1024 * 1024,
     });
@@ -118,15 +123,86 @@ async function listGitDirtyFiles(worktreePath: string): Promise<string[]> {
       const norm = normalizeScopedRelPath(filePart);
       if (norm) out.push(norm);
     }
-    return [...new Set(out)];
-  } catch {
-    return [];
+    return { ok: true, files: [...new Set(out)] };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
-async function revertGitWorktreeChanges(worktreePath: string): Promise<void> {
-  await execFileAsync("git", ["checkout", "--", "."], { cwd: worktreePath }).catch(() => undefined);
-  await execFileAsync("git", ["clean", "-fd"], { cwd: worktreePath }).catch(() => undefined);
+function isSafeRelativeWorktreePath(
+  worktreePath: string,
+  rawRelPath: string,
+): { safe: true; relPath: string; absPath: string } | { safe: false; reason: string } {
+  const relPath = normalizeScopedRelPath(rawRelPath);
+  if (!relPath) {
+    return { safe: false, reason: "empty path" };
+  }
+  if (relPath.startsWith("-")) {
+    return { safe: false, reason: `flag-like path rejected: "${relPath}"` };
+  }
+  if (path.isAbsolute(relPath) || /^[a-zA-Z]:/.test(relPath)) {
+    return { safe: false, reason: `absolute path rejected: "${relPath}"` };
+  }
+  if (relPath.split("/").some((seg) => seg === "..")) {
+    return { safe: false, reason: `parent traversal rejected: "${relPath}"` };
+  }
+  const rootResolved = path.resolve(worktreePath);
+  const absPath = path.resolve(rootResolved, relPath);
+  const relCheck = path.relative(rootResolved, absPath);
+  if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+    return { safe: false, reason: `path escapes worktree root: "${relPath}"` };
+  }
+  return { safe: true, relPath, absPath };
+}
+
+/**
+ * Reverts ONLY the explicitly unauthorized files inside `worktreePath`.
+ * Tracked files are restored with `git checkout HEAD -- <relPath>`; untracked
+ * files are removed with `rm(..., { recursive: true, force: true })`.
+ * Any validation or revert errors are collected and returned (never swallowed).
+ */
+export async function revertUnauthorizedFiles(
+  worktreePath: string,
+  unauthorizedFiles: readonly string[],
+): Promise<string[]> {
+  const errors: string[] = [];
+  for (const rawFile of unauthorizedFiles) {
+    const check = isSafeRelativeWorktreePath(worktreePath, rawFile);
+    if (!check.safe) {
+      errors.push(`unsafe path "${rawFile}": ${check.reason}`);
+      continue;
+    }
+    let isTracked = false;
+    try {
+      await execFileAsync("git", ["ls-files", "--error-unmatch", "--", check.relPath], {
+        cwd: worktreePath,
+      });
+      isTracked = true;
+    } catch {
+      isTracked = false;
+    }
+
+    if (isTracked) {
+      try {
+        await execFileAsync("git", ["checkout", "HEAD", "--", check.relPath], {
+          cwd: worktreePath,
+        });
+      } catch (err) {
+        errors.push(
+          `failed to restore tracked "${check.relPath}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } else {
+      try {
+        await rm(check.absPath, { recursive: true, force: true });
+      } catch (err) {
+        errors.push(
+          `failed to remove untracked "${check.relPath}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+  return errors;
 }
 
 export function computeWaveBarrierMetrics(durationsMs: number[]): {
@@ -636,8 +712,14 @@ export async function runMultiTurnSwarmWaves(
     prefixParts.push(`tools:${JSON.stringify(canonicalTools)}`);
   }
   const prefixText = prefixParts.join("\n\0\n");
-  const prefixFingerprint =
-    cacheSharing && prefixText ? computePrefixFingerprint(prefixText) : undefined;
+  const prefixFingerprint = cacheSharing
+    ? opts.prefixFingerprint ??
+      (prefixText
+        ? computePrefixFingerprint(prefixText)
+        : tasks[0]?.initialMessages && tasks[0].initialMessages.length > 0
+          ? computeCanonicalMessagesPrefixFingerprint(tasks[0].initialMessages, canonicalTools)
+          : undefined)
+    : undefined;
   const prefixBoundaryMsg = cacheSharing && sharedPrefix ? 0 : undefined;
 
   const cacheKey = cacheSharing
@@ -928,8 +1010,7 @@ export async function runMultiTurnSwarmWaves(
         w.status = "cancelled";
         w.error = w.error ?? "Aborted";
         const tr = trackers[w.originalIndex];
-        if (tr) {
-          tr.state = "cancelled";
+        if (tr && transitionLiveWorker(tr, "cancelled")) {
           tr.error = w.error;
           tr.activeTool = undefined;
           tr.finishedAtMs = Date.now();
@@ -1002,6 +1083,7 @@ export async function runMultiTurnSwarmWaves(
       runId,
       swarmId,
       sessionId: opts.sessionId,
+      rootSessionId: opts.rootSessionId,
       model: opts.model,
       mode: "waves",
       executionPath: "runSwarmWaves",
@@ -1310,6 +1392,7 @@ export async function runMultiTurnSwarmWaves(
               let reasoning = "";
               let toolCalls: ChatToolCall[] = [];
               let ttftMs: number | null = null;
+              let ttftRecorded = false;
               let promptTokens = 0;
               let cachedTokens = 0;
               let completionTokens = 0;
@@ -1410,12 +1493,15 @@ export async function runMultiTurnSwarmWaves(
                   ...(useSeed ? { seed: configuredSeed } : {}),
                   ...(effort ? { reasoningEffort: effort } : { reasoningEffort: null }),
                 });
-                tracker.state = "warming";
-                tracker.activeTool = undefined;
-                tracker.turn = turn;
-                tracker.startedAtMs = workerStart;
-                tracker.streamedChars = 0;
-                tracker.currentTurnExactTokens = undefined;
+                if (transitionLiveWorker(tracker, "warming")) {
+                  tracker.activeTool = undefined;
+                  tracker.turn = turn;
+                  tracker.startedAtMs = workerStart;
+                  tracker.streamingStartedAtMs = undefined;
+                  tracker.streamedChars = 0;
+                  tracker.currentTurnExactTokens = undefined;
+                  tracker.turnMaxEffectiveTokens = undefined;
+                }
                 emitWaveProgress(
                   "wave",
                   turn,
@@ -1578,8 +1664,12 @@ export async function runMultiTurnSwarmWaves(
                     }
                     if (evt.firstToken) {
                       prefixKnownWarm = true;
-                      if (ttftMs === null) {
-                        ttftMs = Math.max(0, Date.now() - workerStart);
+                      const firstTokenNow = Date.now();
+                      if (!ttftRecorded) {
+                        ttftRecorded = true;
+                        if (ttftMs === null) {
+                          ttftMs = Math.max(0, firstTokenNow - workerStart);
+                        }
                         tracker.ttftMs = ttftMs;
                         deps.researchTelemetry?.recordRequestTtft({
                           agentId: worker.id,
@@ -1590,8 +1680,10 @@ export async function runMultiTurnSwarmWaves(
                           responseId,
                         });
                       }
-                      if (tracker.state !== "streaming") {
-                        tracker.state = "streaming";
+                      if (tracker.streamingStartedAtMs === undefined) {
+                        tracker.streamingStartedAtMs = firstTokenNow;
+                      }
+                      if (tracker.state !== "streaming" && transitionLiveWorker(tracker, "streaming")) {
                         deps.researchTelemetry?.setAgentState(worker.id, "streaming");
                         emitWaveProgress(
                           "wave",
@@ -1608,19 +1700,31 @@ export async function runMultiTurnSwarmWaves(
                     }
                     if (evt.reasoningDelta) {
                       reasoning += evt.reasoningDelta;
+                      if (tracker.streamingStartedAtMs === undefined) {
+                        tracker.streamingStartedAtMs = Date.now();
+                      }
                       tracker.streamedChars += evt.reasoningDelta.length;
                     }
                     if (evt.contentDelta) {
                       content += evt.contentDelta;
+                      if (tracker.streamingStartedAtMs === undefined) {
+                        tracker.streamingStartedAtMs = Date.now();
+                      }
                       tracker.streamedChars += evt.contentDelta.length;
                     }
                     if (evt.toolCallDeltas && evt.toolCallDeltas.length > 0) {
                       toolAcc.addDeltas(evt.toolCallDeltas);
                       for (const tcDelta of evt.toolCallDeltas) {
                         if (tcDelta.function?.name) {
+                          if (tracker.streamingStartedAtMs === undefined) {
+                            tracker.streamingStartedAtMs = Date.now();
+                          }
                           tracker.streamedChars += tcDelta.function.name.length;
                         }
                         if (tcDelta.function?.arguments) {
+                          if (tracker.streamingStartedAtMs === undefined) {
+                            tracker.streamingStartedAtMs = Date.now();
+                          }
                           tracker.streamedChars += tcDelta.function.arguments.length;
                         }
                       }
@@ -1935,7 +2039,10 @@ export async function runMultiTurnSwarmWaves(
           if (tr) {
             tr.priorExactTokens = w.completionTokens;
             tr.currentTurnExactTokens = undefined;
+            tr.turnMaxEffectiveTokens = undefined;
             tr.streamedChars = 0;
+            tr.streamingStartedAtMs = undefined;
+            tr.startedAtMs = undefined;
             tr.promptTokens = w.promptTokens;
             tr.cachedTokens = w.cachedTokens;
             tr.durationMs = w.durationMs;
@@ -2033,8 +2140,7 @@ export async function runMultiTurnSwarmWaves(
             deps.researchTelemetry?.setAgentState(w.id, outcome.cancelled ? "cancelled" : "error", {
               detail: outcome.error,
             });
-            if (tr) {
-              tr.state = outcome.cancelled ? "cancelled" : "error";
+            if (tr && transitionLiveWorker(tr, outcome.cancelled ? "cancelled" : "error")) {
               tr.error = outcome.error;
               tr.activeTool = undefined;
               tr.finishedAtMs = Date.now();
@@ -2060,14 +2166,16 @@ export async function runMultiTurnSwarmWaves(
             if (turn === maxTurns) {
               w.status = "max_turns";
               w.settled = true;
-              if (tr) {
-                tr.state = "done";
+              if (tr && transitionLiveWorker(tr, "done")) {
                 tr.activeTool = undefined;
                 tr.finishedAtMs = Date.now();
               }
               appendUnansweredToolStubs(w.messages, `Reached maxTurns (${maxTurns})`);
               notifyWorkerSettled(w);
             } else {
+              if (tr) {
+                transitionLiveWorker(tr, "queued");
+              }
               for (const tc of outcome.toolCalls) {
                 turnToolCalls.push({
                   workerIndex: w.originalIndex,
@@ -2088,8 +2196,7 @@ export async function runMultiTurnSwarmWaves(
             w.status = "ok";
             w.settled = true;
             deps.researchTelemetry?.setAgentState(w.id, "done");
-            if (tr) {
-              tr.state = "done";
+            if (tr && transitionLiveWorker(tr, "done")) {
               tr.activeTool = undefined;
               tr.finishedAtMs = Date.now();
             }
@@ -2190,7 +2297,13 @@ export async function runMultiTurnSwarmWaves(
           }
 
           const requeued = toRetry.map((item) => {
-            resetLiveWorkerForRetry(trackers[item.entry.worker.originalIndex]);
+            const w = item.entry.worker;
+            resetLiveWorkerForRetry(trackers[w.originalIndex], {
+              durationMs: w.durationMs,
+              promptTokens: w.promptTokens,
+              cachedTokens: w.cachedTokens,
+              priorExactTokens: w.completionTokens,
+            });
             return {
               ...item.entry,
               attempts: item.isSeedStripRetry ? item.entry.attempts : item.entry.attempts + 1,
@@ -2248,8 +2361,9 @@ export async function runMultiTurnSwarmWaves(
             const tr = trackers[entry.workerIndex];
             if (!tr) return;
             activeToolCounts.set(entry.workerIndex, (activeToolCounts.get(entry.workerIndex) ?? 0) + 1);
-            tr.state = "tool";
-            tr.activeTool = entry.toolCall.function.name;
+            if (transitionLiveWorker(tr, "tool")) {
+              tr.activeTool = entry.toolCall.function.name;
+            }
             emitWaveProgress(
               "tools",
               turn,
@@ -2272,7 +2386,7 @@ export async function runMultiTurnSwarmWaves(
             if (remaining === 0) {
               tr.activeTool = undefined;
               if (!workers[entry.workerIndex]?.settled) {
-                tr.state = "queued";
+                transitionLiveWorker(tr, "queued");
                 deps.researchTelemetry?.setAgentState(entry.workerId, "queued");
               }
             }
@@ -2300,6 +2414,10 @@ export async function runMultiTurnSwarmWaves(
           const workerIndicesWithTools = [
             ...new Set(turnToolCalls.map((tc) => tc.workerIndex)),
           ];
+          const dirtyCheckRequired =
+            opts.requireDirtyCheck === true ||
+            Boolean(opts.workerWorkspaces && opts.workerWorkspaces.size > 0) ||
+            Boolean(opts.getWorkerWorktreePath);
           for (const workerIdx of workerIndicesWithTools) {
             const w = workers[workerIdx];
             if (!w || w.settled) continue;
@@ -2307,11 +2425,44 @@ export async function runMultiTurnSwarmWaves(
             if (!policy) continue;
             const wtPath =
               opts.workerWorkspaces?.get(w.id) ?? opts.getWorkerWorktreePath?.(w.id);
-            const dirtyFiles = opts.checkDirtyFiles
-              ? await opts.checkDirtyFiles(w.id, wtPath)
-              : wtPath
-                ? await listGitDirtyFiles(wtPath)
-                : [];
+
+            let dirtyFiles: string[] = [];
+            let checkError: string | undefined;
+            if (opts.checkDirtyFiles) {
+              try {
+                dirtyFiles = await opts.checkDirtyFiles(w.id, wtPath);
+              } catch (err) {
+                checkError = `dirty-file check threw for worker "${w.id}": ${err instanceof Error ? err.message : String(err)}`;
+              }
+            } else if (wtPath) {
+              const res = await listGitDirtyFilesStrict(wtPath);
+              if (res.ok) {
+                dirtyFiles = res.files;
+              } else if (dirtyCheckRequired) {
+                checkError = `git status failed for worker "${w.id}": ${res.error}`;
+              }
+            } else if (dirtyCheckRequired) {
+              checkError = `missing isolated workspace path for required dirty-file check on worker "${w.id}"`;
+            }
+
+            if (checkError) {
+              const reason = `ownership_violation: ${checkError}`;
+              emitFallback({ kind: "ownership_violation", detail: reason });
+              w.settled = true;
+              w.status = "error";
+              w.error = reason;
+              deps.researchTelemetry?.setAgentState(w.id, "error", { detail: reason });
+              const tr = trackers[w.originalIndex];
+              if (tr) {
+                tr.state = "error";
+                tr.error = reason;
+                tr.activeTool = undefined;
+                tr.finishedAtMs = Date.now();
+              }
+              notifyWorkerSettled(w);
+              continue;
+            }
+
             if (dirtyFiles.length === 0) continue;
             const unauthorized = !policy.canWrite
               ? dirtyFiles
@@ -2319,10 +2470,13 @@ export async function runMultiTurnSwarmWaves(
                   (f) => !policy.allowedWriteFiles.includes(normalizeScopedRelPath(f)),
                 );
             if (unauthorized.length > 0) {
+              let revertErrors: string[] = [];
               if (wtPath && !opts.checkDirtyFiles) {
-                await revertGitWorktreeChanges(wtPath);
+                revertErrors = await revertUnauthorizedFiles(wtPath, unauthorized);
               }
-              const reason = `ownership_violation: worker "${w.id}" (role "${policy.roleId}", ${policy.permissionMode}) mutated unauthorized file(s): [${unauthorized.join(", ")}]`;
+              const revertSuffix =
+                revertErrors.length > 0 ? ` (revert errors: ${revertErrors.join("; ")})` : "";
+              const reason = `ownership_violation: worker "${w.id}" (role "${policy.roleId}", ${policy.permissionMode}) mutated unauthorized file(s): [${unauthorized.join(", ")}]${revertSuffix}`;
               emitFallback({
                 kind: "ownership_violation",
                 detail: reason,

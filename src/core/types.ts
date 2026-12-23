@@ -71,6 +71,7 @@ export interface LiveSwarmSnapshot {
   runId: string;
   swarmId: string;
   sessionId?: string;
+  rootSessionId?: string;
   model: string;
   mode: "single_shot" | "waves";
   executionPath: "runParallelSwarm" | "runSwarmWaves";
@@ -296,6 +297,7 @@ export interface SwarmRunOptions {
   slidingWindowTokens?: number;
   runState?: ExperimentRunState;
   stabilizePrompt?: boolean;
+  prefixFingerprint?: { prefixHash: string; prefixBytes: number };
   signal?: AbortSignal;
   onWorkerComplete?: (result: SwarmTaskResult) => void;
   onProgress?: (progress: SwarmProgressUpdate) => void;
@@ -418,9 +420,11 @@ export interface SwarmWaveRunOptions {
   slidingWindowTokens?: number;
   runState?: ExperimentRunState;
   stabilizePrompt?: boolean;
+  prefixFingerprint?: { prefixHash: string; prefixBytes: number };
   workerPolicies?: ReadonlyMap<string, WorkerOwnershipPolicy>;
   singleImplementerOnly?: boolean;
   allowMultiImplementer?: boolean;
+  requireDirtyCheck?: boolean;
   checkDirtyFiles?: (workerId: string, worktreePath?: string) => Promise<string[]>;
   workerWorkspaces?: Map<string, string>;
   getWorkerWorktreePath?: (workerId: string) => string | undefined;
