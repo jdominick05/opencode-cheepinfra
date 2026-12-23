@@ -16,6 +16,7 @@ import {
   buildSubagentSystemPrompt,
   buildSwarmRequestHeaders,
   buildSwarmSystemGuidance,
+  buildWorkerPoliciesFromTasks,
   canonicalizeToolMap,
   computeHierarchicalCacheKey,
   computeIsolatedCacheKey,
@@ -580,6 +581,7 @@ function parseSwarmInput(
   tools?: string[];
   toolPermissions: ToolPermissionProfile;
   workspaceIsolation: boolean;
+  allowMultiImplementer?: boolean;
   maxTurns: number;
   toolTimeoutMs: number;
   sharedContext?: string;
@@ -609,7 +611,30 @@ function parseSwarmInput(
       throw new Error(`Task "${title}" is missing a non-empty prompt.`);
     }
     const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : undefined;
-    return { id, title, prompt };
+    const rawRoleType =
+      typeof item.role_type === "string" && item.role_type.trim()
+        ? item.role_type.trim()
+        : typeof item.roleType === "string" && item.roleType.trim()
+          ? item.roleType.trim()
+          : undefined;
+    const rawAllowedFiles = item.allowed_write_files ?? item.allowedWriteFiles;
+    let allowedWriteFiles: string[] | undefined;
+    if (rawAllowedFiles !== undefined) {
+      if (!Array.isArray(rawAllowedFiles)) {
+        throw new Error(`Task "${title}" \`allowed_write_files\` must be an array of strings.`);
+      }
+      allowedWriteFiles = rawAllowedFiles
+        .filter((f): f is string => typeof f === "string")
+        .map((f) => f.trim())
+        .filter((f) => f.length > 0);
+    }
+    return {
+      id,
+      title,
+      prompt,
+      ...(rawRoleType ? { roleType: rawRoleType } : {}),
+      ...(allowedWriteFiles !== undefined ? { allowedWriteFiles } : {}),
+    };
   });
 
   let tools: string[] | undefined;
@@ -686,6 +711,12 @@ function parseSwarmInput(
     typeof obj.workspace_isolation === "boolean"
       ? obj.workspace_isolation
       : toolPermissions === "edit_isolated";
+  const allowMultiImplementer =
+    typeof obj.allow_multi_implementer === "boolean"
+      ? obj.allow_multi_implementer
+      : typeof obj.allowMultiImplementer === "boolean"
+        ? obj.allowMultiImplementer
+        : undefined;
 
   return {
     tasks,
@@ -693,6 +724,7 @@ function parseSwarmInput(
     ...(tools !== undefined ? { tools } : {}),
     toolPermissions,
     workspaceIsolation,
+    ...(allowMultiImplementer !== undefined ? { allowMultiImplementer } : {}),
     maxTurns,
     toolTimeoutMs,
     sharedContext: typeof obj.shared_context === "string" ? obj.shared_context : undefined,
@@ -2271,6 +2303,17 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                       id: { type: "string", description: "Optional stable identifier for the subtask." },
                       title: { type: "string", description: "Short label for the subtask." },
                       prompt: { type: "string", description: "Self-contained prompt for this subtask." },
+                      role_type: {
+                        type: "string",
+                        description:
+                          "Optional worker role type (e.g. source_discovery, dependency_tracer, test_investigator, architecture_analyst, implementer_core).",
+                      },
+                      allowed_write_files: {
+                        type: "array",
+                        items: { type: "string" },
+                        description:
+                          "Optional strict relative file allowlist for writable workers. Read-only workers omit or pass [].",
+                      },
                     },
                     required: ["title", "prompt"],
                   },
@@ -2297,6 +2340,11 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   type: "boolean",
                   description:
                     'When true (default when tool_permissions="edit_isolated"), isolate concurrent edits in detached git worktrees and integrate patches cleanly after completion.',
+                },
+                allow_multi_implementer: {
+                  type: "boolean",
+                  description:
+                    "Optional explicit opt-in to allow >1 scoped_source writable worker in the same swarm wave (default false; single-implementer guardrail fails closed).",
                 },
                 max_turns: {
                   type: "integer",
@@ -2714,6 +2762,15 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
 
                 try {
                 const normalizedTasks = deduplicateTasks(parsed.tasks);
+                const hasOwnershipFields = normalizedTasks.some(
+                  (t) =>
+                    t.roleType !== undefined ||
+                    (Array.isArray(t.allowedWriteFiles) && t.allowedWriteFiles.length > 0),
+                );
+                const workerPolicies =
+                  hasOwnershipFields || parsed.toolPermissions === "read_only"
+                    ? buildWorkerPoliciesFromTasks(normalizedTasks, { readOnlyByDefault: true })
+                    : undefined;
                 if (worktreeManager) {
                   for (let i = 0; i < normalizedTasks.length; i += 1) {
                     const t = normalizedTasks[i];
@@ -2732,6 +2789,12 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
                   tasks: normalizedTasks,
                   tools: bridgedDefs,
                   workerWorkspaces,
+                  ...(workerPolicies ? { workerPolicies } : {}),
+                  singleImplementerOnly: config.singleImplementerOnly,
+                  ...(parsed.allowMultiImplementer !== undefined
+                    ? { allowMultiImplementer: parsed.allowMultiImplementer }
+                    : {}),
+                  requireDirtyCheck: Boolean(worktreeManager),
                   sharedContext: resolvedSharedContext,
                   maxTurns: parsed.maxTurns,
                   toolTimeoutMs: parsed.toolTimeoutMs,

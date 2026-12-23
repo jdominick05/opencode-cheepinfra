@@ -36,10 +36,32 @@ export const VALID_TITLE_HELPER_POLICIES: readonly TitleHelperPolicy[] = Object.
   "cap",
 ]);
 
+export type SerializationOrder = "worker_sequential" | "turn_interleaved";
+
+export const VALID_SERIALIZATION_ORDERS: readonly SerializationOrder[] = Object.freeze([
+  "worker_sequential",
+  "turn_interleaved",
+]);
+
+export type OrchestrationMode =
+  | "solo"
+  | "research_gather"
+  | "research_gather_prefill"
+  | "impl_swarm";
+
+export const VALID_ORCHESTRATION_MODES: readonly OrchestrationMode[] = Object.freeze([
+  "solo",
+  "research_gather",
+  "research_gather_prefill",
+  "impl_swarm",
+]);
+
 const VALID_T2_CAPS = new Set<number>([2, 4, 8]);
 const VALID_TREATMENT_ID_SET = new Set<string>(VALID_TREATMENT_IDS);
 const VALID_EFFORT_SET = new Set<string>(VALID_REASONING_EFFORT_LEVELS);
 const VALID_TITLE_POLICY_SET = new Set<string>(VALID_TITLE_HELPER_POLICIES);
+const VALID_SERIALIZATION_ORDER_SET = new Set<string>(VALID_SERIALIZATION_ORDERS);
+const VALID_ORCHESTRATION_MODE_SET = new Set<string>(VALID_ORCHESTRATION_MODES);
 
 export interface ExperimentCacheControls {
   cacheSharing: boolean;
@@ -55,6 +77,7 @@ export interface ResearchExperimentConfig {
   assignedTreatment: TopologyTreatment;
   delegationEnabled?: boolean;
   fixedGlobalConcurrencyCap?: number;
+  serializationOrder?: SerializationOrder;
   perModelConcurrencyCaps?: Record<string, number>;
   enforceDiscoveredModelCaps?: boolean;
   adaptiveBatching?: boolean;
@@ -79,6 +102,14 @@ export interface ResearchExperimentConfig {
   allowedTools?: string[];
   deniedTools?: string[];
   requireVerification?: boolean;
+  orchestrationMode?: OrchestrationMode;
+  researchGatherWorkers?: number;
+  maxBriefChars?: number;
+  gatherDeadlineMs?: number;
+  prefillMinNewTokens?: number;
+  singleImplementerOnly?: boolean;
+  allowMultiImplementer?: boolean;
+  avoidDeadZoneBuckets?: number[];
 }
 
 export interface UnsupportedControlNotice {
@@ -138,6 +169,7 @@ export interface NormalizedExperimentConfig {
   readonly assignedTreatment: TopologyTreatment;
   readonly delegationEnabled: boolean;
   readonly fixedGlobalConcurrencyCap?: number;
+  readonly serializationOrder?: SerializationOrder;
   readonly perModelConcurrencyCaps?: Readonly<Record<string, number>>;
   readonly enforceDiscoveredModelCaps?: boolean;
   readonly adaptiveBatching: boolean;
@@ -162,6 +194,14 @@ export interface NormalizedExperimentConfig {
   readonly allowedTools?: readonly string[];
   readonly deniedTools?: readonly string[];
   readonly requireVerification?: boolean;
+  readonly orchestrationMode?: OrchestrationMode;
+  readonly researchGatherWorkers?: number;
+  readonly maxBriefChars?: number;
+  readonly gatherDeadlineMs?: number;
+  readonly prefillMinNewTokens?: number;
+  readonly singleImplementerOnly?: boolean;
+  readonly allowMultiImplementer?: boolean;
+  readonly avoidDeadZoneBuckets?: readonly number[];
 }
 
 export interface ExperimentConfigSnapshot {
@@ -270,6 +310,7 @@ export function createTreatmentConfig(
         assignedTreatment: "flat_swarm",
         delegationEnabled: true,
         fixedGlobalConcurrencyCap: 1,
+        serializationOrder: overrides.serializationOrder ?? "worker_sequential",
         adaptiveBatching: false,
       };
     case "T2": {
@@ -469,6 +510,18 @@ export function createExperimentSnapshot(
 
   const perModelConcurrencyCaps = normalizeModelCaps(raw.perModelConcurrencyCaps);
   const fixedGlobalConcurrencyCap = cleanPositiveInt(raw.fixedGlobalConcurrencyCap);
+  let serializationOrder: SerializationOrder | undefined;
+  if (raw.serializationOrder !== undefined) {
+    if (
+      typeof raw.serializationOrder !== "string" ||
+      !VALID_SERIALIZATION_ORDER_SET.has(raw.serializationOrder)
+    ) {
+      throw new Error(
+        `Invalid serializationOrder "${String(raw.serializationOrder)}": expected one of ${VALID_SERIALIZATION_ORDERS.join(", ")}.`,
+      );
+    }
+    serializationOrder = raw.serializationOrder as SerializationOrder;
+  }
   const tenantId = cleanString(raw.tenantId);
   const fixedModel = cleanString(raw.fixedModel);
   const strictReasoningEffort = raw.strictReasoningEffort === true;
@@ -533,6 +586,33 @@ export function createExperimentSnapshot(
   const maxHierarchyTasks = cleanPositiveInt(raw.maxHierarchyTasks);
   const allowedTools = cleanStringList(raw.allowedTools);
   const deniedTools = cleanStringList(raw.deniedTools);
+  let orchestrationMode: OrchestrationMode | undefined;
+  if (raw.orchestrationMode !== undefined) {
+    if (
+      typeof raw.orchestrationMode !== "string" ||
+      !VALID_ORCHESTRATION_MODE_SET.has(raw.orchestrationMode)
+    ) {
+      throw new Error(
+        `Invalid orchestrationMode "${String(raw.orchestrationMode)}": expected one of ${VALID_ORCHESTRATION_MODES.join(", ")}.`,
+      );
+    }
+    orchestrationMode = raw.orchestrationMode as OrchestrationMode;
+  }
+  const rawGatherWorkers = cleanPositiveInt(raw.researchGatherWorkers);
+  const researchGatherWorkers =
+    rawGatherWorkers !== undefined ? Math.max(2, Math.min(8, rawGatherWorkers)) : undefined;
+  const maxBriefChars = cleanPositiveInt(raw.maxBriefChars);
+  const gatherDeadlineMs = cleanPositiveInt(raw.gatherDeadlineMs);
+  const prefillMinNewTokens = cleanNonNegativeInt(raw.prefillMinNewTokens);
+  const avoidDeadZoneBuckets = Array.isArray(raw.avoidDeadZoneBuckets)
+    ? [
+        ...new Set(
+          raw.avoidDeadZoneBuckets
+            .filter((b): b is number => typeof b === "number" && Number.isFinite(b) && b >= 2)
+            .map((b) => Math.floor(b)),
+        ),
+      ].sort((a, b) => a - b)
+    : undefined;
 
   // Build hashable normalized fields (without volatile createdAt).
   const providedExpId = cleanString(raw.experimentId);
@@ -543,6 +623,7 @@ export function createExperimentSnapshot(
     assignedTreatment,
     delegationEnabled,
     ...(fixedGlobalConcurrencyCap !== undefined ? { fixedGlobalConcurrencyCap } : {}),
+    ...(serializationOrder ? { serializationOrder } : {}),
     ...(perModelConcurrencyCaps ? { perModelConcurrencyCaps } : {}),
     ...(raw.enforceDiscoveredModelCaps !== undefined
       ? { enforceDiscoveredModelCaps: Boolean(raw.enforceDiscoveredModelCaps) }
@@ -571,6 +652,18 @@ export function createExperimentSnapshot(
     ...(raw.requireVerification !== undefined
       ? { requireVerification: Boolean(raw.requireVerification) }
       : {}),
+    ...(orchestrationMode ? { orchestrationMode } : {}),
+    ...(researchGatherWorkers !== undefined ? { researchGatherWorkers } : {}),
+    ...(maxBriefChars !== undefined ? { maxBriefChars } : {}),
+    ...(gatherDeadlineMs !== undefined ? { gatherDeadlineMs } : {}),
+    ...(prefillMinNewTokens !== undefined ? { prefillMinNewTokens } : {}),
+    ...(raw.singleImplementerOnly !== undefined
+      ? { singleImplementerOnly: Boolean(raw.singleImplementerOnly) }
+      : {}),
+    ...(raw.allowMultiImplementer !== undefined
+      ? { allowMultiImplementer: Boolean(raw.allowMultiImplementer) }
+      : {}),
+    ...(avoidDeadZoneBuckets !== undefined ? { avoidDeadZoneBuckets } : {}),
   };
 
   const experimentId =
@@ -658,6 +751,7 @@ export function applyExperimentControlsToConfig(
       ...(c.fixedGlobalConcurrencyCap !== undefined
         ? { fixedGlobalConcurrencyCap: c.fixedGlobalConcurrencyCap }
         : {}),
+      ...(c.serializationOrder ? { serializationOrder: c.serializationOrder } : {}),
       ...(c.perModelConcurrencyCaps
         ? { perModelConcurrencyCaps: { ...c.perModelConcurrencyCaps } }
         : {}),
@@ -697,6 +791,24 @@ export function applyExperimentControlsToConfig(
       ...(c.deniedTools ? { deniedTools: [...c.deniedTools] } : {}),
       ...(c.requireVerification !== undefined
         ? { requireVerification: c.requireVerification }
+        : {}),
+      ...(c.orchestrationMode ? { orchestrationMode: c.orchestrationMode } : {}),
+      ...(c.researchGatherWorkers !== undefined
+        ? { researchGatherWorkers: c.researchGatherWorkers }
+        : {}),
+      ...(c.maxBriefChars !== undefined ? { maxBriefChars: c.maxBriefChars } : {}),
+      ...(c.gatherDeadlineMs !== undefined ? { gatherDeadlineMs: c.gatherDeadlineMs } : {}),
+      ...(c.prefillMinNewTokens !== undefined
+        ? { prefillMinNewTokens: c.prefillMinNewTokens }
+        : {}),
+      ...(c.singleImplementerOnly !== undefined
+        ? { singleImplementerOnly: c.singleImplementerOnly }
+        : {}),
+      ...(c.allowMultiImplementer !== undefined
+        ? { allowMultiImplementer: c.allowMultiImplementer }
+        : {}),
+      ...(c.avoidDeadZoneBuckets
+        ? { avoidDeadZoneBuckets: [...c.avoidDeadZoneBuckets] }
         : {}),
     },
   };

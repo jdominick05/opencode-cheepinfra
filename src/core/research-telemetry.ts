@@ -1,9 +1,11 @@
+import type { ContextAcquisitionTelemetry } from "./context-acquisition.js";
 import type { BudgetTransitionEvent, ConcurrencyBudgetSnapshot } from "./concurrency-budget.js";
 import {
   VALID_TREATMENT_IDS,
   computeConfigHash,
   type ExperimentConfigSnapshot,
   type ExperimentFallbackEvent,
+  type OrchestrationMode,
   type TreatmentId,
   type UnsupportedControlNotice,
 } from "./experiment.js";
@@ -44,7 +46,10 @@ export type ResearchEventType =
   | "escalation.raised"
   | "verification.check"
   | "verification.complete"
-  | "workspace.integrate";
+  | "workspace.integrate"
+  | "context.research_complete"
+  | "context.prefill_warm"
+  | "context.first_edit";
 
 export const VALID_EVENT_TYPES: readonly ResearchEventType[] = Object.freeze([
   "experiment.start",
@@ -67,6 +72,9 @@ export const VALID_EVENT_TYPES: readonly ResearchEventType[] = Object.freeze([
   "verification.check",
   "verification.complete",
   "workspace.integrate",
+  "context.research_complete",
+  "context.prefill_warm",
+  "context.first_edit",
 ]);
 
 export interface PluginHookAudit {
@@ -135,6 +143,7 @@ export interface ResearchExperimentReceipt {
   schemaVersion: typeof RESEARCH_SCHEMA_VERSION;
   experimentId: string;
   treatmentId: TreatmentId | null;
+  orchestrationMode?: OrchestrationMode;
   submittedWorkloadHash: string | null;
   parentSuspensionMode: ParentSuspensionMode;
   concurrencyBudgetScope: "plugin_instance_only";
@@ -204,6 +213,7 @@ export interface ResearchExperimentReceipt {
       lastReport?: SwarmVerificationReport;
     };
     workspaceIntegration: WorkspaceIntegrationReport | null;
+    contextAcquisition?: ContextAcquisitionTelemetry;
     physicalBatchOccupancy: {
       peak: number;
       avg: number;
@@ -416,6 +426,7 @@ export class ResearchTelemetryRecorder {
   private verificationRejected = 0;
   private lastVerificationReport?: SwarmVerificationReport;
   private workspaceIntegration: WorkspaceIntegrationReport | null = null;
+  private contextAcquisition: ContextAcquisitionTelemetry | null = null;
   private prefixCeiling: GeneralizedPrefixCeiling | null = null;
   private estimatedInputSavingsUsd: number | null = null;
   private lastBudgetSnapshot: ConcurrencyBudgetSnapshot | null = null;
@@ -1235,6 +1246,18 @@ export class ResearchTelemetryRecorder {
     });
   }
 
+  recordContextAcquisition(telemetry: ContextAcquisitionTelemetry): void {
+    this.contextAcquisition = {
+      ...telemetry,
+      workerCompletionTimestampsMs: [...telemetry.workerCompletionTimestampsMs],
+      tokensByPhase: {
+        research: { ...telemetry.tokensByPhase.research },
+        prefill_warm: { ...telemetry.tokensByPhase.prefill_warm },
+        implementation: { ...telemetry.tokensByPhase.implementation },
+      },
+    };
+  }
+
   recordPrefixCeiling(ceiling: GeneralizedPrefixCeiling | null): void {
     this.prefixCeiling = ceiling;
   }
@@ -1470,6 +1493,9 @@ export class ResearchTelemetryRecorder {
       schemaVersion: RESEARCH_SCHEMA_VERSION,
       experimentId: this.experimentId,
       treatmentId: this.configSnapshot?.treatmentId ?? null,
+      ...(this.configSnapshot?.config.orchestrationMode
+        ? { orchestrationMode: this.configSnapshot.config.orchestrationMode }
+        : {}),
       submittedWorkloadHash: this.submittedWorkloadHash,
       parentSuspensionMode: this.parentSuspensionMode,
       concurrencyBudgetScope: "plugin_instance_only",
@@ -1537,6 +1563,7 @@ export class ResearchTelemetryRecorder {
           ...(this.lastVerificationReport ? { lastReport: this.lastVerificationReport } : {}),
         },
         workspaceIntegration: this.workspaceIntegration,
+        ...(this.contextAcquisition ? { contextAcquisition: this.contextAcquisition } : {}),
         physicalBatchOccupancy,
       },
       derived: {
@@ -1623,6 +1650,7 @@ export class ResearchTelemetryRecorder {
     this.verificationRejected = 0;
     this.lastVerificationReport = undefined;
     this.workspaceIntegration = null;
+    this.contextAcquisition = null;
     this.prefixCeiling = null;
     this.estimatedInputSavingsUsd = null;
     this.lastBudgetSnapshot = null;

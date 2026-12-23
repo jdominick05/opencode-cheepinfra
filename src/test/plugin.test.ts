@@ -4192,4 +4192,173 @@ describe("opencode-cheepinfra plugin & cli", () => {
       await new Promise<void>((resolve) => gatedServer.close(() => resolve()));
     }
   });
+
+  it("cheepinfra_swarm enforces single-implementer guardrail and read-only write blocking via workerPolicies", async () => {
+    let writeExecuted = false;
+    let seq = 0;
+    const srv = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "guard-model",
+                cheepinfra: {
+                  status: "ready",
+                  swarm: { enabled: true, max_parallel_agents: 8, optimal_batch_sizes: [1, 4, 8] },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (url.pathname.includes("/complete")) {
+        req.resume();
+        res.writeHead(204).end();
+        return;
+      }
+      if (url.pathname === "/v1/chat/completions") {
+        const chunks: Buffer[] = [];
+        for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          messages?: Array<{ role: string; content: string | null }>;
+        };
+        const text = JSON.stringify(body.messages ?? []);
+        const hasTool = Boolean(body.messages?.some((m) => m.role === "tool"));
+        const id = ++seq;
+        res.writeHead(200, { "content-type": "application/json" });
+        if (!hasTool && text.includes("TRY_WRITE")) {
+          res.end(
+            JSON.stringify({
+              id: `c_${id}`,
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: `tc_${id}`,
+                        type: "function",
+                        function: { name: "write", arguments: JSON.stringify({ path: "src/secret.ts", content: "x" }) },
+                      },
+                    ],
+                  },
+                  finish_reason: "tool_calls",
+                },
+              ],
+              usage: { prompt_tokens: 20, completion_tokens: 10 },
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            id: `c_${id}`,
+            choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 20, completion_tokens: 5 },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/v1`;
+    const tools = new Map<string, any>();
+    const mockCtx = {
+      location: { directory: process.cwd(), project: { id: "proj_guard_plugin" } },
+      options: { baseUrl: url, autoLoad: false },
+      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      tool: {
+        list: async () => [
+          {
+            name: "read",
+            description: "read file",
+            input: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+            execute: async () => "file-content",
+          },
+          {
+            name: "write",
+            description: "write file",
+            input: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
+            execute: async () => {
+              writeExecuted = true;
+              return "wrote";
+            },
+          },
+        ],
+        transform: async (fn: (editor: any) => void) => {
+          fn({ add: (t: any) => tools.set(t.name, t) });
+          return { dispose: async () => {} };
+        },
+      },
+      command: { transform: async () => ({ dispose: async () => {} }) },
+      session: { get: async () => ({}), hook: async () => ({ dispose: async () => {} }), synthetic: async () => ({}) },
+      rpc: { handle: async () => ({ dispose: async () => {} }), emit: async () => {} },
+    } as unknown as Plugin.Context;
+
+    const plugin = createCheepInfraPlugin({ baseUrl: url, autoLoad: false });
+    const cleanup = await plugin.setup(mockCtx);
+    try {
+      const swarmTool = tools.get("cheepinfra_swarm");
+      // 1. >1 scoped_source implementer MUST fail closed by default
+      await assert.rejects(
+        () =>
+          swarmTool.execute(
+            {
+              mode: "waves",
+              tool_permissions: "full",
+              tools: ["read", "write"],
+              tasks: [
+                { id: "i1", title: "Impl 1", prompt: "edit a", role_type: "implementer_core", allowed_write_files: ["a.ts"] },
+                { id: "i2", title: "Impl 2", prompt: "edit b", role_type: "implementer_integration", allowed_write_files: ["b.ts"] },
+              ],
+            },
+            { sessionID: "ses_guard_1", signal: new AbortController().signal, progress: async () => {} },
+          ),
+        /Single-implementer guardrail violation/,
+      );
+
+      // 2. Explicit allow_multi_implementer: true permits legacy multi-implementer waves
+      const allowedOut = await swarmTool.execute(
+        {
+          mode: "waves",
+          tool_permissions: "full",
+          allow_multi_implementer: true,
+          tools: ["read", "write"],
+          tasks: [
+            { id: "i1", title: "Impl 1", prompt: "edit a", role_type: "implementer_core", allowed_write_files: ["a.ts"] },
+            { id: "i2", title: "Impl 2", prompt: "edit b", role_type: "implementer_integration", allowed_write_files: ["b.ts"] },
+          ],
+        },
+        { sessionID: "ses_guard_2", signal: new AbortController().signal, progress: async () => {} },
+      );
+      assert.match(allowedOut.content as string, /\[ok\] Impl 1/);
+      assert.match(allowedOut.content as string, /\[ok\] Impl 2/);
+
+      // 3. Read-only worker attempting write tool is blocked at dispatch (executor never called)
+      await swarmTool.execute(
+        {
+          mode: "waves",
+          tool_permissions: "full",
+          tools: ["read", "write"],
+          tasks: [
+            { id: "ro1", title: "Read Only", prompt: "TRY_WRITE", role_type: "source_discovery" },
+          ],
+        },
+        { sessionID: "ses_guard_3", signal: new AbortController().signal, progress: async () => {} },
+      );
+      assert.equal(writeExecuted, false, "Read-only worker must NOT execute write tool via cheepinfra_swarm");
+    } finally {
+      await (cleanup as () => Promise<void>)();
+      srv.closeAllConnections?.();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
 });

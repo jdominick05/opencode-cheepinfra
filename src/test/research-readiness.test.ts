@@ -10,11 +10,13 @@ import { runCli } from "../cli.js";
 import {
   CheepInfraClient,
   GlobalConcurrencyBudget,
+  ResearchTelemetryRecorder,
   WorkspaceIsolationManager,
   computeGeneralizedPrefixCeiling,
   createExperimentRunState,
   createExperimentSnapshot,
   createHeadlessExperimentRunner,
+  createTreatmentConfig,
   detectWorkingDirParam,
   resolveConfig,
   rewriteToolArgsForWorktree,
@@ -1540,6 +1542,412 @@ describe("v0.6.0 research readiness suite", () => {
       assert.ok(elapsed < 300, `Expected mid-flight cancel < 300ms, got ${elapsed}ms`);
     } finally {
       await backend.close();
+    }
+  });
+
+  it("T0 tool-loop: runs multi-turn tool calls in isolated worktree while keeping observedTreatment === single_agent", async () => {
+    const repoDir = await initTempGitRepo();
+    let activeRequests = 0;
+    let peakActiveRequests = 0;
+    let turnCount = 0;
+    const seenToolResults: string[] = [];
+
+    const server = http.createServer(async (req, res) => {
+      const url = req.url ?? "/";
+      if (req.method === "GET" && url.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "m1", status: "ready" }] }));
+        return;
+      }
+      if (req.method === "POST" && url.includes("/chat/completions")) {
+        activeRequests += 1;
+        if (activeRequests > peakActiveRequests) peakActiveRequests = activeRequests;
+        try {
+          const chunks: Buffer[] = [];
+          for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            messages?: Array<{ role: string; content: string | null; name?: string }>;
+          };
+          const userMsg = body.messages?.find((m) => m.role === "user")?.content ?? "";
+          const toolMsgs = (body.messages ?? []).filter((m) => m.role === "tool");
+          for (const tm of toolMsgs) {
+            if (tm.content) seenToolResults.push(tm.content);
+          }
+          await new Promise((r) => setTimeout(r, 15));
+          turnCount += 1;
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "x-request-id": `t0-req-${turnCount}`,
+          });
+
+          if (toolMsgs.length === 0) {
+            const targetFile = userMsg.includes("SECOND") ? "second.txt" : "solo.txt";
+            const targetContent = userMsg.includes("SECOND") ? "from-t0-second\n" : "from-t0-solo\n";
+            res.end(
+              JSON.stringify({
+                id: `cmpl-t0-${turnCount}`,
+                choices: [
+                  {
+                    message: {
+                      role: "assistant",
+                      content: null,
+                      tool_calls: [
+                        {
+                          id: `call_write_${turnCount}`,
+                          type: "function",
+                          function: {
+                            name: "write_file",
+                            arguments: JSON.stringify({ path: targetFile, content: targetContent }),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+                usage: { prompt_tokens: 45, completion_tokens: 12 },
+              }),
+            );
+          } else {
+            res.end(
+              JSON.stringify({
+                id: `cmpl-t0-done-${turnCount}`,
+                choices: [{ message: { role: "assistant", content: "T0 multi-turn edit complete" } }],
+                usage: { prompt_tokens: 60, completion_tokens: 8 },
+              }),
+            );
+          }
+          return;
+        } finally {
+          activeRequests -= 1;
+        }
+      }
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+
+    const writeToolDef = {
+      type: "function" as const,
+      function: {
+        name: "write_file",
+        parameters: {
+          type: "object",
+          properties: { path: { type: "string" }, content: { type: "string" } },
+          required: ["path", "content"],
+        },
+      },
+    };
+
+    try {
+      const seenWorktrees: string[] = [];
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl, autoLoad: false },
+        executeTool: async ({ args, worktreePath }) => {
+          const rec = args as { path: string; content: string };
+          assert.ok(worktreePath, "T0 executeTool must receive isolated worktreePath");
+          seenWorktrees.push(worktreePath!);
+          await writeFile(rec.path, rec.content, "utf8");
+          return { ok: true, wrote: path.basename(rec.path) };
+        },
+      });
+
+      const out = await runner.run({
+        experiment: createTreatmentConfig("T0", {
+          experimentId: "exp_t0_tools_wt",
+          toolPermissions: "edit_isolated",
+        }),
+        model: "m1",
+        tools: [writeToolDef],
+        maxTurns: 4,
+        worktreeIsolation: { enabled: true, repoDir, applyToTarget: true },
+        tasks: [
+          { id: "t0_a", title: "T0 First", prompt: "Write FIRST file" },
+          { id: "t0_b", title: "T0 Second", prompt: "Write SECOND file" },
+        ],
+      });
+
+      assert.equal(out.completedCount, 2);
+      assert.equal(out.failedCount, 0);
+      assert.equal(out.cancelledCount, 0);
+      assert.equal(peakActiveRequests, 1, "T0 must never issue concurrent requests");
+      assert.equal(out.receipt.measured.budget?.maxActiveSequences, 1);
+      assert.equal(out.receipt.measured.concurrency.actualSimultaneousPeak, 1);
+      assert.equal(out.configSnapshot.config.delegationEnabled, false);
+      assert.equal(out.receipt.measured.pluginHookAudit?.delegationToolsStripped, true);
+      assert.equal(out.receipt.assignedTreatment, "single_agent");
+      assert.equal(out.receipt.observedTreatment, "single_agent");
+      const endEvent = out.events.find((e) => e.type === "experiment.end");
+      assert.equal(endEvent?.data.observedTreatment, "single_agent");
+      assert.equal(out.events.filter((e) => e.type === "tool.start").length, 2);
+      assert.equal(out.events.filter((e) => e.type === "tool.end").length, 2);
+      assert.ok(seenToolResults.some((s) => s.includes("solo.txt")));
+      assert.ok(seenToolResults.some((s) => s.includes("second.txt")));
+      assert.equal(seenWorktrees.length, 2);
+      assert.equal(out.workspaceIntegration?.integrated, true);
+      assert.equal(out.workspaceIntegration?.workerPatches.length, 2);
+      assert.equal(out.workspaceIntegration?.conflicts.length, 0);
+      assert.equal(await readFile(path.join(repoDir, "solo.txt"), "utf8"), "from-t0-solo\n");
+      assert.equal(await readFile(path.join(repoDir, "second.txt"), "utf8"), "from-t0-second\n");
+      for (const r of out.taskResults) {
+        assert.ok("toolCallsExecuted" in r && r.toolCallsExecuted === 1);
+        assert.ok("turns" in r && r.turns === 2);
+      }
+      const receiptCheck = validateResearchReceipt(out.receipt);
+      assert.equal(receiptCheck.valid, true, receiptCheck.errors.join("; "));
+      for (const line of out.eventsJsonl.trim().split(/\r?\n/)) {
+        const lineCheck = validateResearchEventLine(line);
+        assert.equal(lineCheck.valid, true, lineCheck.errors.join("; "));
+      }
+
+      // T0 without tools preserves existing single-turn runParallelSwarm behavior.
+      const noToolRunner = createHeadlessExperimentRunner({
+        config: { baseUrl, autoLoad: false },
+      });
+      const noToolOut = await noToolRunner.run({
+        experiment: createTreatmentConfig("T0", {
+          experimentId: "exp_t0_no_tools",
+          toolPermissions: "read_only",
+        }),
+        model: "m1",
+        tasks: [{ id: "t0_plain", title: "T0 Plain", prompt: "Answer directly" }],
+      });
+      assert.equal(noToolOut.completedCount, 1);
+      assert.equal(noToolOut.receipt.assignedTreatment, "single_agent");
+      assert.equal(noToolOut.receipt.observedTreatment, "single_agent");
+      assert.equal(noToolOut.events.filter((e) => e.type === "tool.start").length, 0);
+      assert.equal(noToolOut.workspaceIntegration, undefined);
+      assert.equal("toolCallsExecuted" in noToolOut.taskResults[0], false);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("T0 telemetry guard: observedTreatment stays single_agent only for role=solo, depth=0, tasks=1", async () => {
+    const backend = await startMockBackend({ delayMs: 2 });
+    const dummyTool = {
+      type: "function" as const,
+      function: { name: "noop", parameters: { type: "object", properties: {} } },
+    };
+    try {
+      // 1. Strictly solo: role="solo", hierarchyDepth=0, tasks.length=1 -> single_agent
+      const recSolo = new ResearchTelemetryRecorder({ experimentId: "exp_guard_solo" });
+      const cSolo = new CheepInfraClient(resolveConfig({ baseUrl: backend.baseUrl, autoLoad: false }));
+      cSolo.attachResearchTelemetry(recSolo);
+      await cSolo.runSwarmWaves({
+        model: "model-alpha",
+        tasks: [{ id: "s1", title: "S1", prompt: "one" }],
+        tools: [dummyTool],
+        executeTool: async () => ({ ok: true }),
+        role: "solo",
+        hierarchyDepth: 0,
+      });
+      assert.equal(recSolo.getObservedTreatment(), "single_agent");
+
+      // 2. Multi-task solo misconfiguration: tasks.length=2 -> flat_swarm
+      const recMulti = new ResearchTelemetryRecorder({ experimentId: "exp_guard_multi" });
+      const cMulti = new CheepInfraClient(resolveConfig({ baseUrl: backend.baseUrl, autoLoad: false }));
+      cMulti.attachResearchTelemetry(recMulti);
+      await cMulti.runSwarmWaves({
+        model: "model-alpha",
+        tasks: [
+          { id: "m1", title: "M1", prompt: "one" },
+          { id: "m2", title: "M2", prompt: "two" },
+        ],
+        tools: [dummyTool],
+        executeTool: async () => ({ ok: true }),
+        role: "solo",
+        hierarchyDepth: 0,
+      });
+      assert.equal(recMulti.getObservedTreatment(), "flat_swarm");
+
+      // 3. Elevated depth solo misconfiguration: hierarchyDepth=1 -> flat_swarm
+      const recDepth = new ResearchTelemetryRecorder({ experimentId: "exp_guard_depth" });
+      const cDepth = new CheepInfraClient(resolveConfig({ baseUrl: backend.baseUrl, autoLoad: false }));
+      cDepth.attachResearchTelemetry(recDepth);
+      await cDepth.runSwarmWaves({
+        model: "model-alpha",
+        tasks: [{ id: "d1", title: "D1", prompt: "one" }],
+        tools: [dummyTool],
+        executeTool: async () => ({ ok: true }),
+        role: "solo",
+        hierarchyDepth: 1,
+      });
+      assert.equal(recDepth.getObservedTreatment(), "flat_swarm");
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("T1 serializationOrder defaults to worker_sequential (depth-first, zero KV tail thrashing) and supports turn_interleaved ablation", async () => {
+    const t1Default = createTreatmentConfig("T1", { reasoningEffort: "medium" });
+    assert.equal(t1Default.serializationOrder, "worker_sequential");
+    assert.throws(
+      () =>
+        createExperimentSnapshot({
+          assignedTreatment: "flat_swarm",
+          serializationOrder: "bogus" as any,
+        }),
+      /serializationOrder/,
+    );
+
+    const observedOrder: string[] = [];
+    const observedCacheKeys: string[] = [];
+    let inflight = 0;
+    let peakInflight = 0;
+    let seq = 0;
+
+    const server = http.createServer(async (req, res) => {
+      const url = req.url ?? "/";
+      if (req.method === "GET" && url.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "m1", status: "ready" }] }));
+        return;
+      }
+      if (req.method === "POST" && url.includes("/complete")) {
+        req.resume();
+        req.on("end", () => res.writeHead(204).end());
+        return;
+      }
+      if (req.method === "POST" && url.includes("/chat/completions")) {
+        const chunks: Buffer[] = [];
+        for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          messages?: Array<{ role: string; content: string | null }>;
+          prompt_cache_key?: string;
+        };
+        const userText = body.messages?.find((m) => m.role === "user")?.content ?? "";
+        const workerTag = /W1/.test(userText) ? "w1" : /W2/.test(userText) ? "w2" : "w3";
+        const hasToolMsg = Boolean(body.messages?.some((m) => m.role === "tool"));
+        observedOrder.push(workerTag);
+        if (typeof body.prompt_cache_key === "string") {
+          observedCacheKeys.push(body.prompt_cache_key);
+        }
+
+        inflight += 1;
+        if (inflight > peakInflight) peakInflight = inflight;
+        try {
+          await new Promise((r) => setTimeout(r, 8));
+          const callId = `tc_${++seq}`;
+          res.writeHead(200, { "content-type": "application/json", "x-request-id": `req_${seq}` });
+          if (!hasToolMsg) {
+            res.end(
+              JSON.stringify({
+                id: `cmpl_${seq}`,
+                choices: [
+                  {
+                    message: {
+                      role: "assistant",
+                      content: null,
+                      tool_calls: [
+                        {
+                          id: callId,
+                          type: "function",
+                          function: { name: "noop_tool", arguments: JSON.stringify({ workdir: "." }) },
+                        },
+                      ],
+                    },
+                    finish_reason: "tool_calls",
+                  },
+                ],
+                usage: { prompt_tokens: 200, completion_tokens: 15, prompt_tokens_details: { cached_tokens: 128 } },
+              }),
+            );
+          } else {
+            res.end(
+              JSON.stringify({
+                id: `cmpl_${seq}`,
+                choices: [{ message: { role: "assistant", content: `done-${workerTag}` }, finish_reason: "stop" }],
+                usage: { prompt_tokens: 260, completion_tokens: 12, prompt_tokens_details: { cached_tokens: 200 } },
+              }),
+            );
+          }
+        } finally {
+          inflight = Math.max(0, inflight - 1);
+        }
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+    const noopTools = [
+      {
+        type: "function" as const,
+        function: {
+          name: "noop_tool",
+          parameters: { type: "object", properties: { workdir: { type: "string" } }, required: ["workdir"] },
+        },
+      },
+    ];
+    const tasks = [
+      { id: "w1", title: "Worker 1", prompt: "Task W1" },
+      { id: "w2", title: "Worker 2", prompt: "Task W2" },
+      { id: "w3", title: "Worker 3", prompt: "Task W3" },
+    ];
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl, autoLoad: false },
+        executeTool: async () => "ok",
+      });
+
+      // 1. Default T1: worker_sequential (depth-first)
+      const seqOut = await runner.run({
+        experiment: createTreatmentConfig("T1", {
+          experimentId: "exp_t1_worker_seq",
+          reasoningEffort: "medium",
+          strictReasoningEffort: true,
+        }),
+        model: "m1",
+        sharedContext: "SHARED_PREFIX",
+        tasks,
+        tools: noopTools,
+        maxTurns: 4,
+      });
+      assert.deepEqual(observedOrder, ["w1", "w1", "w2", "w2", "w3", "w3"]);
+      assert.equal(peakInflight, 1);
+      assert.equal(seqOut.completedCount, 3);
+      assert.equal(seqOut.receipt.assignedTreatment, "flat_swarm");
+      assert.equal(seqOut.receipt.observedTreatment, "flat_swarm");
+      assert.equal(seqOut.receipt.measured.concurrency.actualSimultaneousPeak, 1);
+      assert.equal(new Set(observedCacheKeys).size, 1, "All sequential workers share the cohort prefix cache key");
+      for (const r of seqOut.taskResults) {
+        assert.ok("turns" in r && r.turns === 2);
+      }
+
+      // 2. Explicit turn_interleaved ablation (breadth-first round-robin)
+      observedOrder.length = 0;
+      observedCacheKeys.length = 0;
+      peakInflight = 0;
+      const ilvOut = await runner.run({
+        experiment: createTreatmentConfig("T1", {
+          experimentId: "exp_t1_turn_interleaved",
+          reasoningEffort: "medium",
+          strictReasoningEffort: true,
+          serializationOrder: "turn_interleaved",
+        }),
+        model: "m1",
+        sharedContext: "SHARED_PREFIX",
+        tasks,
+        tools: noopTools,
+        maxTurns: 4,
+      });
+      assert.deepEqual(observedOrder, ["w1", "w2", "w3", "w1", "w2", "w3"]);
+      assert.equal(peakInflight, 1);
+      assert.equal(ilvOut.completedCount, 3);
+      assert.equal(ilvOut.receipt.submittedWorkloadHash, seqOut.receipt.submittedWorkloadHash);
+      assert.notEqual(ilvOut.configHash, seqOut.configHash, "configHash must distinguish serializationOrder");
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
     }
   });
 });

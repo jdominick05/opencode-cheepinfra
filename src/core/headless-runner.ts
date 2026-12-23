@@ -2,6 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { computeIsolatedCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
 import { CheepInfraClient } from "./client.js";
+import { runContextAcquisitionPipeline } from "./context-acquisition.js";
 import {
   applyExperimentControlsToConfig,
   computeSubmittedWorkloadHash,
@@ -32,6 +33,12 @@ import {
   type SwarmVerificationReport,
   type SwarmWaveWorkerResult,
 } from "./types.js";
+import {
+  buildDefaultReadOnlyPolicy,
+  buildResearchGatherPlan,
+  buildWorkerPoliciesFromTasks,
+  type WorkerOwnershipPolicy,
+} from "./worker-roles.js";
 import {
   PATCH_TOOL_NAMES,
   SHELL_TOOL_NAMES,
@@ -81,6 +88,13 @@ export interface HeadlessExperimentSpec {
   pageSizeTokens?: number;
   slidingWindowTokens?: number;
   multiplexTags?: MultiplexCohortTags;
+  researchTasks?: SwarmTaskInput[];
+  researchTools?: ChatToolDefinition[];
+  researchMaxTurns?: number;
+  mainSystemPrompt?: string;
+  mainImplTriggerPrompt?: string;
+  srcFiles?: string[];
+  checkDirtyFiles?: (workerId: string, worktreePath?: string) => Promise<string[]>;
   signal?: AbortSignal;
 }
 
@@ -167,6 +181,40 @@ export class HeadlessExperimentRunner {
     try {
       const snapshot = createExperimentSnapshot(spec.experiment);
       const effectiveConfig = applyExperimentControlsToConfig(this.baseConfig, snapshot);
+
+      // Fail-closed compatibility check between orchestrationMode and assignedTreatment.
+      const declaredMode = snapshot.config.orchestrationMode;
+      const declaredTreatment = snapshot.config.assignedTreatment;
+      if (declaredMode === "solo" && declaredTreatment !== "single_agent") {
+        throw new Error(
+          `Incompatible config: orchestrationMode="solo" requires assignedTreatment="single_agent" (received "${declaredTreatment}").`,
+        );
+      }
+      if (
+        declaredMode === "research_gather" ||
+        declaredMode === "research_gather_prefill"
+      ) {
+        if (declaredTreatment === "single_agent") {
+          throw new Error(
+            `Incompatible config: orchestrationMode="${declaredMode}" cannot be combined with assignedTreatment="single_agent".`,
+          );
+        }
+        if (spec.branches && spec.branches.length > 0) {
+          throw new Error(
+            `Incompatible config: orchestrationMode="${declaredMode}" rejects non-empty \`branches\` (submit exactly one task in \`tasks\`).`,
+          );
+        }
+        if (!Array.isArray(spec.tasks) || spec.tasks.length !== 1) {
+          throw new Error(
+            `Incompatible config: orchestrationMode="${declaredMode}" requires spec.tasks.length === 1 (received ${Array.isArray(spec.tasks) ? spec.tasks.length : 0}).`,
+          );
+        }
+      }
+      if (declaredMode === "impl_swarm" && declaredTreatment === "single_agent") {
+        throw new Error(
+          `Incompatible config: orchestrationMode="impl_swarm" cannot be combined with assignedTreatment="single_agent".`,
+        );
+      }
 
       this.reset({ keepModels: true });
       runClient = new CheepInfraClient(effectiveConfig, this.telemetry, this.fetchImpl);
@@ -314,6 +362,7 @@ export class HeadlessExperimentRunner {
       const allocateWorkspaces = async (
         tasks: Array<{ id: string; title: string }>,
         indexOffset = 0,
+        opts?: { integratePatches?: boolean },
       ): Promise<Map<string, string>> => {
         const localMap = new Map<string, string>();
         if (!worktreeManager) return localMap;
@@ -324,7 +373,9 @@ export class HeadlessExperimentRunner {
             taskIndex: indexOffset + i,
             taskTitle: task.title,
           });
-          allocatedWorkspaces.push(ws);
+          if (opts?.integratePatches !== false) {
+            allocatedWorkspaces.push(ws);
+          }
           workspaceMapByWorkerId.set(task.id, ws.worktreePath);
           localMap.set(task.id, ws.worktreePath);
         }
@@ -335,6 +386,7 @@ export class HeadlessExperimentRunner {
       let verification: SwarmVerificationReport | undefined;
       let workspaceIntegration: WorkspaceIntegrationReport | undefined;
       const treatment = snapshot.config.assignedTreatment;
+      const orchestrationMode = snapshot.config.orchestrationMode;
       const effectiveLcpTokens = spec.lcpTokens ?? snapshot.config.lcpTokens;
       const effectivePageSizeTokens = spec.pageSizeTokens ?? snapshot.config.pageSizeTokens;
       const effectiveSlidingWindowTokens =
@@ -363,7 +415,112 @@ export class HeadlessExperimentRunner {
         delegationToolsStripped: delegationStripped,
       });
 
-      if (treatment === "single_agent") {
+      if (
+        orchestrationMode === "research_gather" ||
+        orchestrationMode === "research_gather_prefill"
+      ) {
+        const primaryTask = spec.tasks![0];
+        const taskId = (primaryTask.id ?? "ctx").trim() || "ctx";
+        const taskTitle = primaryTask.title ?? snapshot.experimentId;
+        const taskPrompt =
+          primaryTask.prompt ?? spec.sharedContext ?? `Complete task: ${taskTitle}`;
+        const mainWorkerId = `${taskId}_main_impl`;
+        const maxBriefChars = Math.max(
+          128,
+          Math.floor(snapshot.config.maxBriefChars ?? 4_000),
+        );
+        const researchWorkerCount = Math.max(
+          2,
+          Math.min(8, Math.floor(snapshot.config.researchGatherWorkers ?? 4)),
+        );
+        const researchPlan =
+          spec.researchTasks && spec.researchTasks.length > 0
+            ? (() => {
+                const deduped = deduplicateTasks(spec.researchTasks);
+                const policies = new Map<string, WorkerOwnershipPolicy>();
+                for (const t of deduped) {
+                  policies.set(
+                    t.id,
+                    buildDefaultReadOnlyPolicy(t.id, t.roleType ?? "research_read_only"),
+                  );
+                }
+                return { tasks: deduped, policies };
+              })()
+            : buildResearchGatherPlan({
+                taskId,
+                taskTitle,
+                taskPrompt,
+                sharedContext: spec.sharedContext,
+                srcFiles: spec.srcFiles,
+                workerCount: researchWorkerCount,
+                maxBriefChars,
+              });
+
+        const researchWorkerWorkspaces =
+          worktreeManager && spec.researchTools && spec.researchTools.length > 0 && this.executeTool
+            ? await allocateWorkspaces(
+                researchPlan.tasks.map((t, i) => ({
+                  id: (t.id ?? "").trim() || `r${i + 1}`,
+                  title: t.title,
+                })),
+                0,
+                { integratePatches: false },
+              )
+            : undefined;
+        const mainWorkerWorkspaces =
+          spec.tools && spec.tools.length > 0 && this.executeTool
+            ? await allocateWorkspaces(
+                [{ id: mainWorkerId, title: taskTitle }],
+                researchPlan.tasks.length,
+              )
+            : new Map<string, string>();
+        const wrappedResearchTool =
+          spec.researchTools && spec.researchTools.length > 0 && this.executeTool
+            ? wrapToolExecutor(this.executeTool, spec.researchTools)
+            : undefined;
+        const pipeRes = await runContextAcquisitionPipeline({
+          client: runClient,
+          model: targetModel,
+          mode: orchestrationMode,
+          taskId,
+          taskTitle,
+          taskPrompt,
+          mainSystemPrompt: spec.mainSystemPrompt ?? spec.sharedContext,
+          mainImplTriggerPrompt: spec.mainImplTriggerPrompt,
+          sharedContext: spec.sharedContext,
+          srcFiles: spec.srcFiles,
+          researchWorkerCount: snapshot.config.researchGatherWorkers,
+          researchTasks: [...researchPlan.tasks],
+          researchPolicies: researchPlan.policies,
+          researchTools: spec.researchTools,
+          executeResearchTool: wrappedResearchTool,
+          researchMaxTurns: spec.researchMaxTurns,
+          researchWorkerWorkspaces,
+          requireDirtyCheck: Boolean(worktreeManager),
+          mainTools: spec.tools,
+          executeMainTool:
+            spec.tools && spec.tools.length > 0 && this.executeTool
+              ? wrapToolExecutor(this.executeTool, spec.tools)
+              : undefined,
+          mainMaxTurns: spec.maxTurns,
+          mainWorkerWorkspaces,
+          toolTimeoutMs: spec.toolTimeoutMs,
+          maxBriefChars: snapshot.config.maxBriefChars,
+          gatherDeadlineMs: snapshot.config.gatherDeadlineMs,
+          prefillMinNewTokens: snapshot.config.prefillMinNewTokens,
+          effort: snapshot.config.reasoningEffort ?? spec.effort,
+          maxTokens: snapshot.config.maxOutputTokens,
+          temperature: snapshot.config.temperature,
+          seed: snapshot.config.seed,
+          sessionId: rootSessionId,
+          rootSessionId,
+          runState,
+          researchTelemetry: runRecorder,
+          checkDirtyFiles: spec.checkDirtyFiles,
+          signal: runController.signal,
+        });
+        taskResults.push(...pipeRes.researchResults, pipeRes.mainResult);
+      } else if (treatment === "single_agent" || orchestrationMode === "solo") {
         // Hard-enforce single-sequence sequential execution without delegation fan-out.
         const rawTasks =
           spec.tasks && spec.tasks.length > 0
@@ -380,7 +537,8 @@ export class HeadlessExperimentRunner {
 
         runClient.getConcurrencyBudget().setMaxActiveSequences(1);
         const expCacheSharing = snapshot.config.cacheControls.cacheSharing;
-        for (const task of tasks) {
+        for (let taskIndex = 0; taskIndex < tasks.length; taskIndex += 1) {
+          const task = tasks[taskIndex];
           if (runController.signal.aborted || runState.budgetExceededReason) {
             taskResults.push({
               id: task.id,
@@ -398,33 +556,62 @@ export class HeadlessExperimentRunner {
             });
             continue;
           }
-          const singleRes = await runClient.runParallelSwarm({
-            model: targetModel,
-            tasks: [task],
-            sharedContext: spec.sharedContext,
-            effort: snapshot.config.reasoningEffort ?? spec.effort,
-            maxTokens: snapshot.config.maxOutputTokens,
-            temperature: snapshot.config.temperature,
-            seed: snapshot.config.seed,
-            sessionId: rootSessionId,
-            parentAgentId: rootSessionId,
-            rootSessionId,
-            role: "solo",
-            hierarchyDepth: 0,
-            ...prefixOpts,
-            runState,
-            ...(expCacheSharing
-              ? {}
-              : {
-                  cacheKey: computeIsolatedCacheKey({
-                    experimentId: snapshot.experimentId,
-                    runId: rootSessionId,
-                    workerId: task.id,
-                  }),
+          const cacheKeyOpts = expCacheSharing
+            ? {}
+            : {
+                cacheKey: computeIsolatedCacheKey({
+                  experimentId: snapshot.experimentId,
+                  runId: rootSessionId,
+                  workerId: task.id,
                 }),
-            signal: runController.signal,
-          });
-          taskResults.push(...singleRes.results);
+              };
+          if (spec.tools && spec.tools.length > 0 && this.executeTool) {
+            const workerWorkspaces = await allocateWorkspaces([task], taskIndex);
+            const waveRes = await runClient.runSwarmWaves({
+              model: targetModel,
+              tasks: [task],
+              tools: spec.tools,
+              executeTool: wrapToolExecutor(this.executeTool, spec.tools),
+              workerWorkspaces,
+              sharedContext: spec.sharedContext,
+              maxTurns: spec.maxTurns,
+              toolTimeoutMs: spec.toolTimeoutMs,
+              effort: snapshot.config.reasoningEffort ?? spec.effort,
+              maxTokens: snapshot.config.maxOutputTokens,
+              temperature: snapshot.config.temperature,
+              seed: snapshot.config.seed,
+              sessionId: rootSessionId,
+              parentAgentId: rootSessionId,
+              rootSessionId,
+              role: "solo",
+              hierarchyDepth: 0,
+              ...prefixOpts,
+              runState,
+              ...cacheKeyOpts,
+              signal: runController.signal,
+            });
+            taskResults.push(...waveRes.results);
+          } else {
+            const singleRes = await runClient.runParallelSwarm({
+              model: targetModel,
+              tasks: [task],
+              sharedContext: spec.sharedContext,
+              effort: snapshot.config.reasoningEffort ?? spec.effort,
+              maxTokens: snapshot.config.maxOutputTokens,
+              temperature: snapshot.config.temperature,
+              seed: snapshot.config.seed,
+              sessionId: rootSessionId,
+              parentAgentId: rootSessionId,
+              rootSessionId,
+              role: "solo",
+              hierarchyDepth: 0,
+              ...prefixOpts,
+              runState,
+              ...cacheKeyOpts,
+              signal: runController.signal,
+            });
+            taskResults.push(...singleRes.results);
+          }
         }
       } else if (
         treatment === "hierarchical_delegation" &&
@@ -492,6 +679,15 @@ export class HeadlessExperimentRunner {
             );
             const branchModel = branch.model ?? targetModel!;
             if (branch.tools && branch.tools.length > 0 && this.executeTool) {
+              const branchHasOwnership = resolvedTasks.some(
+                (t) =>
+                  t.roleType !== undefined ||
+                  (Array.isArray(t.allowedWriteFiles) && t.allowedWriteFiles.length > 0),
+              );
+              const branchPolicies =
+                branchHasOwnership || snapshot.config.toolPermissions === "read_only"
+                  ? buildWorkerPoliciesFromTasks(resolvedTasks, { readOnlyByDefault: true })
+                  : undefined;
               const branchWorkspaces = await allocateWorkspaces(
                 resolvedTasks,
                 branchOffsets[branchIdx],
@@ -502,6 +698,14 @@ export class HeadlessExperimentRunner {
                 tools: branch.tools,
                 executeTool: wrapToolExecutor(this.executeTool, branch.tools),
                 workerWorkspaces: branchWorkspaces,
+                ...(branchPolicies ? { workerPolicies: branchPolicies } : {}),
+                singleImplementerOnly: snapshot.config.singleImplementerOnly,
+                allowMultiImplementer:
+                  orchestrationMode === "impl_swarm"
+                    ? true
+                    : snapshot.config.allowMultiImplementer,
+                requireDirtyCheck: Boolean(worktreeManager),
+                checkDirtyFiles: spec.checkDirtyFiles,
                 sharedContext: inherited.sharedContext,
                 maxTurns: branch.maxTurns ?? spec.maxTurns,
                 toolTimeoutMs: spec.toolTimeoutMs,
@@ -563,6 +767,15 @@ export class HeadlessExperimentRunner {
         }
 
         if (spec.tools && spec.tools.length > 0 && this.executeTool) {
+          const hasOwnership = tasks.some(
+            (t) =>
+              t.roleType !== undefined ||
+              (Array.isArray(t.allowedWriteFiles) && t.allowedWriteFiles.length > 0),
+          );
+          const workerPolicies =
+            hasOwnership || snapshot.config.toolPermissions === "read_only"
+              ? buildWorkerPoliciesFromTasks(tasks, { readOnlyByDefault: true })
+              : undefined;
           const workerWorkspaces = await allocateWorkspaces(tasks, 0);
           const waveRes = await runClient.runSwarmWaves({
             model: targetModel,
@@ -570,6 +783,14 @@ export class HeadlessExperimentRunner {
             tools: spec.tools,
             executeTool: wrapToolExecutor(this.executeTool, spec.tools),
             workerWorkspaces,
+            ...(workerPolicies ? { workerPolicies } : {}),
+            singleImplementerOnly: snapshot.config.singleImplementerOnly,
+            allowMultiImplementer:
+              orchestrationMode === "impl_swarm"
+                ? true
+                : snapshot.config.allowMultiImplementer,
+            requireDirtyCheck: Boolean(worktreeManager),
+            checkDirtyFiles: spec.checkDirtyFiles,
             sharedContext: spec.sharedContext,
             maxTurns: spec.maxTurns,
             toolTimeoutMs: spec.toolTimeoutMs,
