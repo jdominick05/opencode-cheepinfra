@@ -982,17 +982,31 @@ export async function runMultiTurnSwarmWaves(
     }
 
     let prefixKnownWarm = barrierMode === "warm" || barrierMode === "coalesce";
+    const workerSequential =
+      expCfg?.serializationOrder === "worker_sequential" &&
+      !adaptiveBatching &&
+      fixedWaveCap === 1 &&
+      batchSize >= 2;
+    const workerBatches: WorkerState[][] = workerSequential
+      ? workers.map((w) => [w])
+      : [workers];
 
-    for (let turn = 1; turn <= maxTurns; turn += 1) {
-      const activeWorkers = workers.filter((w) => !w.settled);
-      if (activeWorkers.length === 0) break;
+    for (const batchWorkers of workerBatches) {
       if (masterController.signal.aborted) {
         cancelUnsettled();
         break;
       }
+      for (let turn = 1; turn <= maxTurns; turn += 1) {
+        const activeWorkers = batchWorkers.filter((w) => !w.settled);
+        if (activeWorkers.length === 0) break;
+        if (masterController.signal.aborted) {
+          cancelUnsettled();
+          break;
+        }
 
-      turnsExecuted = turn;
-      const activeCount = activeWorkers.length;
+        turnsExecuted = workerSequential ? turnsExecuted + 1 : turn;
+        const activeCount = activeWorkers.length;
+        const swarmRemainingCount = workers.filter((w) => !w.settled).length;
       const turnFirstWaveId = `w_${globalWaveCount + 1}`;
       const queue: PendingTurnWorker[] = activeWorkers.map((worker) => ({
         worker,
@@ -1177,8 +1191,8 @@ export async function runMultiTurnSwarmWaves(
                   ...(cacheSharing ? { swarmId } : {}),
                   branchKey: worker.branchKey,
                   waveId,
-                  swarmSize: activeCount,
-                  swarmRemaining: activeCount,
+                  swarmSize: swarmRemainingCount,
+                  swarmRemaining: swarmRemainingCount,
                   role: opts.role ?? "worker",
                   ...(cacheSharing && prefixFingerprint
                     ? {
@@ -1202,7 +1216,7 @@ export async function runMultiTurnSwarmWaves(
                     role: opts.role ?? "worker",
                     modelId: opts.model,
                     swarmSize: batchSize,
-                    swarmRemaining: activeCount,
+                    swarmRemaining: swarmRemainingCount,
                     sessionId,
                     swarmId,
                     agentId: worker.id,
@@ -2105,6 +2119,7 @@ export async function runMultiTurnSwarmWaves(
           ? { stragglerRatio: turnBarrier.stragglerRatio }
           : {}),
       });
+      }
     }
 
     const results: SwarmWaveWorkerResult[] = workers.map((w) => {

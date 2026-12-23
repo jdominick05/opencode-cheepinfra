@@ -1784,4 +1784,170 @@ describe("v0.6.0 research readiness suite", () => {
       await backend.close();
     }
   });
+
+  it("T1 serializationOrder defaults to worker_sequential (depth-first, zero KV tail thrashing) and supports turn_interleaved ablation", async () => {
+    const t1Default = createTreatmentConfig("T1", { reasoningEffort: "medium" });
+    assert.equal(t1Default.serializationOrder, "worker_sequential");
+    assert.throws(
+      () =>
+        createExperimentSnapshot({
+          assignedTreatment: "flat_swarm",
+          serializationOrder: "bogus" as any,
+        }),
+      /serializationOrder/,
+    );
+
+    const observedOrder: string[] = [];
+    const observedCacheKeys: string[] = [];
+    let inflight = 0;
+    let peakInflight = 0;
+    let seq = 0;
+
+    const server = http.createServer(async (req, res) => {
+      const url = req.url ?? "/";
+      if (req.method === "GET" && url.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "m1", status: "ready" }] }));
+        return;
+      }
+      if (req.method === "POST" && url.includes("/complete")) {
+        req.resume();
+        req.on("end", () => res.writeHead(204).end());
+        return;
+      }
+      if (req.method === "POST" && url.includes("/chat/completions")) {
+        const chunks: Buffer[] = [];
+        for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          messages?: Array<{ role: string; content: string | null }>;
+          prompt_cache_key?: string;
+        };
+        const userText = body.messages?.find((m) => m.role === "user")?.content ?? "";
+        const workerTag = /W1/.test(userText) ? "w1" : /W2/.test(userText) ? "w2" : "w3";
+        const hasToolMsg = Boolean(body.messages?.some((m) => m.role === "tool"));
+        observedOrder.push(workerTag);
+        if (typeof body.prompt_cache_key === "string") {
+          observedCacheKeys.push(body.prompt_cache_key);
+        }
+
+        inflight += 1;
+        if (inflight > peakInflight) peakInflight = inflight;
+        try {
+          await new Promise((r) => setTimeout(r, 8));
+          const callId = `tc_${++seq}`;
+          res.writeHead(200, { "content-type": "application/json", "x-request-id": `req_${seq}` });
+          if (!hasToolMsg) {
+            res.end(
+              JSON.stringify({
+                id: `cmpl_${seq}`,
+                choices: [
+                  {
+                    message: {
+                      role: "assistant",
+                      content: null,
+                      tool_calls: [
+                        {
+                          id: callId,
+                          type: "function",
+                          function: { name: "noop_tool", arguments: JSON.stringify({ workdir: "." }) },
+                        },
+                      ],
+                    },
+                    finish_reason: "tool_calls",
+                  },
+                ],
+                usage: { prompt_tokens: 200, completion_tokens: 15, prompt_tokens_details: { cached_tokens: 128 } },
+              }),
+            );
+          } else {
+            res.end(
+              JSON.stringify({
+                id: `cmpl_${seq}`,
+                choices: [{ message: { role: "assistant", content: `done-${workerTag}` }, finish_reason: "stop" }],
+                usage: { prompt_tokens: 260, completion_tokens: 12, prompt_tokens_details: { cached_tokens: 200 } },
+              }),
+            );
+          }
+        } finally {
+          inflight = Math.max(0, inflight - 1);
+        }
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+    const noopTools = [
+      {
+        type: "function" as const,
+        function: {
+          name: "noop_tool",
+          parameters: { type: "object", properties: { workdir: { type: "string" } }, required: ["workdir"] },
+        },
+      },
+    ];
+    const tasks = [
+      { id: "w1", title: "Worker 1", prompt: "Task W1" },
+      { id: "w2", title: "Worker 2", prompt: "Task W2" },
+      { id: "w3", title: "Worker 3", prompt: "Task W3" },
+    ];
+    try {
+      const runner = createHeadlessExperimentRunner({
+        config: { baseUrl, autoLoad: false },
+        executeTool: async () => "ok",
+      });
+
+      // 1. Default T1: worker_sequential (depth-first)
+      const seqOut = await runner.run({
+        experiment: createTreatmentConfig("T1", {
+          experimentId: "exp_t1_worker_seq",
+          reasoningEffort: "medium",
+          strictReasoningEffort: true,
+        }),
+        model: "m1",
+        sharedContext: "SHARED_PREFIX",
+        tasks,
+        tools: noopTools,
+        maxTurns: 4,
+      });
+      assert.deepEqual(observedOrder, ["w1", "w1", "w2", "w2", "w3", "w3"]);
+      assert.equal(peakInflight, 1);
+      assert.equal(seqOut.completedCount, 3);
+      assert.equal(seqOut.receipt.assignedTreatment, "flat_swarm");
+      assert.equal(seqOut.receipt.observedTreatment, "flat_swarm");
+      assert.equal(seqOut.receipt.measured.concurrency.actualSimultaneousPeak, 1);
+      assert.equal(new Set(observedCacheKeys).size, 1, "All sequential workers share the cohort prefix cache key");
+      for (const r of seqOut.taskResults) {
+        assert.ok("turns" in r && r.turns === 2);
+      }
+
+      // 2. Explicit turn_interleaved ablation (breadth-first round-robin)
+      observedOrder.length = 0;
+      observedCacheKeys.length = 0;
+      peakInflight = 0;
+      const ilvOut = await runner.run({
+        experiment: createTreatmentConfig("T1", {
+          experimentId: "exp_t1_turn_interleaved",
+          reasoningEffort: "medium",
+          strictReasoningEffort: true,
+          serializationOrder: "turn_interleaved",
+        }),
+        model: "m1",
+        sharedContext: "SHARED_PREFIX",
+        tasks,
+        tools: noopTools,
+        maxTurns: 4,
+      });
+      assert.deepEqual(observedOrder, ["w1", "w2", "w3", "w1", "w2", "w3"]);
+      assert.equal(peakInflight, 1);
+      assert.equal(ilvOut.completedCount, 3);
+      assert.equal(ilvOut.receipt.submittedWorkloadHash, seqOut.receipt.submittedWorkloadHash);
+      assert.notEqual(ilvOut.configHash, seqOut.configHash, "configHash must distinguish serializationOrder");
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
 });

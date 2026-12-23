@@ -36,10 +36,18 @@ export const VALID_TITLE_HELPER_POLICIES: readonly TitleHelperPolicy[] = Object.
   "cap",
 ]);
 
+export type SerializationOrder = "worker_sequential" | "turn_interleaved";
+
+export const VALID_SERIALIZATION_ORDERS: readonly SerializationOrder[] = Object.freeze([
+  "worker_sequential",
+  "turn_interleaved",
+]);
+
 const VALID_T2_CAPS = new Set<number>([2, 4, 8]);
 const VALID_TREATMENT_ID_SET = new Set<string>(VALID_TREATMENT_IDS);
 const VALID_EFFORT_SET = new Set<string>(VALID_REASONING_EFFORT_LEVELS);
 const VALID_TITLE_POLICY_SET = new Set<string>(VALID_TITLE_HELPER_POLICIES);
+const VALID_SERIALIZATION_ORDER_SET = new Set<string>(VALID_SERIALIZATION_ORDERS);
 
 export interface ExperimentCacheControls {
   cacheSharing: boolean;
@@ -55,6 +63,7 @@ export interface ResearchExperimentConfig {
   assignedTreatment: TopologyTreatment;
   delegationEnabled?: boolean;
   fixedGlobalConcurrencyCap?: number;
+  serializationOrder?: SerializationOrder;
   perModelConcurrencyCaps?: Record<string, number>;
   enforceDiscoveredModelCaps?: boolean;
   adaptiveBatching?: boolean;
@@ -138,6 +147,7 @@ export interface NormalizedExperimentConfig {
   readonly assignedTreatment: TopologyTreatment;
   readonly delegationEnabled: boolean;
   readonly fixedGlobalConcurrencyCap?: number;
+  readonly serializationOrder?: SerializationOrder;
   readonly perModelConcurrencyCaps?: Readonly<Record<string, number>>;
   readonly enforceDiscoveredModelCaps?: boolean;
   readonly adaptiveBatching: boolean;
@@ -270,6 +280,7 @@ export function createTreatmentConfig(
         assignedTreatment: "flat_swarm",
         delegationEnabled: true,
         fixedGlobalConcurrencyCap: 1,
+        serializationOrder: overrides.serializationOrder ?? "worker_sequential",
         adaptiveBatching: false,
       };
     case "T2": {
@@ -469,6 +480,18 @@ export function createExperimentSnapshot(
 
   const perModelConcurrencyCaps = normalizeModelCaps(raw.perModelConcurrencyCaps);
   const fixedGlobalConcurrencyCap = cleanPositiveInt(raw.fixedGlobalConcurrencyCap);
+  let serializationOrder: SerializationOrder | undefined;
+  if (raw.serializationOrder !== undefined) {
+    if (
+      typeof raw.serializationOrder !== "string" ||
+      !VALID_SERIALIZATION_ORDER_SET.has(raw.serializationOrder)
+    ) {
+      throw new Error(
+        `Invalid serializationOrder "${String(raw.serializationOrder)}": expected one of ${VALID_SERIALIZATION_ORDERS.join(", ")}.`,
+      );
+    }
+    serializationOrder = raw.serializationOrder as SerializationOrder;
+  }
   const tenantId = cleanString(raw.tenantId);
   const fixedModel = cleanString(raw.fixedModel);
   const strictReasoningEffort = raw.strictReasoningEffort === true;
@@ -543,6 +566,7 @@ export function createExperimentSnapshot(
     assignedTreatment,
     delegationEnabled,
     ...(fixedGlobalConcurrencyCap !== undefined ? { fixedGlobalConcurrencyCap } : {}),
+    ...(serializationOrder ? { serializationOrder } : {}),
     ...(perModelConcurrencyCaps ? { perModelConcurrencyCaps } : {}),
     ...(raw.enforceDiscoveredModelCaps !== undefined
       ? { enforceDiscoveredModelCaps: Boolean(raw.enforceDiscoveredModelCaps) }
@@ -658,6 +682,7 @@ export function applyExperimentControlsToConfig(
       ...(c.fixedGlobalConcurrencyCap !== undefined
         ? { fixedGlobalConcurrencyCap: c.fixedGlobalConcurrencyCap }
         : {}),
+      ...(c.serializationOrder ? { serializationOrder: c.serializationOrder } : {}),
       ...(c.perModelConcurrencyCaps
         ? { perModelConcurrencyCaps: { ...c.perModelConcurrencyCaps } }
         : {}),
