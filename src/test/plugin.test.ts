@@ -4042,4 +4042,154 @@ describe("opencode-cheepinfra plugin & cli", () => {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("auto-pushes models on first telemetry_update and bounds/deduplicates empty-cache getStatus discovery", async () => {
+    let modelsRequests = 0;
+    let hangModels = true;
+    let failInitial = true;
+    let startupReqs = 0;
+    const hangingResponses: http.ServerResponse[] = [];
+    const gatedServer = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v1/models") {
+        if (failInitial) {
+          startupReqs += 1;
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "offline at startup" }));
+          return;
+        }
+        modelsRequests += 1;
+        if (hangModels) {
+          hangingResponses.push(res);
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "meta-models/demo-model",
+                object: "model",
+                name: "Demo Model",
+                cheepinfra: {
+                  status: "ready",
+                  swarm: { enabled: true, max_parallel_agents: 8, optimal_batch_sizes: [1, 8] },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => gatedServer.listen(0, "127.0.0.1", resolve));
+    const gatedBaseUrl = `http://127.0.0.1:${(gatedServer.address() as AddressInfo).port}/v1`;
+
+    const emittedEvents: Array<{ event: string; data: Record<string, any> }> = [];
+    const rpcHandlers: Record<string, (input: any, ctx: any) => Promise<any>> = {};
+    const toolsMap: Record<string, any> = {};
+
+    const mockCtx = {
+      location: { project: { id: "proj_get_status_test" } },
+      options: { baseUrl: gatedBaseUrl, autoLoad: false },
+      provider: {
+        transform: async () => ({ dispose: async () => {} }),
+        reload: async () => {},
+      },
+      agent: {
+        transform: async () => ({ dispose: async () => {} }),
+        reload: async () => {},
+      },
+      tool: {
+        transform: async (fn: (editor: any) => void) => {
+          fn({ add: (t: any) => { toolsMap[t.name] = t; } });
+          return { dispose: async () => {} };
+        },
+      },
+      command: {
+        transform: async () => ({ dispose: async () => {} }),
+      },
+      session: {
+        get: async () => ({}),
+        hook: async () => ({ dispose: async () => {} }),
+        synthetic: async () => ({}),
+      },
+      rpc: {
+        register: async (_def: any, handlers: any) => {
+          Object.assign(rpcHandlers, handlers);
+          return {
+            events: {
+              emit: async (event: string, data: Record<string, any>) => {
+                emittedEvents.push({ event, data });
+              },
+            },
+            dispose: async () => {},
+          };
+        },
+      },
+    } as unknown as Plugin.Context;
+
+    const plugin = createCheepInfraPlugin({ baseUrl: gatedBaseUrl, autoLoad: false });
+    let cleanup: (() => Promise<void>) | undefined;
+    try {
+      cleanup = (await plugin.setup(mockCtx)) as () => Promise<void>;
+      assert.ok(startupReqs >= 1, "Expected startup discovery attempt");
+      failInitial = false;
+      hangModels = true;
+
+      // 1. Concurrent empty-cache getStatus calls deduplicate into 1 shared fetch; caller abort returns promptly;
+      //    non-aborted caller returns bounded by the 2.5s timeout (not 180s).
+      const abortCtrl = new AbortController();
+      const startMs = Date.now();
+      const p1 = rpcHandlers.getStatus({}, { signal: new AbortController().signal, error: {} });
+      const p2 = rpcHandlers.getStatus({}, { signal: new AbortController().signal, error: {} });
+      const pAborted = rpcHandlers.getStatus({}, { signal: abortCtrl.signal, error: {} });
+
+      abortCtrl.abort();
+      const abortedRes = await pAborted;
+      const abortedElapsedMs = Date.now() - startMs;
+      assert.ok(abortedElapsedMs < 1500, `Aborted getStatus must return promptly, took ${abortedElapsedMs}ms`);
+      assert.deepEqual(abortedRes.models, []);
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      const elapsedMs = Date.now() - startMs;
+      assert.equal(modelsRequests, 1, "Concurrent empty-cache getStatus calls must share one /v1/models fetch");
+      assert.ok(elapsedMs < 6000, `Expected bounded empty-cache getStatus timeout (~2.5s), took ${elapsedMs}ms`);
+      assert.deepEqual(r1.models, []);
+      assert.deepEqual(r2.models, []);
+
+      // 2. Follow-up getStatus inside the 10s cooldown does not spawn another fetch
+      await rpcHandlers.getStatus({}, { signal: new AbortController().signal, error: {} });
+      assert.equal(modelsRequests, 1, "Cooldown must prevent repeated empty-cache fetches within 10s");
+
+      // 3. Once models are discovered (via cheepinfra_models list), telemetry_update automatically includes models
+      hangModels = false;
+      emittedEvents.length = 0;
+      await toolsMap.cheepinfra_models.execute(
+        { action: "list" },
+        { sessionID: "ses_1", signal: new AbortController().signal, progress: async () => {} },
+      );
+      const telWithModels = emittedEvents.find(
+        (e) => e.event === "telemetry_update" && Array.isArray(e.data.models) && e.data.models.length === 1,
+      );
+      assert.ok(telWithModels, "Expected telemetry_update to include discovered models");
+      assert.equal(telWithModels!.data.models[0].id, "meta-models/demo-model");
+    } finally {
+      for (const r of hangingResponses) {
+        try {
+          r.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      if (cleanup) {
+        await cleanup();
+      }
+      gatedServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => gatedServer.close(() => resolve()));
+    }
+  });
 });

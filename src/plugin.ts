@@ -995,6 +995,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       let lastTelemetryEmitMs = 0;
       let telemetryThrottleTimer: ReturnType<typeof setTimeout> | undefined;
       let pendingTelemetryIncludeModels = false;
+      let lastEmittedModelsKey = "";
       let inFlightStatusDiscover: Promise<void> | undefined;
       let lastStatusDiscoverAttemptMs = 0;
       const GET_STATUS_DISCOVER_TIMEOUT_MS = 2_500;
@@ -1032,13 +1033,19 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
         if (disposed) return;
         lastTelemetryEmitMs = Date.now();
         const models = client.getCachedModels();
+        const modelsKey = models.map((m) => `${m.id}:${m.status}`).join("|");
+        const shouldIncludeModels =
+          includeModels || (models.length > 0 && modelsKey !== lastEmittedModelsKey);
+        if (shouldIncludeModels) {
+          lastEmittedModelsKey = modelsKey;
+        }
         const autoBatch = buildAutoBatchSummary();
         emitRpcSafe("telemetry_update", {
           telemetry: telemetry.snapshot(models),
           experimentalAutoBatchTps: client.isExperimentalAutoBatchTpsEnabled(),
           ...(autoBatch ? { autoBatch } : {}),
           pluginHookAudit: buildPluginHookAuditSnapshot(),
-          ...(includeModels ? { models: serializeModelsForRpc(models) } : {}),
+          ...(shouldIncludeModels ? { models: serializeModelsForRpc(models) } : {}),
         });
       };
 
@@ -3220,6 +3227,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           telemetryThrottleTimer = undefined;
         }
         pendingTelemetryIncludeModels = false;
+        lastEmittedModelsKey = "";
         eventController.abort();
         void eventIterator?.return?.().catch(() => undefined);
         eventIterator = undefined;

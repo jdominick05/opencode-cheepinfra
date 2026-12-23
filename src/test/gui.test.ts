@@ -1394,6 +1394,9 @@ describe("Live Inspector telemetry clarity, composer pill menu, and worker cap",
       },
     });
 
+    const idleTree = gui.inspector.render(gui.viewMock, { sessionId: "ses_1" });
+    assert.equal(findMetricValue(idleTree, "Global Budget"), "idle (0/8)");
+
     gui.emitSwarmUpdate(
       makeSnapshot(
         {
@@ -1410,7 +1413,7 @@ describe("Live Inspector telemetry clarity, composer pill menu, and worker cap",
     assert.equal(findMetricValue(tree, "Requested"), "6");
     assert.equal(findMetricValue(tree, "Actual Simultaneous"), "5");
     assert.equal(findStatCardValue(tree, "Cache Hit"), "74.5%");
-    assert.equal(findMetricValue(tree, "Global Budget"), "idle (0/8)");
+    assert.equal(findMetricValue(tree, "Global Budget"), "5/8 · peak 5 · reclaimed 0");
   });
 
   it("composer pill menu closes popover before opening Inspector, caps model list at 6, and shows idle badge when totalRequests is 0", async () => {
@@ -1478,6 +1481,68 @@ describe("Live Inspector telemetry clarity, composer pill menu, and worker cap",
     );
     assert.equal(workerCards.length, 16, "Inspector must cap rendered worker cards at 16");
     assert.match(JSON.stringify(inspectorTree), /\+4 more workers/);
+  });
+
+  it("hydrates live Global Budget active slots from active swarms and self-heals empty models on telemetry_update", async () => {
+    let statusCalls = 0;
+    const gui = await setupGui({
+      getStatusHandler: async () => {
+        statusCalls += 1;
+        return {
+          ok: true,
+          json: {
+            providerId: "cheepinfra",
+            baseUrl: "https://api.cheepinfra.com/v1",
+            experimentalAutoBatchTps: false,
+            experimentalAutoBatchObjective: "tasks_per_hour",
+            models: statusCalls >= 2 ? [makeModel({ id: "m1", displayName: "Model One" })] : [],
+            telemetry: makeTelemetry({
+              totalRequests: 10,
+              globalBudget: {
+                maxActiveSequences: 8,
+                currentActive: 0,
+                peakActive: 8,
+                slotReclamations: 1,
+                totalAcquires: 10,
+              },
+            }),
+            activeSwarms: [],
+            recentSwarms: [],
+          },
+        };
+      },
+    });
+
+    assert.equal(statusCalls, 1);
+
+    // Live swarm with 2 simultaneous workers should show 2/8 in Global Budget even if telemetry.currentActive is 0
+    gui.emitSwarmUpdate(
+      makeSnapshot(
+        {
+          sessionId: "ses_1",
+          phase: "swarm",
+          simultaneousWorkers: 2,
+          activeWorkers: 2,
+          completed: 6,
+          total: 8,
+        },
+        gui.nowMs(),
+      ),
+    );
+    const liveInspector = JSON.stringify(gui.inspector.render(gui.viewMock, { sessionId: "ses_1" }));
+    assert.match(liveInspector, /2\/8 · peak 8 · reclaimed 1/);
+
+    // telemetry_update without payload.models while state.models is empty triggers one self-healing hydrate
+    gui.emitTelemetryUpdate({
+      telemetry: makeTelemetry({ totalRequests: 11 }),
+    });
+    await flushAsync();
+    assert.equal(statusCalls, 2, "Expected one self-healing hydrate when models are empty");
+
+    const hydratedMenu = JSON.stringify(
+      gui.pill.renderMenu(gui.viewMock, { sessionId: "ses_1", directory: "/repo" }),
+    );
+    assert.match(hydratedMenu, /Model One/);
   });
 });
 
