@@ -16,4 +16,5 @@ export * from "./worker-roles.js";
 export * from "./research-telemetry.js";
 export * from "./scheduler.js";
 export * from "./client.js";
+export * from "./context-acquisition.js";
 export * from "./headless-runner.js";

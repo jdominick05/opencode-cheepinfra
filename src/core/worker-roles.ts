@@ -10,6 +10,14 @@ export type WorkerRoleId =
   | "security_static_auditor"
   | "verifier_reviewer";
 
+export type ResearchGatherRoleId =
+  | "source_discovery"
+  | "dependency_tracer"
+  | "test_investigator"
+  | "architecture_analyst";
+
+export type AnyWorkerRoleId = WorkerRoleId | ResearchGatherRoleId | (string & {});
+
 export type WorkerRoleCategory =
   | "research"
   | "implementation"
@@ -23,9 +31,9 @@ export type WorkerPermissionMode =
   | "scoped_test"
   | "read_and_test";
 
-export interface WorkerRoleDefinition {
+export interface WorkerRoleDefinition<TId extends string = WorkerRoleId> {
   readonly slotIndex: number;
-  readonly id: WorkerRoleId;
+  readonly id: TId;
   readonly label: string;
   readonly category: WorkerRoleCategory;
   readonly permissionMode: WorkerPermissionMode;
@@ -46,7 +54,7 @@ export const EIGHT_WORKER_ROLE_IDS: readonly WorkerRoleId[] = Object.freeze([
 ]);
 
 /**
- * Canonical 8-slot worker role registry aligned to a full B=8 Cloud TPU
+ * Canonical 8-slot worker role registry aligned to a full B=8
  * continuous-batching bucket. Each role carries a distinct engineering mandate
  * and fail-closed file ownership boundary so all 8 workers can execute
  * simultaneously without git worktree merge conflicts.
@@ -155,7 +163,7 @@ export const WORKER_ROLE_BY_ID: Readonly<Record<WorkerRoleId, WorkerRoleDefiniti
 
 export interface WorkerOwnershipPolicy {
   readonly workerId: string;
-  readonly roleId: WorkerRoleId;
+  readonly roleId: AnyWorkerRoleId;
   readonly category: WorkerRoleCategory;
   readonly permissionMode: WorkerPermissionMode;
   readonly canWrite: boolean;
@@ -171,15 +179,93 @@ export type ToolPermissionDecision =
       reason: string;
     };
 
-const WRITE_TOOL_NAMES = new Set([
+export const WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "write_file",
   "replace_in_file",
   "edit_file",
+  "edit",
+  "write",
+  "multiedit",
   "patch",
   "apply_patch",
+  "delete_file",
+  "remove_file",
 ]);
 
 const TEST_TOOL_NAMES = new Set(["run_tests", "test"]);
+
+const SHELL_BYPASS_TOOL_NAMES = new Set(["bash", "shell", "exec", "sh", "terminal"]);
+
+export const RESEARCH_GATHER_ROLE_IDS: readonly ResearchGatherRoleId[] = Object.freeze([
+  "source_discovery",
+  "dependency_tracer",
+  "test_investigator",
+  "architecture_analyst",
+]);
+
+/**
+ * Canonical 4-role read-only context-acquisition preset designed to feed a
+ * single solo main implementer (`B=1`) with compact, structured evidence.
+ */
+export const RESEARCH_GATHER_ROLES: readonly WorkerRoleDefinition<ResearchGatherRoleId>[] =
+  Object.freeze([
+    Object.freeze({
+      slotIndex: 1,
+      id: "source_discovery",
+      label: "Source Discovery Analyst",
+      category: "research",
+      permissionMode: "read_only",
+      defaultCanWrite: false,
+      canRunTests: false,
+      mandate:
+        "Identify relevant source files, entry points, exported symbols, and exact line ranges (READ-ONLY — do not modify files).",
+    }),
+    Object.freeze({
+      slotIndex: 2,
+      id: "dependency_tracer",
+      label: "Dependency & Caller Tracer",
+      category: "research",
+      permissionMode: "read_only",
+      defaultCanWrite: false,
+      canRunTests: false,
+      mandate:
+        "Trace callers, imports, shared types, and cross-file contracts impacted by the task (READ-ONLY — do not modify files).",
+    }),
+    Object.freeze({
+      slotIndex: 3,
+      id: "test_investigator",
+      label: "Test & Regression Investigator",
+      category: "testing",
+      permissionMode: "read_and_test",
+      defaultCanWrite: false,
+      canRunTests: true,
+      mandate:
+        "Inspect existing unit tests, fixtures, and regression coverage, and report relevant test commands and assertions (READ-ONLY edits; may execute run_tests).",
+    }),
+    Object.freeze({
+      slotIndex: 4,
+      id: "architecture_analyst",
+      label: "Architecture & Constraint Analyst",
+      category: "audit",
+      permissionMode: "read_only",
+      defaultCanWrite: false,
+      canRunTests: false,
+      mandate:
+        "Identify invariants, edge cases, error semantics, security boundaries, and related implementations (READ-ONLY — do not modify files).",
+    }),
+  ]);
+
+export const RESEARCH_GATHER_ROLE_BY_ID: Readonly<
+  Record<ResearchGatherRoleId, WorkerRoleDefinition<ResearchGatherRoleId>>
+> = Object.freeze(
+  RESEARCH_GATHER_ROLES.reduce(
+    (acc, role) => {
+      acc[role.id] = role;
+      return acc;
+    },
+    {} as Record<ResearchGatherRoleId, WorkerRoleDefinition<ResearchGatherRoleId>>,
+  ),
+);
 
 export function normalizeScopedRelPath(raw: string): string {
   return String(raw ?? "")
@@ -190,8 +276,55 @@ export function normalizeScopedRelPath(raw: string): string {
 }
 
 /**
+ * Validates a set of worker ownership policies:
+ * 1. Verifies zero overlapping `allowedWriteFiles` across writable workers.
+ * 2. When `singleImplementerOnly` is active (default: `true` unless
+ *    `allowMultiImplementer: true`), fails closed if more than one worker
+ *    holds `scoped_source` write permissions.
+ */
+export function validateWorkerOwnershipPolicies(
+  policies: ReadonlyMap<string, WorkerOwnershipPolicy> | Iterable<WorkerOwnershipPolicy>,
+  opts?: { singleImplementerOnly?: boolean; allowMultiImplementer?: boolean },
+): void {
+  const singleImplementerOnly =
+    opts?.allowMultiImplementer === true ? false : (opts?.singleImplementerOnly ?? true);
+  const iterable = policies instanceof Map ? policies.values() : policies;
+  const scopedSourceWriters: string[] = [];
+  const ownerByFile = new Map<string, string>();
+
+  for (const pol of iterable) {
+    if (
+      pol.permissionMode === "scoped_source" &&
+      pol.canWrite &&
+      pol.allowedWriteFiles.length > 0
+    ) {
+      scopedSourceWriters.push(pol.workerId);
+    }
+    if (pol.canWrite) {
+      for (const rawFile of pol.allowedWriteFiles) {
+        const f = normalizeScopedRelPath(rawFile);
+        if (!f) continue;
+        const prevOwner = ownerByFile.get(f);
+        if (prevOwner && prevOwner !== pol.workerId) {
+          throw new Error(
+            `Worker ownership overlap: "${f}" is assigned to both "${prevOwner}" and "${pol.workerId}" (fail-closed).`,
+          );
+        }
+        ownerByFile.set(f, pol.workerId);
+      }
+    }
+  }
+
+  if (singleImplementerOnly && scopedSourceWriters.length > 1) {
+    throw new Error(
+      `Single-implementer guardrail violation: ${scopedSourceWriters.length} workers have scoped_source write permissions ([${scopedSourceWriters.join(", ")}]). Keep implementation solo (B=1) or explicitly opt in with allowMultiImplementer: true for legacy impl_swarm ablations.`,
+    );
+  }
+}
+
+/**
  * Fail-closed tool-level permission check enforcing role ownership boundaries
- * across all 8 distinct worker types.
+ * across implementation and read-only research worker roles.
  */
 export function checkWorkerToolPermission(
   policy: WorkerOwnershipPolicy | undefined,
@@ -218,6 +351,14 @@ export function checkWorkerToolPermission(
     };
   }
 
+  if (SHELL_BYPASS_TOOL_NAMES.has(tool) && policy.canWrite === false && !policy.canRunTests) {
+    return {
+      allowed: false,
+      code: "read_only",
+      reason: `Shell tool "${tool}" is disabled for read-only worker "${policy.workerId}" (role "${policy.roleId}", ${policy.permissionMode}) to prevent workspace mutation bypass.`,
+    };
+  }
+
   if (WRITE_TOOL_NAMES.has(tool)) {
     const norm = normalizeScopedRelPath(relativePath ?? "");
     if (!policy.canWrite || policy.allowedWriteFiles.length === 0) {
@@ -239,6 +380,90 @@ export function checkWorkerToolPermission(
   return { allowed: true };
 }
 
+export interface ResearchGatherPlanInput {
+  taskId: string;
+  taskTitle: string;
+  taskPrompt?: string;
+  sharedContext?: string;
+  srcFiles?: string[];
+  workerCount?: number;
+  maxBriefChars?: number;
+}
+
+export interface ResearchGatherPlan {
+  readonly taskId: string;
+  readonly workerCount: number;
+  readonly tasks: readonly SwarmTaskInput[];
+  readonly policies: ReadonlyMap<string, WorkerOwnershipPolicy>;
+  readonly roleIds: readonly AnyWorkerRoleId[];
+}
+
+/**
+ * Expands a task into `N` (default `4`, clamped `2..8`) strict read-only
+ * context-acquisition workers sharing a single canonical prefix. All workers
+ * return compact structured evidence briefs for a single solo main implementer.
+ */
+export function buildResearchGatherPlan(input: ResearchGatherPlanInput): ResearchGatherPlan {
+  const rawPrefix = sanitizeIdPrefix(input.taskId);
+  const prefix = rawPrefix.length > 8 ? rawPrefix.slice(0, 8) : rawPrefix;
+  const rawCount =
+    typeof input.workerCount === "number" && Number.isFinite(input.workerCount)
+      ? Math.floor(input.workerCount)
+      : 4;
+  const workerCount = Math.max(2, Math.min(8, rawCount));
+  const maxBriefChars =
+    typeof input.maxBriefChars === "number" && Number.isFinite(input.maxBriefChars) && input.maxBriefChars > 0
+      ? Math.floor(input.maxBriefChars)
+      : 4_000;
+  const uniqueSrc = [...new Set((input.srcFiles ?? []).map(normalizeScopedRelPath).filter(Boolean))].sort();
+  const scopeLabel = uniqueSrc.length > 0 ? uniqueSrc.join(", ") : "the repository";
+  const taskDetail = input.taskPrompt?.trim() ? ` Task details: ${input.taskPrompt.trim()}` : "";
+
+  const tasks: SwarmTaskInput[] = [];
+  const policies = new Map<string, WorkerOwnershipPolicy>();
+  const roleIds: AnyWorkerRoleId[] = [];
+
+  for (let i = 0; i < workerCount; i += 1) {
+    const baseRole = RESEARCH_GATHER_ROLES[i % RESEARCH_GATHER_ROLES.length];
+    const isExtended = i >= RESEARCH_GATHER_ROLES.length;
+    const roleId: AnyWorkerRoleId = isExtended
+      ? `${baseRole.id}_slice_${Math.floor(i / RESEARCH_GATHER_ROLES.length) + 1}`
+      : baseRole.id;
+    const workerId = `${prefix}_${roleId}`;
+    const canRunTests = isExtended ? false : baseRole.canRunTests;
+    const permissionMode: WorkerPermissionMode = canRunTests ? "read_and_test" : "read_only";
+    const sliceHint = isExtended
+      ? ` Focus on secondary/adjacent files not covered by primary ${baseRole.id} pass.`
+      : "";
+
+    tasks.push({
+      id: workerId,
+      title: `[${baseRole.label}${isExtended ? ` #${Math.floor(i / RESEARCH_GATHER_ROLES.length) + 1}` : ""}] ${input.taskTitle}`,
+      prompt: `Role: ${baseRole.label} (${permissionMode.toUpperCase()} — do not edit or create files). Target scope: ${scopeLabel}. ${baseRole.mandate}${sliceHint}${taskDetail} Return a compact structured evidence brief (<= ${maxBriefChars} chars) with exact file paths, line ranges, key facts, and constraints.`,
+      roleType: roleId,
+      allowedWriteFiles: [],
+    });
+    policies.set(workerId, {
+      workerId,
+      roleId,
+      category: baseRole.category,
+      permissionMode,
+      canWrite: false,
+      canRunTests,
+      allowedWriteFiles: [],
+    });
+    roleIds.push(roleId);
+  }
+
+  return {
+    taskId: input.taskId,
+    workerCount,
+    tasks,
+    policies,
+    roleIds,
+  };
+}
+
 export interface ExistingSubtaskHint {
   id: string;
   title: string;
@@ -253,6 +478,8 @@ export interface EightWorkerPlanInput {
   srcFiles: string[];
   existingSubtasks?: ExistingSubtaskHint[];
   testWriteMode?: "isolated_test_dir" | "read_only";
+  singleImplementerOnly?: boolean;
+  allowMultiImplementer?: boolean;
 }
 
 export interface EightWorkerBranchPlan {
@@ -333,14 +560,19 @@ function partitionImplementerBuckets(
 
 /**
  * Expands a software engineering task into exactly 8 distinct, specialist
- * worker types (`B=8` full TPU bucket utilization) with fail-closed disjoint
+ * worker types (`B=8` full continuous-batching bucket utilization) with fail-closed disjoint
  * file ownership and 100% source-file coverage.
  */
 export function buildEightWorkerPlan(input: EightWorkerPlanInput): EightWorkerPlan {
   const prefix = sanitizeIdPrefix(input.taskId);
   const uniqueSrc = [...new Set((input.srcFiles ?? []).map(normalizeScopedRelPath).filter(Boolean))].sort();
   const testWriteMode = input.testWriteMode ?? "isolated_test_dir";
-  const implBuckets = partitionImplementerBuckets(uniqueSrc, input.existingSubtasks);
+  const singleImplActive =
+    input.singleImplementerOnly === true || input.allowMultiImplementer === false;
+  const implBuckets: Array<{ files: string[]; titleHint?: string; promptHint?: string }> =
+    singleImplActive
+      ? [{ files: [...uniqueSrc] }, { files: [] }, { files: [] }]
+      : partitionImplementerBuckets(uniqueSrc, input.existingSubtasks);
 
   const unitTestFile =
     testWriteMode === "isolated_test_dir"
@@ -487,7 +719,7 @@ export function buildEightWorkerPlan(input: EightWorkerPlanInput): EightWorkerPl
       `buildEightWorkerPlan(${input.taskId}) invariant failed: expected 8 workers, got ${tasks.length}.`,
     );
   }
-  const seenRoles = new Set<WorkerRoleId>();
+  const seenRoles = new Set<AnyWorkerRoleId>();
   const ownerByFile = new Map<string, string>();
   for (const pol of policies.values()) {
     seenRoles.add(pol.roleId);
@@ -511,6 +743,10 @@ export function buildEightWorkerPlan(input: EightWorkerPlanInput): EightWorkerPl
       `buildEightWorkerPlan(${input.taskId}) incomplete coverage: unassigned srcFiles [${missingSrc.join(", ")}].`,
     );
   }
+  validateWorkerOwnershipPolicies(policies, {
+    singleImplementerOnly: singleImplActive,
+    allowMultiImplementer: !singleImplActive,
+  });
 
   const branches: EightWorkerBranchPlan[] = [
     {

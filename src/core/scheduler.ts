@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import path from "node:path";
+import { promisify } from "node:util";
 import type { AutoBatchObservation, AutoBatchRecommendation } from "./auto-batch.js";
 import {
   computeBranchKey,
@@ -69,11 +72,62 @@ import type {
   SwarmWaveTurnSummary,
   SwarmWaveWorkerResult,
 } from "./types.js";
+import {
+  checkWorkerToolPermission,
+  normalizeScopedRelPath,
+  validateWorkerOwnershipPolicies,
+  type WorkerOwnershipPolicy,
+} from "./worker-roles.js";
 import type { ChatToolCall } from "./sse.js";
+
+const execFileAsync = promisify(execFile);
 
 const RETRYABLE_HTTP_STATUSES = new Set<number>([429, 502, 503]);
 const DEFAULT_MAX_TURNS = 6;
 const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
+
+function extractToolTargetPath(args: unknown, worktreePath?: string): string | undefined {
+  const rec = asRecord(args);
+  const raw =
+    rec.path ?? rec.filePath ?? rec.file_path ?? rec.file ?? rec.target;
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const trimmed = raw.trim();
+  if (worktreePath && path.isAbsolute(trimmed)) {
+    return normalizeScopedRelPath(path.relative(worktreePath, trimmed));
+  }
+  return normalizeScopedRelPath(trimmed);
+}
+
+async function listGitDirtyFiles(worktreePath: string): Promise<string[]> {
+  try {
+    const { stdout } = await execFileAsync("git", ["status", "--porcelain"], {
+      cwd: worktreePath,
+      maxBuffer: 1024 * 1024,
+    });
+    const out: string[] = [];
+    for (const line of stdout.split(/\r?\n/)) {
+      if (line.length < 4) continue;
+      let filePart = line.slice(3).trim();
+      const renameIdx = filePart.indexOf(" -> ");
+      if (renameIdx >= 0) {
+        filePart = filePart.slice(renameIdx + 4).trim();
+      }
+      if (filePart.startsWith('"') && filePart.endsWith('"')) {
+        filePart = filePart.slice(1, -1);
+      }
+      const norm = normalizeScopedRelPath(filePart);
+      if (norm) out.push(norm);
+    }
+    return [...new Set(out)];
+  } catch {
+    return [];
+  }
+}
+
+async function revertGitWorktreeChanges(worktreePath: string): Promise<void> {
+  await execFileAsync("git", ["checkout", "--", "."], { cwd: worktreePath }).catch(() => undefined);
+  await execFileAsync("git", ["clean", "-fd"], { cwd: worktreePath }).catch(() => undefined);
+}
 
 export function computeWaveBarrierMetrics(durationsMs: number[]): {
   barrierMs?: number;
@@ -141,6 +195,7 @@ export async function executeToolBarrier(
   opts: {
     toolTimeoutMs: number;
     signal?: AbortSignal;
+    workerPolicies?: ReadonlyMap<string, WorkerOwnershipPolicy>;
     getWorktreePath?: (workerId: string) => string | undefined;
     onToolStart?: (entry: PendingToolCall) => void;
     onToolEnd?: (entry: PendingToolCall) => void;
@@ -198,6 +253,24 @@ export async function executeToolBarrier(
       let content: string;
       opts.onToolStart?.(entry);
       try {
+        const worktreePath = opts.getWorktreePath?.(workerId);
+        if (opts.workerPolicies) {
+          const policy = opts.workerPolicies.get(workerId);
+          const targetPath = extractToolTargetPath(args, worktreePath);
+          const decision = checkWorkerToolPermission(policy, toolCall.function.name, targetPath);
+          if (!decision.allowed) {
+            return {
+              orderIdx,
+              workerIndex,
+              message: {
+                role: "tool" as const,
+                tool_call_id: toolCall.id,
+                name: toolCall.function.name,
+                content: JSON.stringify({ error: decision.reason, code: decision.code }),
+              },
+            };
+          }
+        }
         const result = await new Promise<string | Record<string, unknown>>((resolve, reject) => {
           const onAbort = () => {
             reject(
@@ -211,7 +284,6 @@ export async function executeToolBarrier(
             return;
           }
           signal.addEventListener("abort", onAbort, { once: true });
-          const worktreePath = opts.getWorktreePath?.(workerId);
           Promise.resolve()
             .then(() =>
               executeTool({
@@ -493,6 +565,17 @@ export async function runMultiTurnSwarmWaves(
     throw new Error("cheepinfra swarm waves require at least one task with a non-empty prompt.");
   }
 
+  // Fail-closed ownership & single-implementer validation before launching any workers.
+  if (opts.workerPolicies) {
+    validateWorkerOwnershipPolicies(opts.workerPolicies, {
+      singleImplementerOnly:
+        opts.singleImplementerOnly ??
+        expCfg?.singleImplementerOnly ??
+        deps.config.singleImplementerOnly,
+      allowMultiImplementer: opts.allowMultiImplementer ?? expCfg?.allowMultiImplementer,
+    });
+  }
+
   const maxTurns =
     typeof opts.maxTurns === "number" && Number.isFinite(opts.maxTurns)
       ? Math.max(1, Math.floor(opts.maxTurns))
@@ -538,7 +621,9 @@ export async function runMultiTurnSwarmWaves(
 
   const canonicalTools = (
     Array.isArray(opts.tools) && opts.tools.length > 0
-      ? canonicalizeToolDefinitions(opts.tools)
+      ? opts.stabilizePrompt === false
+        ? [...opts.tools]
+        : canonicalizeToolDefinitions(opts.tools)
       : []
   ) as ChatToolDefinition[];
 
@@ -730,11 +815,17 @@ export async function runMultiTurnSwarmWaves(
   };
 
   const workers: WorkerState[] = tasks.map((task, idx) => {
-    const initialMessages: ChatMessage[] = [];
-    if (sharedPrefix) {
-      initialMessages.push({ role: "system", content: sharedPrefix });
-    }
-    initialMessages.push({ role: "user", content: task.prompt });
+    const initialMessages: ChatMessage[] =
+      task.initialMessages && task.initialMessages.length > 0
+        ? task.initialMessages.map((m) => ({ ...m }))
+        : (() => {
+            const msgs: ChatMessage[] = [];
+            if (sharedPrefix) {
+              msgs.push({ role: "system", content: sharedPrefix });
+            }
+            msgs.push({ role: "user", content: task.prompt });
+            return msgs;
+          })();
     return {
       originalIndex: idx,
       id: task.id,
@@ -763,6 +854,73 @@ export async function runMultiTurnSwarmWaves(
   let currentActiveWorkers = batchSize;
   let currentBatchDisplay = batchSize;
 
+  const emittedWorkerCompletions = new Set<string>();
+  const buildWorkerResult = (w: WorkerState): SwarmWaveWorkerResult => {
+    const tokPerSec =
+      w.completionTokens > 0 && w.durationMs > 0
+        ? Math.round((w.completionTokens / (w.durationMs / 1000)) * 10) / 10
+        : null;
+    return {
+      id: w.id,
+      title: w.title,
+      status: w.settled ? w.status : "cancelled",
+      content: w.content,
+      reasoning: w.reasoning,
+      ...(w.error !== undefined ? { error: w.error } : {}),
+      ttftMs: w.ttftMs,
+      durationMs: w.durationMs,
+      promptTokens: w.promptTokens,
+      cachedTokens: w.cachedTokens,
+      completionTokens: w.completionTokens,
+      tokPerSec,
+      turns: w.turns,
+      toolCallsExecuted: w.toolCallsExecuted,
+      messages: w.messages,
+      ...(w.lastToolCalls !== undefined ? { lastToolCalls: w.lastToolCalls } : {}),
+      ...(w.reportedBatchSize !== undefined ? { reportedBatchSize: w.reportedBatchSize } : {}),
+      ...(w.recommendedBatchSize !== undefined
+        ? { recommendedBatchSize: w.recommendedBatchSize }
+        : {}),
+      ...(w.cacheStatus !== undefined ? { cacheStatus: w.cacheStatus } : {}),
+      ...(w.coalescedWaitMs !== undefined ? { coalescedWaitMs: w.coalescedWaitMs } : {}),
+      ...(w.pinGrantedS !== undefined ? { pinGrantedS: w.pinGrantedS } : {}),
+      ...(w.affinityToken !== undefined ? { affinityToken: w.affinityToken } : {}),
+      ...(w.stragglerBoosted !== undefined ? { stragglerBoosted: w.stragglerBoosted } : {}),
+      ...(w.prefixAlignedTokens !== undefined
+        ? { prefixAlignedTokens: w.prefixAlignedTokens }
+        : {}),
+      ...(w.prefixUnalignedTokens !== undefined
+        ? { prefixUnalignedTokens: w.prefixUnalignedTokens }
+        : {}),
+      ...(w.queueDepth !== undefined ? { queueDepth: w.queueDepth } : {}),
+      ...(w.physicalBatchOccupancy !== undefined
+        ? { physicalBatchOccupancy: w.physicalBatchOccupancy }
+        : {}),
+      ...(w.compiledBatchBucket !== undefined
+        ? { compiledBatchBucket: w.compiledBatchBucket }
+        : {}),
+      ...(w.physicalKvSharedPages !== undefined
+        ? { physicalKvSharedPages: w.physicalKvSharedPages }
+        : {}),
+      ...(w.acceleratorWideOccupancy !== undefined
+        ? { acceleratorWideOccupancy: w.acceleratorWideOccupancy }
+        : {}),
+      ...(w.fanoutBudget !== undefined ? { fanoutBudget: w.fanoutBudget } : {}),
+      ...((w as { backendRequestId?: string }).backendRequestId !== undefined
+        ? { backendRequestId: (w as { backendRequestId?: string }).backendRequestId }
+        : {}),
+      ...((w as { responseId?: string }).responseId !== undefined
+        ? { responseId: (w as { responseId?: string }).responseId }
+        : {}),
+      ...(w.retries > 0 ? { retries: w.retries } : {}),
+    };
+  };
+  const notifyWorkerSettled = (w: WorkerState) => {
+    if (!opts.onWorkerComplete || emittedWorkerCompletions.has(w.id)) return;
+    emittedWorkerCompletions.add(w.id);
+    opts.onWorkerComplete(buildWorkerResult(w));
+  };
+
   const cancelUnsettled = () => {
     for (const w of workers) {
       if (!w.settled) {
@@ -777,6 +935,7 @@ export async function runMultiTurnSwarmWaves(
           tr.finishedAtMs = Date.now();
         }
         appendUnansweredToolStubs(w.messages, "Aborted before tool execution");
+        notifyWorkerSettled(w);
       }
     }
   };
@@ -983,7 +1142,7 @@ export async function runMultiTurnSwarmWaves(
 
     let prefixKnownWarm = barrierMode === "warm" || barrierMode === "coalesce";
     const workerSequential =
-      expCfg?.serializationOrder === "worker_sequential" &&
+      expCfg?.serializationOrder !== "turn_interleaved" &&
       !adaptiveBatching &&
       fixedWaveCap === 1 &&
       batchSize >= 2;
@@ -1569,6 +1728,39 @@ export async function runMultiTurnSwarmWaves(
                 const durationMs = Math.max(1, Date.now() - workerStart);
                 prefixKnownWarm = true;
 
+                if (opts.onWorkerComplete && toolCalls.length === 0) {
+                  // Fire real-time completion callback immediately on terminal turn
+                  // so downstream incremental prefill overlaps slower sibling workers.
+                  const totalComp = worker.completionTokens + completionTokens;
+                  const totalDur = worker.durationMs + durationMs;
+                  const snapshotTokPerSec =
+                    totalComp > 0 && totalDur > 0
+                      ? Math.round((totalComp / (totalDur / 1000)) * 10) / 10
+                      : null;
+                  emittedWorkerCompletions.add(worker.id);
+                  opts.onWorkerComplete({
+                    ...buildWorkerResult(worker),
+                    status: "ok",
+                    content,
+                    reasoning,
+                    ttftMs: worker.ttftMs ?? ttftMs,
+                    durationMs: totalDur,
+                    promptTokens: worker.promptTokens + promptTokens,
+                    cachedTokens: worker.cachedTokens + cachedTokens,
+                    completionTokens: totalComp,
+                    tokPerSec: snapshotTokPerSec,
+                    turns: worker.turns + 1,
+                    messages: [
+                      ...worker.messages,
+                      {
+                        role: "assistant",
+                        content,
+                        ...(reasoning ? { reasoning_content: reasoning } : {}),
+                      },
+                    ],
+                  });
+                }
+
                 deps.researchTelemetry?.recordRequestOutcome({
                   agentId: worker.id,
                   role: opts.role ?? "worker",
@@ -1847,6 +2039,7 @@ export async function runMultiTurnSwarmWaves(
               tr.activeTool = undefined;
               tr.finishedAtMs = Date.now();
             }
+            notifyWorkerSettled(w);
             continue;
           }
 
@@ -1873,6 +2066,7 @@ export async function runMultiTurnSwarmWaves(
                 tr.finishedAtMs = Date.now();
               }
               appendUnansweredToolStubs(w.messages, `Reached maxTurns (${maxTurns})`);
+              notifyWorkerSettled(w);
             } else {
               for (const tc of outcome.toolCalls) {
                 turnToolCalls.push({
@@ -1899,6 +2093,7 @@ export async function runMultiTurnSwarmWaves(
               tr.activeTool = undefined;
               tr.finishedAtMs = Date.now();
             }
+            notifyWorkerSettled(w);
           }
         }
 
@@ -2041,6 +2236,7 @@ export async function runMultiTurnSwarmWaves(
         const barrierRes = await executeToolBarrier(turnToolCalls, opts.executeTool, {
           toolTimeoutMs,
           signal: masterController.signal,
+          workerPolicies: opts.workerPolicies,
           getWorktreePath: (workerId) =>
             opts.workerWorkspaces?.get(workerId) ?? opts.getWorkerWorktreePath?.(workerId),
           onToolStart: (entry) => {
@@ -2100,6 +2296,53 @@ export async function runMultiTurnSwarmWaves(
           ? clampPinTtlS(adaptiveRaw, modelMeta?.prefixCache?.maxPinTtlS)
           : 0;
 
+        if (opts.workerPolicies) {
+          const workerIndicesWithTools = [
+            ...new Set(turnToolCalls.map((tc) => tc.workerIndex)),
+          ];
+          for (const workerIdx of workerIndicesWithTools) {
+            const w = workers[workerIdx];
+            if (!w || w.settled) continue;
+            const policy = opts.workerPolicies.get(w.id);
+            if (!policy) continue;
+            const wtPath =
+              opts.workerWorkspaces?.get(w.id) ?? opts.getWorkerWorktreePath?.(w.id);
+            const dirtyFiles = opts.checkDirtyFiles
+              ? await opts.checkDirtyFiles(w.id, wtPath)
+              : wtPath
+                ? await listGitDirtyFiles(wtPath)
+                : [];
+            if (dirtyFiles.length === 0) continue;
+            const unauthorized = !policy.canWrite
+              ? dirtyFiles
+              : dirtyFiles.filter(
+                  (f) => !policy.allowedWriteFiles.includes(normalizeScopedRelPath(f)),
+                );
+            if (unauthorized.length > 0) {
+              if (wtPath && !opts.checkDirtyFiles) {
+                await revertGitWorktreeChanges(wtPath);
+              }
+              const reason = `ownership_violation: worker "${w.id}" (role "${policy.roleId}", ${policy.permissionMode}) mutated unauthorized file(s): [${unauthorized.join(", ")}]`;
+              emitFallback({
+                kind: "ownership_violation",
+                detail: reason,
+              });
+              w.settled = true;
+              w.status = "error";
+              w.error = reason;
+              deps.researchTelemetry?.setAgentState(w.id, "error", { detail: reason });
+              const tr = trackers[w.originalIndex];
+              if (tr) {
+                tr.state = "error";
+                tr.error = reason;
+                tr.activeTool = undefined;
+                tr.finishedAtMs = Date.now();
+              }
+              notifyWorkerSettled(w);
+            }
+          }
+        }
+
         if (barrierRes.aborted) {
           cancelUnsettled();
         }
@@ -2122,66 +2365,7 @@ export async function runMultiTurnSwarmWaves(
       }
     }
 
-    const results: SwarmWaveWorkerResult[] = workers.map((w) => {
-      const tokPerSec =
-        w.completionTokens > 0 && w.durationMs > 0
-          ? Math.round((w.completionTokens / (w.durationMs / 1000)) * 10) / 10
-          : null;
-      return {
-        id: w.id,
-        title: w.title,
-        status: w.settled ? w.status : "cancelled",
-        content: w.content,
-        reasoning: w.reasoning,
-        ...(w.error !== undefined ? { error: w.error } : {}),
-        ttftMs: w.ttftMs,
-        durationMs: w.durationMs,
-        promptTokens: w.promptTokens,
-        cachedTokens: w.cachedTokens,
-        completionTokens: w.completionTokens,
-        tokPerSec,
-        turns: w.turns,
-        toolCallsExecuted: w.toolCallsExecuted,
-        messages: w.messages,
-        ...(w.lastToolCalls !== undefined ? { lastToolCalls: w.lastToolCalls } : {}),
-        ...(w.reportedBatchSize !== undefined ? { reportedBatchSize: w.reportedBatchSize } : {}),
-        ...(w.recommendedBatchSize !== undefined
-          ? { recommendedBatchSize: w.recommendedBatchSize }
-          : {}),
-        ...(w.cacheStatus !== undefined ? { cacheStatus: w.cacheStatus } : {}),
-        ...(w.coalescedWaitMs !== undefined ? { coalescedWaitMs: w.coalescedWaitMs } : {}),
-        ...(w.pinGrantedS !== undefined ? { pinGrantedS: w.pinGrantedS } : {}),
-        ...(w.affinityToken !== undefined ? { affinityToken: w.affinityToken } : {}),
-        ...(w.stragglerBoosted !== undefined ? { stragglerBoosted: w.stragglerBoosted } : {}),
-        ...(w.prefixAlignedTokens !== undefined
-          ? { prefixAlignedTokens: w.prefixAlignedTokens }
-          : {}),
-        ...(w.prefixUnalignedTokens !== undefined
-          ? { prefixUnalignedTokens: w.prefixUnalignedTokens }
-          : {}),
-        ...(w.queueDepth !== undefined ? { queueDepth: w.queueDepth } : {}),
-        ...(w.physicalBatchOccupancy !== undefined
-          ? { physicalBatchOccupancy: w.physicalBatchOccupancy }
-          : {}),
-        ...(w.compiledBatchBucket !== undefined
-          ? { compiledBatchBucket: w.compiledBatchBucket }
-          : {}),
-        ...(w.physicalKvSharedPages !== undefined
-          ? { physicalKvSharedPages: w.physicalKvSharedPages }
-          : {}),
-        ...(w.acceleratorWideOccupancy !== undefined
-          ? { acceleratorWideOccupancy: w.acceleratorWideOccupancy }
-          : {}),
-        ...(w.fanoutBudget !== undefined ? { fanoutBudget: w.fanoutBudget } : {}),
-        ...((w as { backendRequestId?: string }).backendRequestId !== undefined
-          ? { backendRequestId: (w as { backendRequestId?: string }).backendRequestId }
-          : {}),
-        ...((w as { responseId?: string }).responseId !== undefined
-          ? { responseId: (w as { responseId?: string }).responseId }
-          : {}),
-        ...(w.retries > 0 ? { retries: w.retries } : {}),
-      };
-    });
+    const results: SwarmWaveWorkerResult[] = workers.map((w) => buildWorkerResult(w));
 
     const totalDurationMs = Math.max(1, Date.now() - runStartMs);
     const totalPromptTokens = results.reduce((acc, r) => acc + r.promptTokens, 0);

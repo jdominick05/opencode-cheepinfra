@@ -115,7 +115,12 @@ export interface DeduplicateTasksOptions {
 export function deduplicateTasks(
   tasks: SwarmTaskInput[],
   opts?: DeduplicateTasksOptions | number,
-): Array<{ id: string; title: string; prompt: string }> {
+): Array<
+  { id: string; title: string; prompt: string } & Pick<
+    SwarmTaskInput,
+    "initialMessages" | "roleType" | "allowedWriteFiles"
+  >
+> {
   const normalizedOpts: DeduplicateTasksOptions =
     typeof opts === "number"
       ? { maxTotalTasks: opts, strictLimit: false }
@@ -127,16 +132,24 @@ export function deduplicateTasks(
   const strictLimit = Boolean(normalizedOpts.strictLimit);
 
   const used = new Set<string>();
-  const out: Array<{ id: string; title: string; prompt: string }> = [];
+  const out: Array<
+    { id: string; title: string; prompt: string } & Pick<
+      SwarmTaskInput,
+      "initialMessages" | "roleType" | "allowedWriteFiles"
+    >
+  > = [];
 
   for (let i = 0; i < tasks.length; i++) {
     if (!strictLimit && limit !== undefined && out.length >= limit) {
       break;
     }
     const raw = tasks[i];
-    if (!raw || typeof raw.prompt !== "string") continue;
-    const prompt = raw.prompt.trim();
-    if (!prompt) continue;
+    if (!raw) continue;
+    const hasInitialMessages =
+      Array.isArray(raw.initialMessages) && raw.initialMessages.length > 0;
+    const rawPrompt = typeof raw.prompt === "string" ? raw.prompt.trim() : "";
+    if (!rawPrompt && !hasInitialMessages) continue;
+    const prompt = rawPrompt || "Proceed using the provided conversation messages.";
 
     const title =
       typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : `Agent ${out.length + 1}`;
@@ -148,7 +161,14 @@ export function deduplicateTasks(
       suffix += 1;
     }
     used.add(candidate);
-    out.push({ id: candidate, title, prompt });
+    out.push({
+      id: candidate,
+      title,
+      prompt,
+      ...(hasInitialMessages ? { initialMessages: raw.initialMessages } : {}),
+      ...(raw.roleType !== undefined ? { roleType: raw.roleType } : {}),
+      ...(raw.allowedWriteFiles !== undefined ? { allowedWriteFiles: raw.allowedWriteFiles } : {}),
+    });
   }
 
   if (strictLimit && limit !== undefined && out.length > limit) {

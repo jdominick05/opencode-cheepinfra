@@ -1404,7 +1404,11 @@ describe("swarm/1 wire protocol", () => {
         waveArrivals.push({ wave, idx, at: Date.now() });
 
         if (wave === "w_1") {
-          res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "0.02" });
+          res.writeHead(429, {
+            "Content-Type": "application/json",
+            "Retry-After": "0.02",
+            "x-cheepinfra-recommended-batch": "2",
+          });
           res.end(JSON.stringify({ error: "saturated" }));
           return;
         }

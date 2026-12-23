@@ -520,7 +520,12 @@ function cloneModel(m: NormalizedModel): NormalizedModel {
 }
 
 interface PendingSwarmTask {
-  task: { id: string; title: string; prompt: string };
+  task: {
+    id: string;
+    title: string;
+    prompt: string;
+    initialMessages?: ChatMessage[];
+  };
   originalIndex: number;
   attempts: number;
 }
@@ -745,12 +750,16 @@ export class CheepInfraClient {
   getAutoBatchRecommendation(modelId: string): AutoBatchRecommendation {
     const id = modelId.trim();
     const modelMeta = this.cachedModels.find((m) => m.id === id);
+    const expCfg = this.experimentSnapshot?.config ?? this.config.experiment;
     return this.autoBatch.recommend({
       modelId: id,
       modelMeta,
       liveRecommendedBatch: this.getRecommendedBatch(id),
       maxSwarmAgentsCap: this.config.maxSwarmAgentsCap,
       objective: this.config.experimentalAutoBatchObjective,
+      ...(expCfg?.avoidDeadZoneBuckets
+        ? { avoidDeadZoneBuckets: expCfg.avoidDeadZoneBuckets }
+        : {}),
     });
   }
 
@@ -1619,7 +1628,11 @@ export class CheepInfraClient {
         waveCount += 1;
         const waveStartMs = Date.now();
         const waveLimit = autoBatchRec
-          ? packWaveSize(queue.length, currentWaveSize, autoBatchRec.optimalBuckets)
+          ? packWaveSize(queue.length, currentWaveSize, autoBatchRec.optimalBuckets, {
+              ...(expCfg?.avoidDeadZoneBuckets
+                ? { avoidDeadZoneBuckets: expCfg.avoidDeadZoneBuckets }
+                : {}),
+            })
           : Math.max(1, Math.min(queue.length, currentWaveSize));
         const wave = queue.splice(0, waveLimit);
         const waveRemaining = wave.length + queue.length;
@@ -1698,24 +1711,26 @@ export class CheepInfraClient {
                     wave.length,
                     `Cancelled ${task.title} (${completedCount}/${batchSize})`,
                   );
+                  const cancelledResult: SwarmTaskResult = {
+                    id: task.id,
+                    title: task.title,
+                    status: "cancelled",
+                    content: "",
+                    reasoning: "",
+                    error: "Aborted",
+                    ttftMs: null,
+                    durationMs: 0,
+                    promptTokens: 0,
+                    cachedTokens: 0,
+                    completionTokens: 0,
+                    tokPerSec: null,
+                    ...(attempts > 0 ? { retries: attempts } : {}),
+                  };
+                  opts.onWorkerComplete?.(cancelledResult);
                   return {
                     kind: "done",
                     originalIndex,
-                    result: {
-                      id: task.id,
-                      title: task.title,
-                      status: "cancelled",
-                      content: "",
-                      reasoning: "",
-                      error: "Aborted",
-                      ttftMs: null,
-                      durationMs: 0,
-                      promptTokens: 0,
-                      cachedTokens: 0,
-                      completionTokens: 0,
-                      tokPerSec: null,
-                      ...(attempts > 0 ? { retries: attempts } : {}),
-                    },
+                    result: cancelledResult,
                   };
                 }
               }
@@ -1732,11 +1747,17 @@ export class CheepInfraClient {
                     attempt: attempts,
                   });
               const useSeed = configuredSeed !== undefined && !isSeedRejected();
-              const messages: Array<{ role: "system" | "user"; content: string }> = [];
-              if (sharedPrefix) {
-                messages.push({ role: "system", content: sharedPrefix });
-              }
-              messages.push({ role: "user", content: task.prompt });
+              const messages: ChatMessage[] =
+                task.initialMessages && task.initialMessages.length > 0
+                  ? task.initialMessages.map((m) => ({ ...m }))
+                  : (() => {
+                      const msgs: ChatMessage[] = [];
+                      if (sharedPrefix) {
+                        msgs.push({ role: "system", content: sharedPrefix });
+                      }
+                      msgs.push({ role: "user", content: task.prompt });
+                      return msgs;
+                    })();
 
               const payload: Record<string, unknown> = {
                 model: opts.model,
@@ -2175,45 +2196,48 @@ export class CheepInfraClient {
                   `Completed ${completedCount}/${batchSize}: ${task.title}`,
                 );
 
+                const doneResult: SwarmTaskResult = {
+                  id: task.id,
+                  title: task.title,
+                  status: "ok",
+                  content,
+                  reasoning,
+                  ttftMs,
+                  durationMs,
+                  promptTokens,
+                  cachedTokens,
+                  completionTokens,
+                  tokPerSec,
+                  ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
+                  ...(recommendedBatch !== undefined ? { recommendedBatchSize: recommendedBatch } : {}),
+                  ...(cacheStatus !== undefined ? { cacheStatus } : {}),
+                  ...(coalescedWaitMs !== undefined ? { coalescedWaitMs } : {}),
+                  ...(pinGrantedS !== undefined ? { pinGrantedS } : {}),
+                  ...(responseAffinityToken !== undefined
+                    ? { affinityToken: responseAffinityToken }
+                    : {}),
+                  ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
+                  ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
+                  ...(prefixUnalignedTokens !== undefined ? { prefixUnalignedTokens } : {}),
+                  ...(queueDepth !== undefined ? { queueDepth } : {}),
+                  ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
+                  ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+                  ...(physicalKvSharedPages !== undefined ? { physicalKvSharedPages } : {}),
+                  ...(acceleratorWideOccupancy !== undefined
+                    ? { acceleratorWideOccupancy }
+                    : {}),
+                  ...(fanoutBudget !== undefined ? { fanoutBudget } : {}),
+                  ...(finalBackendRequestId ? { backendRequestId: finalBackendRequestId } : {}),
+                  ...(responseId ? { responseId } : {}),
+                  ...(attempts > 0 ? { retries: attempts } : {}),
+                };
+                opts.onWorkerComplete?.(doneResult);
+
                 return {
                   kind: "done",
                   originalIndex,
                   ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
-                  result: {
-                    id: task.id,
-                    title: task.title,
-                    status: "ok",
-                    content,
-                    reasoning,
-                    ttftMs,
-                    durationMs,
-                    promptTokens,
-                    cachedTokens,
-                    completionTokens,
-                    tokPerSec,
-                    ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
-                    ...(recommendedBatch !== undefined ? { recommendedBatchSize: recommendedBatch } : {}),
-                    ...(cacheStatus !== undefined ? { cacheStatus } : {}),
-                    ...(coalescedWaitMs !== undefined ? { coalescedWaitMs } : {}),
-                    ...(pinGrantedS !== undefined ? { pinGrantedS } : {}),
-                    ...(responseAffinityToken !== undefined
-                      ? { affinityToken: responseAffinityToken }
-                      : {}),
-                    ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
-                    ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
-                    ...(prefixUnalignedTokens !== undefined ? { prefixUnalignedTokens } : {}),
-                    ...(queueDepth !== undefined ? { queueDepth } : {}),
-                    ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
-                    ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
-                    ...(physicalKvSharedPages !== undefined ? { physicalKvSharedPages } : {}),
-                    ...(acceleratorWideOccupancy !== undefined
-                      ? { acceleratorWideOccupancy }
-                      : {}),
-                    ...(fanoutBudget !== undefined ? { fanoutBudget } : {}),
-                    ...(finalBackendRequestId ? { backendRequestId: finalBackendRequestId } : {}),
-                    ...(responseId ? { responseId } : {}),
-                    ...(attempts > 0 ? { retries: attempts } : {}),
-                  },
+                  result: doneResult,
                 };
               } catch (err) {
                 const durationMs = Math.max(1, Date.now() - workerStart);
@@ -2262,41 +2286,43 @@ export class CheepInfraClient {
                     ? `Cancelled ${task.title} (${completedCount}/${batchSize})`
                     : `Failed ${task.title} (${completedCount}/${batchSize})`,
                 );
+                const errResult: SwarmTaskResult = {
+                  id: task.id,
+                  title: task.title,
+                  status: cancelled ? "cancelled" : "error",
+                  content,
+                  reasoning,
+                  error: err instanceof Error ? err.message : String(err),
+                  ttftMs,
+                  durationMs,
+                  promptTokens,
+                  cachedTokens,
+                  completionTokens,
+                  tokPerSec: null,
+                  ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
+                  ...(recommendedBatch !== undefined ? { recommendedBatchSize: recommendedBatch } : {}),
+                  ...(cacheStatus !== undefined ? { cacheStatus } : {}),
+                  ...(coalescedWaitMs !== undefined ? { coalescedWaitMs } : {}),
+                  ...(pinGrantedS !== undefined ? { pinGrantedS } : {}),
+                  ...(responseAffinityToken !== undefined
+                    ? { affinityToken: responseAffinityToken }
+                    : {}),
+                  ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
+                  ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
+                  ...(prefixUnalignedTokens !== undefined ? { prefixUnalignedTokens } : {}),
+                  ...(queueDepth !== undefined ? { queueDepth } : {}),
+                  ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
+                  ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
+                  ...(finalBackendRequestId ? { backendRequestId: finalBackendRequestId } : {}),
+                  ...(responseId ? { responseId } : {}),
+                  ...(attempts > 0 ? { retries: attempts } : {}),
+                };
+                opts.onWorkerComplete?.(errResult);
                 return {
                   kind: "done",
                   originalIndex,
                   ...(recommendedBatch !== undefined ? { recommendedBatch } : {}),
-                  result: {
-                    id: task.id,
-                    title: task.title,
-                    status: cancelled ? "cancelled" : "error",
-                    content,
-                    reasoning,
-                    error: err instanceof Error ? err.message : String(err),
-                    ttftMs,
-                    durationMs,
-                    promptTokens,
-                    cachedTokens,
-                    completionTokens,
-                    tokPerSec: null,
-                    ...(reportedBatchSize !== undefined ? { reportedBatchSize } : {}),
-                    ...(recommendedBatch !== undefined ? { recommendedBatchSize: recommendedBatch } : {}),
-                    ...(cacheStatus !== undefined ? { cacheStatus } : {}),
-                    ...(coalescedWaitMs !== undefined ? { coalescedWaitMs } : {}),
-                    ...(pinGrantedS !== undefined ? { pinGrantedS } : {}),
-                    ...(responseAffinityToken !== undefined
-                      ? { affinityToken: responseAffinityToken }
-                      : {}),
-                    ...(stragglerBoosted !== undefined ? { stragglerBoosted } : {}),
-                    ...(prefixAlignedTokens !== undefined ? { prefixAlignedTokens } : {}),
-                    ...(prefixUnalignedTokens !== undefined ? { prefixUnalignedTokens } : {}),
-                    ...(queueDepth !== undefined ? { queueDepth } : {}),
-                    ...(physicalBatchOccupancy !== undefined ? { physicalBatchOccupancy } : {}),
-                    ...(compiledBatchBucket !== undefined ? { compiledBatchBucket } : {}),
-                    ...(finalBackendRequestId ? { backendRequestId: finalBackendRequestId } : {}),
-                    ...(responseId ? { responseId } : {}),
-                    ...(attempts > 0 ? { retries: attempts } : {}),
-                  },
+                  result: errResult,
                 };
               } finally {
                 if (countedInflight) {
@@ -2666,7 +2692,14 @@ export class CheepInfraClient {
         isExperimentalAutoBatchTpsEnabled: () => this.isExperimentalAutoBatchTpsEnabled(),
         getAutoBatchRecommendation: (modelId) => this.getAutoBatchRecommendation(modelId),
         recordAutoBatchObservation: (obs) => this.recordAutoBatchObservation(obs),
-        packWaveSize: (remaining, target, buckets) => packWaveSize(remaining, target, buckets),
+        packWaveSize: (remaining, target, buckets) => {
+          const expCfg = this.experimentSnapshot?.config ?? this.config.experiment;
+          return packWaveSize(remaining, target, buckets, {
+            ...(expCfg?.avoidDeadZoneBuckets
+              ? { avoidDeadZoneBuckets: expCfg.avoidDeadZoneBuckets }
+              : {}),
+          });
+        },
       },
       opts,
     );

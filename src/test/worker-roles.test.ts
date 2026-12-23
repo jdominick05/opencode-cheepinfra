@@ -9,10 +9,14 @@ import { promisify } from "node:util";
 import {
   EIGHT_WORKER_ROLES,
   EIGHT_WORKER_ROLE_IDS,
+  RESEARCH_GATHER_ROLES,
+  RESEARCH_GATHER_ROLE_IDS,
   buildEightWorkerPlan,
+  buildResearchGatherPlan,
   checkWorkerToolPermission,
   createHeadlessExperimentRunner,
   createTreatmentConfig,
+  validateWorkerOwnershipPolicies,
 } from "../core/index.js";
 
 const execFileAsync = promisify(execFile);
@@ -104,6 +108,84 @@ describe("8 distinct worker types (B=8 full-bucket role architecture)", () => {
     const verifier = plan.policies.get("perm_verifier_reviewer")!;
     assert.equal(checkWorkerToolPermission(verifier, "run_tests").allowed, true);
     assert.equal(checkWorkerToolPermission(verifier, "write_file", "src/a.py").allowed, false);
+
+    // Broadened write tool names + shell bypass denial for pure read-only roles
+    assert.equal(checkWorkerToolPermission(arch, "edit", "src/a.py").allowed, false);
+    assert.equal(checkWorkerToolPermission(arch, "write", "src/a.py").allowed, false);
+    assert.equal(checkWorkerToolPermission(arch, "multiedit", "src/a.py").allowed, false);
+    assert.equal(checkWorkerToolPermission(arch, "delete_file", "src/a.py").allowed, false);
+    assert.equal(checkWorkerToolPermission(arch, "remove_file", "src/a.py").allowed, false);
+    assert.equal(checkWorkerToolPermission(arch, "bash").allowed, false);
+    assert.equal(checkWorkerToolPermission(arch, "shell").allowed, false);
+    assert.equal(checkWorkerToolPermission(arch, "exec").allowed, false);
+    assert.equal(checkWorkerToolPermission(arch, "sh").allowed, false);
+    assert.equal(checkWorkerToolPermission(arch, "terminal").allowed, false);
+  });
+
+  it("enforces singleImplementerOnly guardrail by default and supports RESEARCH_GATHER_ROLES preset", () => {
+    const legacyPlan = buildEightWorkerPlan({
+      taskId: "MULTI",
+      taskTitle: "Legacy multi-implementer plan",
+      srcFiles: ["src/a.py", "src/b.py", "src/c.py"],
+    });
+    // Default validation rejects > 1 scoped_source writer
+    assert.throws(
+      () => validateWorkerOwnershipPolicies(legacyPlan.policies),
+      /Single-implementer guardrail violation/,
+    );
+    // Explicit opt-in passes
+    assert.doesNotThrow(() =>
+      validateWorkerOwnershipPolicies(legacyPlan.policies, { allowMultiImplementer: true }),
+    );
+
+    // singleImplementerOnly: true assigns all srcFiles to implementer_core only
+    const soloPlan = buildEightWorkerPlan({
+      taskId: "SOLO",
+      taskTitle: "Single-implementer plan",
+      srcFiles: ["src/a.py", "src/b.py", "src/c.py"],
+      singleImplementerOnly: true,
+    });
+    assert.deepEqual(
+      soloPlan.policies.get("solo_implementer_core")?.allowedWriteFiles,
+      ["src/a.py", "src/b.py", "src/c.py"],
+    );
+    assert.equal(soloPlan.policies.get("solo_implementer_integration")?.canWrite, false);
+    assert.equal(soloPlan.policies.get("solo_implementer_companion")?.canWrite, false);
+    assert.doesNotThrow(() => validateWorkerOwnershipPolicies(soloPlan.policies));
+
+    // Research gather preset: 4 strict read-only roles (or 2..8 configurable)
+    assert.deepEqual(RESEARCH_GATHER_ROLE_IDS, [
+      "source_discovery",
+      "dependency_tracer",
+      "test_investigator",
+      "architecture_analyst",
+    ]);
+    assert.equal(RESEARCH_GATHER_ROLES.length, 4);
+    const g4 = buildResearchGatherPlan({
+      taskId: "G4",
+      taskTitle: "Gather context",
+      srcFiles: ["src/a.py"],
+    });
+    assert.equal(g4.workerCount, 4);
+    assert.equal(g4.tasks.length, 4);
+    for (const pol of g4.policies.values()) {
+      assert.equal(pol.canWrite, false);
+      assert.equal(pol.allowedWriteFiles.length, 0);
+    }
+    assert.equal(g4.policies.get("g4_test_investigator")?.canRunTests, true);
+    assert.equal(g4.policies.get("g4_source_discovery")?.canRunTests, false);
+
+    const g6 = buildResearchGatherPlan({
+      taskId: "G6",
+      taskTitle: "Extended gather context",
+      workerCount: 6,
+    });
+    assert.equal(g6.workerCount, 6);
+    assert.equal(g6.tasks.length, 6);
+    assert.equal(new Set(g6.tasks.map((t) => t.id)).size, 6);
+    for (const pol of g6.policies.values()) {
+      assert.equal(pol.canWrite, false);
+    }
   });
 
   it("executes all 8 distinct worker types simultaneously at peakActive === 8 with 0 merge conflicts and T1==T2 workload parity", async () => {

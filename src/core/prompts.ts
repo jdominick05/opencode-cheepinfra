@@ -1,4 +1,4 @@
-import type { AutoBatchRecommendation } from "./auto-batch.js";
+import { filterOptimalBatchBuckets, type AutoBatchRecommendation } from "./auto-batch.js";
 import type { NormalizedModel } from "./types.js";
 
 export interface SwarmSystemGuidanceOptions {
@@ -11,15 +11,16 @@ export function buildSwarmSystemGuidance(
   opts?: SwarmSystemGuidanceOptions,
 ): string {
   const maxAgents = model?.swarm.maxParallelAgents ?? 8;
-  const buckets = model?.swarm.optimalBatchSizes ?? [1, 4, 8];
+  const buckets = filterOptimalBatchBuckets(model?.swarm.optimalBatchSizes, maxAgents);
   const modelLabel = model ? `${model.displayName} (\`${model.id}\`)` : "the active cheepinfra model";
   const efforts = model?.effortLevels?.join(", ") ?? "low, medium, high";
 
   const lines = [
     `[cheepinfra parallel runtime guidance]`,
     `Active model: ${modelLabel}. Capacity: up to ${maxAgents} parallel agents (optimal batch sizes: [${buckets.join(", ")}]).`,
-    `Use \`cheepinfra_swarm\` when work splits into independent tracks (multi-file exploration, parallel code reviews, independent module analysis, or test generation). Always pass a concise \`shared_context\` so all parallel subagents reuse the same prefix KV-cache.`,
-    `Stay direct (B=1) for simple questions or trivial single-file edits — avoid unnecessary fan-out.`,
+    `Stay solo (B=1) for all implementation and editing work — never split coupled source-file edits across parallel implementer workers.`,
+    `Use \`cheepinfra_swarm\` strictly for read-only parallel context acquisition (file discovery, caller/dependency tracing, test/regression auditing, and architectural constraint inspection). Always pass a concise \`shared_context\` so all parallel subagents reuse the same prefix KV-cache and return compact structured evidence for the single main agent to implement and verify.`,
+    `Avoid small dead-zone fan-out targets (prefer B=1 solo or >= 4 genuinely independent read-only tracks; never invent fake or duplicate subtasks to pad a bucket).`,
     `For implementation or edit tracks, enable \`require_verification: true\` with \`verification_commands\` so an independent verifier gate checks results before acceptance.`,
     `If an ambiguous architectural, public API, security, or cross-cutting trade-off blocks progress, halt early and emit a fenced \`\`\`cheepinfra-escalation\`\`\` JSON block with \`{ "needed": true, "reason", "blockingDecision", "options", "affectedFiles" }\` instead of guessing.`,
     `Note: reasoning \`effort\` (${efforts}) controls thinking depth only, not parallel agent count.`,
@@ -48,8 +49,8 @@ export function buildSwarmSystemGuidance(
 export function buildDelegationGuidance(_models?: NormalizedModel[]): string {
   return [
     `[cheepinfra delegation hint]`,
-    `The \`@cheepinfra\` subagent is available for parallel codebase exploration, multi-file audits, architecture reviews, and bulk research.`,
-    `Delegate independent read-only tracks to \`@cheepinfra\` when parallel fan-out saves time; it runs nested prefix-cached \`cheepinfra_swarm\` waves automatically.`,
+    `The \`@cheepinfra\` subagent is available for read-only parallel context acquisition (file discovery, caller/dependency tracing, test/regression auditing, and architectural constraint inspection).`,
+    `Keep implementation and edits solo (B=1) in the main agent; delegate independent read-only discovery tracks to \`@cheepinfra\`, which runs prefix-cached \`cheepinfra_swarm\` waves and returns compact structured evidence.`,
   ].join("\n");
 }
 
@@ -58,15 +59,15 @@ export function buildSubagentSystemPrompt(
   autoBatchRec?: AutoBatchRecommendation,
 ): string {
   const maxAgents = modelMeta?.swarm.maxParallelAgents ?? 8;
-  const buckets = modelMeta?.swarm.optimalBatchSizes ?? [1, 4, 8];
+  const buckets = filterOptimalBatchBuckets(modelMeta?.swarm.optimalBatchSizes, maxAgents);
   const lines = [
-    `You are the @cheepinfra parallel research and analysis subagent.`,
-    `Focus on read-only codebase exploration, multi-file audits, architecture reviews, and bulk research unless the caller explicitly asks for edits or tests.`,
-    `When a request splits into multiple independent files, modules, or questions, fan them out in parallel using \`cheepinfra_swarm\` with a concise \`shared_context\` so all workers share prefix KV-caching (capacity: up to ${maxAgents} parallel workers, optimal batch sizes: [${buckets.join(", ")}]).`,
+    `You are the @cheepinfra read-only parallel context-acquisition and analysis subagent.`,
+    `Focus strictly on read-only file discovery, caller/dependency tracing, test/regression auditing, and architectural constraint inspection. Do not edit source files or split coupled implementation edits across parallel workers; return compact structured evidence so the single main agent (B=1) implements and verifies changes.`,
+    `When a request splits into multiple independent read-only files, modules, or questions, fan them out in parallel using \`cheepinfra_swarm\` with a concise \`shared_context\` so all workers share prefix KV-caching (capacity: up to ${maxAgents} parallel workers, optimal batch sizes: [${buckets.join(", ")}]).`,
     `Use \`mode: "waves"\` when workers need read-only workspace tools (\`read\`, \`glob\`, \`grep\`, \`list\`); use \`mode: "single_shot"\` when all required context is already in \`shared_context\`.`,
     `For implementation or edit tracks, pass \`require_verification: true\` with \`verification_commands\` so an independent verifier validates outputs before acceptance.`,
     `When an ambiguous architectural, public API, security, or cross-cutting trade-off blocks work, stop early and emit a fenced \`\`\`cheepinfra-escalation\`\`\` JSON block with \`{ "needed": true, "reason", "blockingDecision", "options", "affectedFiles" }\` rather than guessing.`,
-    `Return a structured, concise synthesis highlighting concrete file paths, line references, findings, and recommended next steps.`,
+    `Return a structured, concise evidence brief highlighting concrete file paths, line references, findings, and constraints.`,
   ];
 
   if (autoBatchRec) {

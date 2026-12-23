@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { AutoBatchOptimizer, packWaveSize } from "../core/auto-batch.js";
+import {
+  AutoBatchOptimizer,
+  DEFAULT_DEAD_ZONE_BUCKETS,
+  filterOptimalBatchBuckets,
+  packWaveSize,
+} from "../core/auto-batch.js";
+import { stepDownWaveSize } from "../core/retry.js";
 import { buildDelegationGuidance, buildSubagentSystemPrompt, buildSwarmSystemGuidance } from "../core/prompts.js";
 import { resolveConfig, type NormalizedModel } from "../core/types.js";
 
@@ -205,7 +211,7 @@ describe("AutoBatchOptimizer", () => {
     assert.equal(probed.reason, "empirical_peak_tps");
   });
 
-  it("packWaveSize snaps waves onto optimal buckets cleanly", () => {
+  it("packWaveSize snaps waves onto optimal buckets cleanly and avoids dead-zone B=2", () => {
     assert.equal(packWaveSize(0, 8, [1, 4, 8]), 0);
     assert.equal(packWaveSize(3, 8, [1, 4, 8]), 3);
     assert.equal(packWaveSize(8, 8, [1, 4, 8]), 8);
@@ -213,14 +219,78 @@ describe("AutoBatchOptimizer", () => {
     assert.equal(packWaveSize(12, 8, [1, 4, 8]), 8);
     assert.equal(packWaveSize(10, 8, [1, 4, 8]), 8);
     assert.equal(packWaveSize(9, 8, [1, 4, 8]), 8);
+
+    // Dead-zone bucket 2 is excluded when B_max >= 4: prefer 1 solo, never pad with fake subtasks.
+    assert.deepEqual(DEFAULT_DEAD_ZONE_BUCKETS, [2]);
+    assert.deepEqual(filterOptimalBatchBuckets([1, 2, 4, 8], 8), [1, 4, 8]);
+    assert.deepEqual(filterOptimalBatchBuckets([2, 4, 8], 8), [1, 4, 8]);
+    assert.equal(packWaveSize(2, 8, [1, 2, 4, 8]), 1);
+    assert.equal(packWaveSize(2, 8, [1, 4, 8]), 1);
+    // Explicitly opting out allows 2.
+    assert.equal(packWaveSize(2, 8, [1, 2, 4, 8], { avoidDeadZoneBuckets: [] }), 2);
+
+    // stepDownWaveSize skips dead-zone bucket 2 (16 -> 8 -> 4 -> 1)
+    const modelWith2 = makeModel({ maxParallelAgents: 16, optimalBatchSizes: [1, 2, 4, 8, 16] });
+    assert.equal(stepDownWaveSize(16, modelWith2), 8);
+    assert.equal(stepDownWaveSize(8, modelWith2), 4);
+    assert.equal(stepDownWaveSize(4, modelWith2), 1);
+    assert.equal(stepDownWaveSize(4), 1);
   });
 
-  it("resolveConfig parses experimentalAutoBatchTps, objective, defaultSubagentModel, and injectDelegationGuidance", () => {
+  it("supports workload-aware cold-start targets and snaps dead-zone hints to 1", () => {
+    const opt = new AutoBatchOptimizer();
+    const modelWith2 = makeModel({ maxParallelAgents: 8, optimalBatchSizes: [1, 2, 4, 8] });
+
+    const impl = opt.recommend({
+      modelId: modelWith2.id,
+      modelMeta: modelWith2,
+      maxSwarmAgentsCap: 8,
+      workloadKind: "implementation",
+    });
+    assert.equal(impl.targetBatchSize, 1);
+    assert.deepEqual(impl.optimalBuckets, [1, 4, 8]);
+
+    const research = opt.recommend({
+      modelId: modelWith2.id,
+      modelMeta: modelWith2,
+      maxSwarmAgentsCap: 8,
+      workloadKind: "research",
+    });
+    assert.equal(research.targetBatchSize, 4);
+    assert.deepEqual(research.optimalBuckets, [1, 4, 8]);
+
+    const general = opt.recommend({
+      modelId: modelWith2.id,
+      modelMeta: modelWith2,
+      maxSwarmAgentsCap: 8,
+      workloadKind: "general",
+    });
+    assert.equal(general.targetBatchSize, 1);
+
+    // Live or metadata hint landing on dead-zone bucket 2 snaps down to 1
+    const snappedLive = opt.recommend({
+      modelId: modelWith2.id,
+      modelMeta: modelWith2,
+      liveRecommendedBatch: 2,
+      maxSwarmAgentsCap: 8,
+    });
+    assert.equal(snappedLive.targetBatchSize, 1);
+    assert.equal(snappedLive.reason, "replica_recommended");
+  });
+
+  it("resolveConfig parses experimentalAutoBatchTps, objective, defaultSubagentModel, singleImplementerOnly, and injectDelegationGuidance", () => {
     const def = resolveConfig({}, {});
     assert.equal(def.experimentalAutoBatchTps, false);
     assert.equal(def.experimentalAutoBatchObjective, "tasks_per_hour");
     assert.equal(def.injectDelegationGuidance, true);
     assert.equal(def.defaultSubagentModel, undefined);
+    assert.equal(def.singleImplementerOnly, true);
+
+    const optOut = resolveConfig({ singleImplementerOnly: false }, {});
+    assert.equal(optOut.singleImplementerOnly, false);
+
+    const envOptOut = resolveConfig({}, { CHEEPINFRA_SINGLE_IMPLEMENTER_ONLY: "false" });
+    assert.equal(envOptOut.singleImplementerOnly, false);
 
     const nested = resolveConfig(
       {
@@ -261,12 +331,22 @@ describe("AutoBatchOptimizer", () => {
       autoBatch: rec,
     });
     assert.match(guidance, /B\*=8/);
+    assert.match(guidance, /solo \(B=1\)/i);
+    assert.match(guidance, /read-only parallel context acquisition/i);
     assert.match(guidance, /960 tasks\/hr/);
     assert.match(guidance, /1200\.0 tok\/s/);
     assert.match(guidance, /never invent fake or duplicate subtasks/i);
 
+    // Filtered buckets omit dead-zone 2 even when model advertises [1, 2, 4, 8]
+    const modelWith2 = makeModel({ maxParallelAgents: 8, optimalBatchSizes: [1, 2, 4, 8] });
+    const filteredGuidance = buildSwarmSystemGuidance(modelWith2);
+    assert.match(filteredGuidance, /\[1, 4, 8\]/);
+    const filteredSubPrompt = buildSubagentSystemPrompt(modelWith2);
+    assert.match(filteredSubPrompt, /\[1, 4, 8\]/);
+
     const subPrompt = buildSubagentSystemPrompt(model, rec);
     assert.match(subPrompt, /cheepinfra_swarm/);
+    assert.match(subPrompt, /read-only/i);
     assert.match(subPrompt, /B\*=8/);
 
     const delegationEmpty = buildDelegationGuidance([]);

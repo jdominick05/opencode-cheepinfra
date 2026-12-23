@@ -2,11 +2,15 @@ import type { NormalizedModel } from "./types.js";
 
 export type AutoBatchObjective = "tasks_per_hour" | "agg_tps";
 
+export type AutoBatchWorkloadKind = "implementation" | "research" | "general";
+
 export type AutoBatchReason =
   | "replica_recommended"
   | "empirical_peak_tps"
   | "backpressure_stepdown"
   | "default";
+
+export const DEFAULT_DEAD_ZONE_BUCKETS: readonly number[] = Object.freeze([2]);
 
 export interface AutoBatchRecommendation {
   targetBatchSize: number;
@@ -33,6 +37,7 @@ export interface AutoBatchObservation {
 const EMA_ALPHA = 0.35;
 const DEFAULT_FALLBACK_BUCKETS = [1, 4, 8, 16];
 const DEFAULT_COLD_START_SWEET_SPOT = 8;
+const RESEARCH_COLD_START_SWEET_SPOT = 4;
 const CLEAN_WAVES_BEFORE_PROBE = 2;
 
 interface ModelBucketStats {
@@ -51,24 +56,50 @@ interface ModelBatchState {
   wavesSinceProbe: number;
 }
 
-function normalizeOptimalBuckets(
-  modelMeta: NormalizedModel | undefined,
+/**
+ * Filters advertised compiled batch-bucket candidates to `<= maxCap` and
+ * excludes empirically inefficient dead-zone buckets (default: `[2]` when
+ * `maxCap >= 4`) while ensuring solo execution (`1`) always remains eligible.
+ */
+export function filterOptimalBatchBuckets(
+  rawBuckets: readonly number[] | undefined,
   maxCap: number,
+  opts?: { avoidDeadZoneBuckets?: readonly number[] },
 ): number[] {
   const cap = Math.max(1, Math.floor(maxCap));
-  const raw = modelMeta?.swarm.optimalBatchSizes;
-  const filtered =
-    raw && raw.length > 0
-      ? raw
+  const candidates =
+    rawBuckets && rawBuckets.length > 0
+      ? rawBuckets
           .filter((b) => Number.isFinite(b) && b >= 1 && b <= cap)
           .map((b) => Math.floor(b))
       : DEFAULT_FALLBACK_BUCKETS.filter((b) => b <= cap);
 
-  const unique = [...new Set(filtered)].sort((a, b) => a - b);
-  if (unique.length === 0) {
-    return [1];
+  const unique = [...new Set(candidates)].sort((a, b) => a - b);
+  const deadZoneList =
+    cap >= 4 ? (opts?.avoidDeadZoneBuckets ?? DEFAULT_DEAD_ZONE_BUCKETS) : [];
+  const deadZones = new Set(
+    deadZoneList.filter((b) => Number.isFinite(b) && b >= 2).map((b) => Math.floor(b)),
+  );
+
+  if (deadZones.size === 0) {
+    return unique.length > 0 ? unique : [1];
   }
-  return unique;
+
+  const filtered = unique.filter((b) => !deadZones.has(b));
+  if (!filtered.includes(1)) {
+    filtered.unshift(1);
+  }
+  return filtered;
+}
+
+function normalizeOptimalBuckets(
+  modelMeta: NormalizedModel | undefined,
+  maxCap: number,
+  avoidDeadZoneBuckets?: readonly number[],
+): number[] {
+  return filterOptimalBatchBuckets(modelMeta?.swarm.optimalBatchSizes, maxCap, {
+    avoidDeadZoneBuckets,
+  });
 }
 
 function clampToCap(value: number, maxCap: number): number {
@@ -87,8 +118,15 @@ function pickNearestBucketAtOrBelow(value: number, buckets: number[]): number {
   return chosen;
 }
 
-function pickColdStartSweetSpot(buckets: number[], maxCap: number): number {
-  const sweetCap = Math.min(DEFAULT_COLD_START_SWEET_SPOT, Math.max(1, Math.floor(maxCap)));
+function pickColdStartSweetSpot(
+  buckets: number[],
+  maxCap: number,
+  desiredSweetSpot: number = DEFAULT_COLD_START_SWEET_SPOT,
+): number {
+  const sweetCap = Math.min(
+    Math.max(1, Math.floor(desiredSweetSpot)),
+    Math.max(1, Math.floor(maxCap)),
+  );
   if (buckets.includes(sweetCap)) {
     return sweetCap;
   }
@@ -132,12 +170,13 @@ function round1(val: number): number {
 
 /**
  * Snaps a wave dispatch size onto compiled optimal batch buckets (`<= targetBatchSize`)
- * so waves avoid spilling into a mostly-empty padded bucket.
+ * so waves avoid spilling into a mostly-empty padded bucket or dead-zone bucket (default: 2).
  */
 export function packWaveSize(
   remainingTasks: number,
   targetBatchSize: number,
   optimalBuckets: number[],
+  opts?: { avoidDeadZoneBuckets?: readonly number[] },
 ): number {
   const remaining = Math.max(0, Math.floor(remainingTasks));
   if (remaining === 0) return 0;
@@ -147,29 +186,42 @@ export function packWaveSize(
     ...new Set(optimalBuckets.filter((b) => Number.isFinite(b) && b >= 1).map(Math.floor)),
   ].sort((a, b) => a - b);
   const buckets = sorted.length > 0 ? sorted : [1];
+  const deadZoneActive = buckets.some((b) => b >= 4);
+  const deadZoneList = deadZoneActive
+    ? (opts?.avoidDeadZoneBuckets ?? DEFAULT_DEAD_ZONE_BUCKETS)
+    : [];
+  const deadZones = new Set(
+    deadZoneList.filter((b) => Number.isFinite(b) && b >= 2).map((b) => Math.floor(b)),
+  );
   const maxAllowed = Math.min(remaining, target);
 
   if (remaining <= target) {
+    if (deadZones.has(remaining)) {
+      return 1;
+    }
     return remaining;
   }
 
-  const eligible = buckets.filter((b) => b <= target);
+  const eligible = buckets.filter((b) => b <= target && !deadZones.has(b));
   if (eligible.length > 0) {
     const largest = eligible[eligible.length - 1];
     const tail = remaining % largest;
     if (tail === 0 || tail >= Math.ceil(largest / 2) || eligible.length === 1) {
-      return Math.min(maxAllowed, largest);
+      const chosen = Math.min(maxAllowed, largest);
+      return deadZones.has(chosen) ? 1 : chosen;
     }
     for (let i = eligible.length - 2; i >= 0; i -= 1) {
       const candidate = eligible[i];
       if (candidate >= 2 && remaining % candidate === 0) {
-        return Math.min(maxAllowed, candidate);
+        const chosen = Math.min(maxAllowed, candidate);
+        return deadZones.has(chosen) ? 1 : chosen;
       }
     }
-    return Math.min(maxAllowed, largest);
+    const chosen = Math.min(maxAllowed, largest);
+    return deadZones.has(chosen) ? 1 : chosen;
   }
 
-  return Math.max(1, maxAllowed);
+  return deadZones.has(maxAllowed) ? 1 : Math.max(1, maxAllowed);
 }
 
 /**
@@ -200,8 +252,9 @@ export class AutoBatchOptimizer {
     remainingTasks: number,
     targetBatchSize: number,
     optimalBuckets: number[],
+    opts?: { avoidDeadZoneBuckets?: readonly number[] },
   ): number {
-    return packWaveSize(remainingTasks, targetBatchSize, optimalBuckets);
+    return packWaveSize(remainingTasks, targetBatchSize, optimalBuckets, opts);
   }
 
   recommend(opts: {
@@ -210,6 +263,8 @@ export class AutoBatchOptimizer {
     liveRecommendedBatch?: number;
     maxSwarmAgentsCap: number;
     objective?: AutoBatchObjective;
+    avoidDeadZoneBuckets?: readonly number[];
+    workloadKind?: AutoBatchWorkloadKind;
   }): AutoBatchRecommendation {
     const objective: AutoBatchObjective = opts.objective ?? "tasks_per_hour";
     const effectiveCap = Math.max(
@@ -219,20 +274,41 @@ export class AutoBatchOptimizer {
         opts.maxSwarmAgentsCap,
       ),
     );
-    const optimalBuckets = normalizeOptimalBuckets(opts.modelMeta, effectiveCap);
+    const deadZoneList =
+      effectiveCap >= 4 ? (opts.avoidDeadZoneBuckets ?? DEFAULT_DEAD_ZONE_BUCKETS) : [];
+    const deadZones = new Set(
+      deadZoneList.filter((b) => Number.isFinite(b) && b >= 2).map((b) => Math.floor(b)),
+    );
+    const optimalBuckets = normalizeOptimalBuckets(
+      opts.modelMeta,
+      effectiveCap,
+      opts.avoidDeadZoneBuckets,
+    );
     const state = this.states.get(opts.modelId.trim() || "__default__");
 
-    const liveHint =
+    const rawLiveHint =
       typeof opts.liveRecommendedBatch === "number" &&
       Number.isFinite(opts.liveRecommendedBatch) &&
       opts.liveRecommendedBatch >= 1
         ? clampToCap(opts.liveRecommendedBatch, effectiveCap)
         : undefined;
-    const metaHint =
+    const liveHint =
+      rawLiveHint !== undefined
+        ? deadZones.has(rawLiveHint)
+          ? pickNearestBucketAtOrBelow(rawLiveHint, optimalBuckets)
+          : rawLiveHint
+        : undefined;
+    const rawMetaHint =
       typeof opts.modelMeta?.swarm.recommendedBatchSize === "number" &&
       Number.isFinite(opts.modelMeta.swarm.recommendedBatchSize) &&
       opts.modelMeta.swarm.recommendedBatchSize >= 1
         ? clampToCap(opts.modelMeta.swarm.recommendedBatchSize, effectiveCap)
+        : undefined;
+    const metaHint =
+      rawMetaHint !== undefined
+        ? deadZones.has(rawMetaHint)
+          ? pickNearestBucketAtOrBelow(rawMetaHint, optimalBuckets)
+          : rawMetaHint
         : undefined;
 
     // 1. Respect active backpressure step-down cooldown before probing upward again.
@@ -256,7 +332,7 @@ export class AutoBatchOptimizer {
 
     if (state && state.buckets.size > 0) {
       for (const [bucket, stats] of state.buckets.entries()) {
-        if (bucket > effectiveCap) continue;
+        if (bucket > effectiveCap || deadZones.has(bucket)) continue;
         const primary =
           objective === "tasks_per_hour"
             ? (stats.emaTasksPerHour ?? stats.emaTokPerSec)
@@ -336,7 +412,7 @@ export class AutoBatchOptimizer {
       };
     }
 
-    // 3. Cold start: honor explicit live/metadata replica recommendations; otherwise default to sweet spot B=8.
+    // 3. Cold start: honor explicit live/metadata replica recommendations; otherwise use workload-aware sweet spot.
     if (liveHint !== undefined) {
       return {
         targetBatchSize: liveHint,
@@ -354,8 +430,18 @@ export class AutoBatchOptimizer {
       };
     }
 
+    const desiredSweetSpot =
+      opts.workloadKind === "implementation" || opts.workloadKind === "general"
+        ? 1
+        : opts.workloadKind === "research"
+          ? RESEARCH_COLD_START_SWEET_SPOT
+          : DEFAULT_COLD_START_SWEET_SPOT;
+
     return {
-      targetBatchSize: clampToCap(pickColdStartSweetSpot(optimalBuckets, effectiveCap), effectiveCap),
+      targetBatchSize: clampToCap(
+        pickColdStartSweetSpot(optimalBuckets, effectiveCap, desiredSweetSpot),
+        effectiveCap,
+      ),
       reason: "default",
       objective,
       optimalBuckets,

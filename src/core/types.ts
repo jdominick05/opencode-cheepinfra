@@ -4,7 +4,7 @@ import type { ConcurrencyBudgetSnapshot } from "./concurrency-budget.js";
 import type { ExperimentRunState, ResearchExperimentConfig } from "./experiment.js";
 import type { GeneralizedPrefixCeiling } from "./hierarchy.js";
 
-import type { WorkerRoleId } from "./worker-roles.js";
+import type { AnyWorkerRoleId, WorkerOwnershipPolicy } from "./worker-roles.js";
 
 export type TopologyTreatment = "single_agent" | "flat_swarm" | "hierarchical_delegation";
 
@@ -215,14 +215,16 @@ export interface CheepInfraPluginConfig {
   maxHierarchyDepth: number;
   maxHierarchyTasks: number;
   requireVerification: boolean;
+  singleImplementerOnly: boolean;
 }
 
 export interface SwarmTaskInput {
   id?: string;
   title: string;
   prompt: string;
-  roleType?: WorkerRoleId;
+  roleType?: AnyWorkerRoleId;
   allowedWriteFiles?: readonly string[];
+  initialMessages?: ChatMessage[];
 }
 
 export interface SwarmTaskResult {
@@ -293,7 +295,9 @@ export interface SwarmRunOptions {
   pageSizeTokens?: number;
   slidingWindowTokens?: number;
   runState?: ExperimentRunState;
+  stabilizePrompt?: boolean;
   signal?: AbortSignal;
+  onWorkerComplete?: (result: SwarmTaskResult) => void;
   onProgress?: (progress: SwarmProgressUpdate) => void;
 }
 
@@ -413,9 +417,15 @@ export interface SwarmWaveRunOptions {
   pageSizeTokens?: number;
   slidingWindowTokens?: number;
   runState?: ExperimentRunState;
+  stabilizePrompt?: boolean;
+  workerPolicies?: ReadonlyMap<string, WorkerOwnershipPolicy>;
+  singleImplementerOnly?: boolean;
+  allowMultiImplementer?: boolean;
+  checkDirtyFiles?: (workerId: string, worktreePath?: string) => Promise<string[]>;
   workerWorkspaces?: Map<string, string>;
   getWorkerWorktreePath?: (workerId: string) => string | undefined;
   signal?: AbortSignal;
+  onWorkerComplete?: (result: SwarmWaveWorkerResult) => void;
   onProgress?: (progress: SwarmWaveProgressUpdate) => void;
 }
 
@@ -697,6 +707,10 @@ export function resolveConfig(
     requireVerification: readBool(
       raw.requireVerification ?? env.CHEEPINFRA_REQUIRE_VERIFICATION,
       false,
+    ),
+    singleImplementerOnly: readBool(
+      raw.singleImplementerOnly ?? env.CHEEPINFRA_SINGLE_IMPLEMENTER_ONLY,
+      true,
     ),
   };
 }

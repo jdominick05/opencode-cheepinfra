@@ -42,14 +42,29 @@ export function computeJitteredBackoffMs(
   return Math.max(1, Math.round(exp * jitterFactor));
 }
 
-export function stepDownWaveSize(currentWaveSize: number, modelMeta?: NormalizedModel): number {
+export function stepDownWaveSize(
+  currentWaveSize: number,
+  modelMeta?: NormalizedModel,
+  opts?: { avoidDeadZoneBuckets?: readonly number[] },
+): number {
   if (currentWaveSize <= 1) return 1;
   const buckets = modelMeta?.swarm.optimalBatchSizes ?? [];
-  const lowerBuckets = buckets.filter((b) => b >= 1 && b < currentWaveSize);
+  const deadZoneActive = buckets.some((b) => b >= 4) || currentWaveSize >= 4;
+  const deadZoneList = deadZoneActive ? (opts?.avoidDeadZoneBuckets ?? [2]) : [];
+  const deadZones = new Set(
+    deadZoneList.filter((b) => Number.isFinite(b) && b >= 2).map((b) => Math.floor(b)),
+  );
+  const lowerBuckets = buckets.filter(
+    (b) => b >= 1 && b < currentWaveSize && !deadZones.has(b),
+  );
   if (lowerBuckets.length > 0) {
     return lowerBuckets[lowerBuckets.length - 1];
   }
-  return Math.max(1, Math.floor(currentWaveSize / 2));
+  const halved = Math.max(1, Math.floor(currentWaveSize / 2));
+  if (deadZones.has(halved)) {
+    return 1;
+  }
+  return halved;
 }
 
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {

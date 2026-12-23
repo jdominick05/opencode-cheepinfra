@@ -2,6 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { computeIsolatedCacheKey, createRunId, deduplicateTasks } from "./cache-key.js";
 import { CheepInfraClient } from "./client.js";
+import { runContextAcquisitionPipeline } from "./context-acquisition.js";
 import {
   applyExperimentControlsToConfig,
   computeSubmittedWorkloadHash,
@@ -81,6 +82,13 @@ export interface HeadlessExperimentSpec {
   pageSizeTokens?: number;
   slidingWindowTokens?: number;
   multiplexTags?: MultiplexCohortTags;
+  researchTasks?: SwarmTaskInput[];
+  researchTools?: ChatToolDefinition[];
+  researchMaxTurns?: number;
+  mainSystemPrompt?: string;
+  mainImplTriggerPrompt?: string;
+  srcFiles?: string[];
+  checkDirtyFiles?: (workerId: string, worktreePath?: string) => Promise<string[]>;
   signal?: AbortSignal;
 }
 
@@ -335,6 +343,7 @@ export class HeadlessExperimentRunner {
       let verification: SwarmVerificationReport | undefined;
       let workspaceIntegration: WorkspaceIntegrationReport | undefined;
       const treatment = snapshot.config.assignedTreatment;
+      const orchestrationMode = snapshot.config.orchestrationMode;
       const effectiveLcpTokens = spec.lcpTokens ?? snapshot.config.lcpTokens;
       const effectivePageSizeTokens = spec.pageSizeTokens ?? snapshot.config.pageSizeTokens;
       const effectiveSlidingWindowTokens =
@@ -363,7 +372,61 @@ export class HeadlessExperimentRunner {
         delegationToolsStripped: delegationStripped,
       });
 
-      if (treatment === "single_agent") {
+      if (
+        orchestrationMode === "research_gather" ||
+        orchestrationMode === "research_gather_prefill"
+      ) {
+        const primaryTask = spec.tasks?.[0] ?? spec.branches?.[0]?.tasks?.[0];
+        const taskId = (primaryTask?.id ?? "ctx").trim() || "ctx";
+        const taskTitle = primaryTask?.title ?? snapshot.experimentId;
+        const taskPrompt =
+          primaryTask?.prompt ?? spec.sharedContext ?? `Complete task: ${taskTitle}`;
+        const mainWorkerId = `${taskId}_main_impl`;
+        const mainWorkerWorkspaces =
+          spec.tools && spec.tools.length > 0 && this.executeTool
+            ? await allocateWorkspaces([{ id: mainWorkerId, title: taskTitle }], 0)
+            : new Map<string, string>();
+        const pipeRes = await runContextAcquisitionPipeline({
+          client: runClient,
+          model: targetModel,
+          mode: orchestrationMode,
+          taskId,
+          taskTitle,
+          taskPrompt,
+          mainSystemPrompt: spec.mainSystemPrompt ?? spec.sharedContext,
+          mainImplTriggerPrompt: spec.mainImplTriggerPrompt,
+          sharedContext: spec.sharedContext,
+          srcFiles: spec.srcFiles,
+          researchWorkerCount: snapshot.config.researchGatherWorkers,
+          researchTasks: spec.researchTasks,
+          researchTools: spec.researchTools,
+          executeResearchTool:
+            spec.researchTools && spec.researchTools.length > 0 ? this.executeTool : undefined,
+          researchMaxTurns: spec.researchMaxTurns,
+          mainTools: spec.tools,
+          executeMainTool:
+            spec.tools && spec.tools.length > 0 && this.executeTool
+              ? wrapToolExecutor(this.executeTool, spec.tools)
+              : undefined,
+          mainMaxTurns: spec.maxTurns,
+          mainWorkerWorkspaces,
+          toolTimeoutMs: spec.toolTimeoutMs,
+          maxBriefChars: snapshot.config.maxBriefChars,
+          gatherDeadlineMs: snapshot.config.gatherDeadlineMs,
+          prefillMinNewTokens: snapshot.config.prefillMinNewTokens,
+          effort: snapshot.config.reasoningEffort ?? spec.effort,
+          maxTokens: snapshot.config.maxOutputTokens,
+          temperature: snapshot.config.temperature,
+          seed: snapshot.config.seed,
+          sessionId: rootSessionId,
+          rootSessionId,
+          runState,
+          researchTelemetry: runRecorder,
+          checkDirtyFiles: spec.checkDirtyFiles,
+          signal: runController.signal,
+        });
+        taskResults.push(...pipeRes.researchResults, pipeRes.mainResult);
+      } else if (treatment === "single_agent" || orchestrationMode === "solo") {
         // Hard-enforce single-sequence sequential execution without delegation fan-out.
         const rawTasks =
           spec.tasks && spec.tasks.length > 0
@@ -532,6 +595,11 @@ export class HeadlessExperimentRunner {
                 tools: branch.tools,
                 executeTool: wrapToolExecutor(this.executeTool, branch.tools),
                 workerWorkspaces: branchWorkspaces,
+                allowMultiImplementer:
+                  orchestrationMode === "impl_swarm"
+                    ? true
+                    : snapshot.config.allowMultiImplementer,
+                checkDirtyFiles: spec.checkDirtyFiles,
                 sharedContext: inherited.sharedContext,
                 maxTurns: branch.maxTurns ?? spec.maxTurns,
                 toolTimeoutMs: spec.toolTimeoutMs,
@@ -600,6 +668,11 @@ export class HeadlessExperimentRunner {
             tools: spec.tools,
             executeTool: wrapToolExecutor(this.executeTool, spec.tools),
             workerWorkspaces,
+            allowMultiImplementer:
+              orchestrationMode === "impl_swarm"
+                ? true
+                : snapshot.config.allowMultiImplementer,
+            checkDirtyFiles: spec.checkDirtyFiles,
             sharedContext: spec.sharedContext,
             maxTurns: spec.maxTurns,
             toolTimeoutMs: spec.toolTimeoutMs,
