@@ -906,7 +906,7 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       const researchTelemetry = experimentSnapshot
         ? new ResearchTelemetryRecorder({
             experimentId: experimentSnapshot.experimentId,
-            pluginVersion: "0.6.1",
+            pluginVersion: "0.6.2",
             configSnapshot: experimentSnapshot,
             budgetSnapshotProvider: () => client.getConcurrencyBudget().snapshot(),
           })

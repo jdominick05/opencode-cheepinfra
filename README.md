@@ -60,7 +60,7 @@ npx opencode-cheepinfra doctor --base-url http://your-cheepinfra-host:8000/v1
 }
 ```
 
-## capabilities (v0.6.1)
+## capabilities (v0.6.2)
 
 ### research readiness & headless experiment suite
 - **Unified global + per-model concurrency budget:** Enforces one shared active sequence cap (`globalMaxActiveSequences`) across all `cheepinfra` models, subject to stricter `perModelMaxActiveSequences` caps via a single unified priority waiter queue (no slot-holding deadlocks or cross-model head-of-line blocking), plus transition subscriptions and between-run `reset()`.
