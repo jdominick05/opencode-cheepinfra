@@ -106,6 +106,21 @@ function parseArgs(argv: string[]): ParsedArgs {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
+  for (const [field, flag] of [
+    ["baseUrl", "--base-url"],
+    ["apiKey", "--api-key"],
+    ["apiKeyEnv", "--api-key-env"],
+    ["configPath", "--config"],
+    ["specPath", "--spec"],
+    ["outDir", "--out-dir"],
+    ["receiptPath", "--receipt"],
+    ["eventsPath", "--events"],
+  ] as const) {
+    const value = out[field];
+    if (value !== undefined && value.trim() === "") {
+      throw new Error(`Empty value for ${flag}: expected a non-empty value.`);
+    }
+  }
   return out;
 }
 
@@ -184,8 +199,32 @@ function mergePluginEntry(
   return list;
 }
 
+function readJsonFile<T>(command: string, flag: string, filePath: string): Promise<T> {
+  return (async () => {
+    let raw: string;
+    try {
+      raw = await readFile(filePath, "utf8");
+    } catch (err) {
+      throw new Error(
+        `${command} could not read ${flag} ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    try {
+      return JSON.parse(raw) as T;
+    } catch (err) {
+      throw new Error(
+        `${command} could not parse ${flag} ${filePath} as JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  })();
+}
+
 async function runInit(args: ParsedArgs, io: CliIo): Promise<number> {
-  const baseUrl = (args.baseUrl ?? io.env.CHEEPINFRA_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const baseUrlRaw = (args.baseUrl ?? io.env.CHEEPINFRA_BASE_URL ?? DEFAULT_BASE_URL).trim();
+  const baseUrl = baseUrlRaw.replace(/\/+$/, "") || DEFAULT_BASE_URL;
+  if (!/^https?:\/\//.test(baseUrl)) {
+    throw new Error(`Invalid --base-url "${baseUrlRaw}": expected an http(s):// URL.`);
+  }
   const apiKeyEnv = (args.apiKeyEnv ?? DEFAULT_API_KEY_ENV).trim() || DEFAULT_API_KEY_ENV;
   const targetPath = args.configPath
     ? path.resolve(args.configPath)
@@ -313,16 +352,18 @@ async function runInit(args: ParsedArgs, io: CliIo): Promise<number> {
 
 async function runDoctor(args: ParsedArgs, io: CliIo): Promise<number> {
   const apiKeyEnv = (args.apiKeyEnv ?? DEFAULT_API_KEY_ENV).trim() || DEFAULT_API_KEY_ENV;
-  const cfg = resolveConfig(
-    {
-      ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
-      apiKeyEnv,
-    },
-    io.env,
-  );
-  const client = new CheepInfraClient(cfg);
-
+  let cfg: ReturnType<typeof resolveConfig> | undefined;
+  let client: CheepInfraClient | undefined;
   try {
+    cfg = resolveConfig(
+      {
+        ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
+        ...(args.apiKey ? { apiKey: args.apiKey } : {}),
+        apiKeyEnv,
+      },
+      io.env,
+    );
+    client = new CheepInfraClient(cfg);
     const models = await client.discoverModels({ force: true });
     io.stdout(`cheepinfra doctor: ok\n`);
     io.stdout(`endpoint: ${cfg.baseUrl}\n`);
@@ -349,7 +390,7 @@ async function runDoctor(args: ParsedArgs, io: CliIo): Promise<number> {
     return 0;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    io.stderr(`cheepinfra doctor: failed (${cfg.baseUrl}): ${msg}\n`);
+    io.stderr(`cheepinfra doctor: failed (${cfg?.baseUrl ?? args.baseUrl ?? DEFAULT_BASE_URL}): ${msg}\n`);
     return 1;
   }
 }
@@ -359,9 +400,8 @@ async function runExperimentRun(args: ParsedArgs, io: CliIo): Promise<number> {
     io.stderr("Error: experiment run requires --config <path>\n");
     return 1;
   }
-  const specRaw = await readFile(path.resolve(args.configPath), "utf8");
-  const spec = JSON.parse(specRaw) as HeadlessExperimentSpec;
-  if (!spec || typeof spec !== "object" || !spec.experiment) {
+  const spec = await readJsonFile<HeadlessExperimentSpec>("experiment run", "--config", path.resolve(args.configPath));
+  if (!spec || typeof spec !== "object" || !spec.experiment || typeof spec.experiment !== "object" || Array.isArray(spec.experiment)) {
     io.stderr("Error: experiment config JSON must contain an `experiment` object.\n");
     return 1;
   }
@@ -408,8 +448,7 @@ async function runExperimentMultiplex(args: ParsedArgs, io: CliIo): Promise<numb
     io.stderr("Error: experiment multiplex requires --spec <file>\n");
     return 1;
   }
-  const specRaw = await readFile(path.resolve(args.specPath), "utf8");
-  const spec = JSON.parse(specRaw) as MultiplexExperimentSpec;
+  const spec = await readJsonFile<MultiplexExperimentSpec>("experiment multiplex", "--spec", path.resolve(args.specPath));
   if (!spec || typeof spec !== "object" || !spec.equalCapacityArm) {
     io.stderr("Error: multiplex spec JSON must contain an `equalCapacityArm` field.\n");
     return 1;
@@ -488,8 +527,7 @@ async function runExperimentValidate(args: ParsedArgs, io: CliIo): Promise<numbe
     return 1;
   }
   const errors: string[] = [];
-  const receiptRaw = await readFile(path.resolve(args.receiptPath), "utf8");
-  const receiptObj = JSON.parse(receiptRaw) as unknown;
+  const receiptObj = await readJsonFile<unknown>("experiment validate", "--receipt", path.resolve(args.receiptPath));
   const receiptCheck = validateResearchReceipt(receiptObj);
   if (!receiptCheck.valid) {
     errors.push(...receiptCheck.errors.map((e) => `receipt: ${e}`));
@@ -497,7 +535,15 @@ async function runExperimentValidate(args: ParsedArgs, io: CliIo): Promise<numbe
 
   let eventLinesChecked = 0;
   if (args.eventsPath) {
-    const eventsRaw = await readFile(path.resolve(args.eventsPath), "utf8");
+    let eventsRaw: string;
+    try {
+      eventsRaw = await readFile(path.resolve(args.eventsPath), "utf8");
+    } catch (err) {
+      io.stderr(
+        `Error: experiment validate could not read --events ${path.resolve(args.eventsPath)}: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      return 1;
+    }
     const lines = eventsRaw.split(/\r?\n/).filter((l) => l.trim().length > 0);
     const receiptRec =
       receiptObj && typeof receiptObj === "object" && !Array.isArray(receiptObj)

@@ -91,6 +91,53 @@ describe("SwarmTopologyTracker", () => {
     assert.equal(topo.hasActiveChildren("true_root"), false);
   });
 
+  it("rejects non-finite hierarchy limits instead of bypassing caps", () => {
+    const topo = new SwarmTopologyTracker();
+    topo.registerSession("root_nan");
+    const check = topo.checkHierarchyLimits("root_nan", 2, {
+      maxHierarchyDepth: Number.NaN,
+      maxHierarchyTasks: Number.NaN,
+    });
+    assert.equal(check.allowed, false);
+    assert.equal(check.maxHierarchyDepth, 1);
+    assert.equal(check.maxHierarchyTasks, 1);
+    assert.equal(
+      topo.checkAndReserveHierarchyTasks("root_nan", 2, {
+        maxHierarchyDepth: Number.NaN,
+        maxHierarchyTasks: Number.NaN,
+      }).allowed,
+      false,
+    );
+  });
+
+  it("touchRequest does not resurrect expired entries or touch another session's request", () => {
+    const topo = new SwarmTopologyTracker();
+    topo.registerSession("root_touch");
+    topo.registerSession("child_touch", { parentId: "root_touch" });
+    topo.beginRequest("root_touch", "r_expired", 500, 1000);
+    topo.beginRequest("child_touch", "r_child", 5000, 1000);
+    topo.beginRequest("root_touch", "r_long", 10000, 1000);
+    assert.equal(topo.getSessionContext("root_touch", { nowMs: 1200 }).batchHint, 3);
+    // Expired at t=2000: touch must prune, not extend (child + long remain).
+    topo.touchRequest("root_touch", "r_expired", 5000, 2000);
+    assert.equal(topo.getSessionContext("root_touch", { nowMs: 2000 }).batchHint, 2);
+    // Cross-session end must not remove the child's entry.
+    topo.endRequest("root_touch", "r_child", 2000);
+    assert.equal(topo.getSessionContext("root_touch", { nowMs: 2000 }).batchHint, 2);
+    topo.endRequest("child_touch", "r_child", 2000);
+    assert.equal(topo.getSessionContext("root_touch", { nowMs: 2000 }).batchHint, 1);
+
+    // Cross-session touch on a live entry must not extend its expiry.
+    const topo2 = new SwarmTopologyTracker();
+    topo2.registerSession("root_touch2");
+    topo2.registerSession("child_touch2", { parentId: "root_touch2" });
+    topo2.beginRequest("child_touch2", "r_a", 5000, 1000);
+    topo2.beginRequest("root_touch2", "r_d", 10000, 1000);
+    topo2.touchRequest("root_touch2", "r_a", 5000, 2000);
+    // At t=6500 r_a has expired (original 6000) but r_d is still live.
+    assert.equal(topo2.getSessionContext("root_touch2", { nowMs: 6500 }).batchHint, 1);
+  });
+
   it("prunes stale in-flight requests and computes adaptive tool-loop pinTtlS", () => {
     const topo = new SwarmTopologyTracker();
     topo.registerSession("root_t");

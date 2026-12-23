@@ -71,7 +71,7 @@ import type {
 } from "./types.js";
 import type { ChatToolCall } from "./sse.js";
 
-const RETRYABLE_HTTP_STATUSES = new Set<number>([429, 502, 503]);
+const RETRYABLE_HTTP_STATUSES = new Set<number>([429, 502, 503, 504]);
 const DEFAULT_MAX_TURNS = 6;
 const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
 
@@ -1137,6 +1137,7 @@ export async function runMultiTurnSwarmWaves(
               let reasoning = "";
               let toolCalls: ChatToolCall[] = [];
               let ttftMs: number | null = null;
+              let ttftRecorded = false;
               let promptTokens = 0;
               let cachedTokens = 0;
               let completionTokens = 0;
@@ -1405,8 +1406,11 @@ export async function runMultiTurnSwarmWaves(
                     }
                     if (evt.firstToken) {
                       prefixKnownWarm = true;
-                      if (ttftMs === null) {
-                        ttftMs = Math.max(0, Date.now() - workerStart);
+                      if (!ttftRecorded) {
+                        ttftRecorded = true;
+                        if (ttftMs === null) {
+                          ttftMs = Math.max(0, Date.now() - workerStart);
+                        }
                         tracker.ttftMs = ttftMs;
                         deps.researchTelemetry?.recordRequestTtft({
                           agentId: worker.id,

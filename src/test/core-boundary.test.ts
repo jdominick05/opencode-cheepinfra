@@ -30,24 +30,46 @@ function hasUtf8Bom(buf: Buffer): boolean {
 describe("standalone core boundary & release hygiene", () => {
   it("src/core contains zero @opencode/ and zero effect imports", async () => {
     const files = await collectTsFiles(srcCoreDir);
-    assert.ok(files.length >= 14, `Expected core source files under ${srcCoreDir}`);
+    assert.ok(files.length >= 20, `Expected core source files under ${srcCoreDir}`);
     const names = new Set(files.map((f) => path.basename(f)));
     for (const required of [
+      "auto-batch.ts",
+      "cache-key.ts",
+      "client.ts",
+      "concurrency-budget.ts",
       "experiment.ts",
-      "workspace-isolation.ts",
-      "research-telemetry.ts",
       "headless-runner.ts",
+      "hierarchy.ts",
+      "index.ts",
+      "live-snapshot.ts",
+      "protocol.ts",
+      "prompts.ts",
+      "research-telemetry.ts",
+      "retry.ts",
+      "scheduler.ts",
+      "sse.ts",
+      "stabilizer.ts",
+      "telemetry.ts",
+      "topology.ts",
+      "types.ts",
+      "workspace-isolation.ts",
     ]) {
       assert.ok(names.has(required), `Expected src/core/${required} to be scanned`);
     }
 
     const violations: string[] = [];
+    const effectImportPatterns = [
+      /from\s+["']effect(?:\/[^"']*)?["']/,
+      /import\s+["']effect(?:\/[^"']*)?["']/,
+      /import\s*\(\s*["']effect(?:\/[^"']*)?["']/,
+      /require\s*\(\s*["']effect(?:\/[^"']*)?["']/,
+    ];
     for (const file of files) {
       const content = await readFile(file, "utf8");
       if (content.includes("@opencode/")) {
         violations.push(`${path.relative(repoRoot, file)} (@opencode/)`);
       }
-      if (/from\s+["']effect(?:\/[^"']*)?["']/.test(content)) {
+      if (effectImportPatterns.some((pattern) => pattern.test(content))) {
         violations.push(`${path.relative(repoRoot, file)} (effect)`);
       }
     }
@@ -71,6 +93,18 @@ describe("standalone core boundary & release hygiene", () => {
     assert.equal(hasUtf8Bom(pkgBuf), false, "package.json must not contain a UTF-8 BOM");
     assert.equal(hasUtf8Bom(lockBuf), false, "package-lock.json must not contain a UTF-8 BOM");
     assert.equal(hasUtf8Bom(tomlBuf), false, "gui/plugin.toml must not contain a UTF-8 BOM");
+
+    const bomFiles = [
+      path.join(repoRoot, "README.md"),
+      path.join(repoRoot, "gui", "init.js"),
+      path.join(repoRoot, "gui", "icons", "swarm.svg"),
+      path.join(repoRoot, "src", "cli.ts"),
+      path.join(repoRoot, "src", "plugin.ts"),
+      ...(await collectTsFiles(srcCoreDir)),
+    ];
+    for (const file of bomFiles) {
+      assert.equal(hasUtf8Bom(await readFile(file)), false, `${path.relative(repoRoot, file)} must not contain a UTF-8 BOM`);
+    }
 
     const pkg = JSON.parse(pkgBuf.toString("utf8")) as { version: string };
     const lock = JSON.parse(lockBuf.toString("utf8")) as {
