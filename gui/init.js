@@ -518,20 +518,26 @@ function readTreatmentInfo(telemetry) {
 
 /**
  * @param {any} telemetry
+ * @param {number=} liveActiveCount
  * @returns {string}
  */
-function readBudgetLabel(telemetry) {
+function readBudgetLabel(telemetry, liveActiveCount) {
+  const liveActive =
+    typeof liveActiveCount === "number" && Number.isFinite(liveActiveCount) && liveActiveCount > 0
+      ? Math.floor(liveActiveCount)
+      : 0;
   const budget = telemetry && telemetry.globalBudget;
-  if (!budget) return "unreported";
+  if (!budget) return liveActive > 0 ? String(liveActive) + " active" : "unreported";
   const max = asOptionalNumber(budget.maxActiveSequences);
-  if (max === null) return "unreported";
-  const active = asOptionalNumber(budget.currentActive) ?? 0;
+  if (max === null) return liveActive > 0 ? String(liveActive) + " active" : "unreported";
+  const budgetActive = asOptionalNumber(budget.currentActive) ?? 0;
+  const active = Math.min(max, Math.max(budgetActive, liveActive));
   const totalAcquires = asOptionalNumber(budget.totalAcquires) ?? 0;
   if (totalAcquires === 0 && active === 0) {
     return "idle (0/" + String(Math.floor(max)) + ")";
   }
   const reclaimed = asOptionalNumber(budget.slotReclamations) ?? 0;
-  const peak = asOptionalNumber(budget.peakActive) ?? 0;
+  const peak = Math.max(asOptionalNumber(budget.peakActive) ?? 0, active);
   const queued = asOptionalNumber(budget.currentQueued) ?? 0;
   const avgWait = asOptionalNumber(budget.avgQueueWaitMs) ?? 0;
   const parts = [
@@ -696,6 +702,7 @@ module.exports = plugin.defineWindow((ctx) => {
   /** @type {Record<string, boolean>} */
   const completedRunSet = {};
   let hydrateSeq = 0;
+  let modelsHydrateFallbackTried = false;
 
   /** @type {Connection[]} */
   const connections = [];
@@ -1033,6 +1040,9 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       if (Array.isArray(data.models)) {
         state.models = data.models;
+        if (data.models.length > 0) {
+          modelsHydrateFallbackTried = false;
+        }
       }
       state.autoBatch = data.autoBatch || null;
       if (data.telemetry) {
@@ -1183,7 +1193,13 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       if (Array.isArray(payload.models)) {
         state.models = payload.models;
+        if (payload.models.length > 0) {
+          modelsHydrateFallbackTried = false;
+        }
         syncModelBadges();
+      } else if (state.models.length === 0 && !modelsHydrateFallbackTried) {
+        modelsHydrateFallbackTried = true;
+        void hydrate();
       }
       changed.Fire();
     }
@@ -1192,6 +1208,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   const serverConn = Server.Connected.Connect((connected) => {
     if (connected) {
+      modelsHydrateFallbackTried = false;
       void hydrate();
     }
   });
@@ -1739,6 +1756,17 @@ module.exports = plugin.defineWindow((ctx) => {
           );
         }
 
+        let liveGlobalActive = 0;
+        const activeSwarmList = Object.values(state.activeSwarms);
+        for (let i = 0; i < activeSwarmList.length; i += 1) {
+          const sim = asOptionalNumber(activeSwarmList[i].simultaneousWorkers);
+          if (sim !== null && sim > 0) liveGlobalActive += Math.floor(sim);
+        }
+        if (liveGlobalActive === 0 && swarm && swarm.phase !== "done") {
+          const swarmSim = asOptionalNumber(swarm.simultaneousWorkers);
+          if (swarmSim !== null && swarmSim > 0) liveGlobalActive = Math.floor(swarmSim);
+        }
+
         sections.push(ui.divider());
         sections.push(
           ui.col({ w: "full", gap: 2 }, [
@@ -1747,7 +1775,7 @@ module.exports = plugin.defineWindow((ctx) => {
             metricRow("Actual Simultaneous", readSimultaneousLabel(tel, swarm)),
             metricRow("Server Batch", readServerBatchLabel(tel)),
             metricRow("Physical Occupancy", readOccupancyLabel(tel)),
-            metricRow("Global Budget", readBudgetLabel(tel)),
+            metricRow("Global Budget", readBudgetLabel(tel, liveGlobalActive)),
           ]),
         );
 
