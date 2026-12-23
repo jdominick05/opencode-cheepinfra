@@ -1207,8 +1207,8 @@ export class CheepInfraClient {
         : opts.role === "solo"
           ? 0
           : 1;
-    if (opts.role === "solo") {
-      // Solo sequential calls keep observedTreatment === "single_agent" naturally.
+    if (opts.role === "solo" && resolvedDepth === 0 && batchSize === 1) {
+      // Solo sequential calls keep observedTreatment === "single_agent" strictly for single-task depth-0 runs.
     } else if (opts.role === "verifier") {
       // Verifier passes must never promote flat_swarm to hierarchical_delegation.
       if (resolvedDepth >= 2) {

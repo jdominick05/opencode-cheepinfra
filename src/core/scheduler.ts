@@ -510,8 +510,8 @@ export async function runMultiTurnSwarmWaves(
       : opts.role === "solo"
         ? 0
         : 1;
-  if (opts.role === "solo") {
-    // Keep observedTreatment === "single_agent" naturally for solo runs.
+  if (opts.role === "solo" && resolvedDepth === 0 && batchSize === 1) {
+    // Keep observedTreatment === "single_agent" strictly for single-task depth-0 solo runs.
   } else if (opts.role === "verifier") {
     if (resolvedDepth >= 2) {
       deps.researchTelemetry?.recordHierarchicalDelegationObserved();

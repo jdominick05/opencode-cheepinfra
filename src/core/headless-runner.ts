@@ -380,7 +380,8 @@ export class HeadlessExperimentRunner {
 
         runClient.getConcurrencyBudget().setMaxActiveSequences(1);
         const expCacheSharing = snapshot.config.cacheControls.cacheSharing;
-        for (const task of tasks) {
+        for (let taskIndex = 0; taskIndex < tasks.length; taskIndex += 1) {
+          const task = tasks[taskIndex];
           if (runController.signal.aborted || runState.budgetExceededReason) {
             taskResults.push({
               id: task.id,
@@ -398,33 +399,62 @@ export class HeadlessExperimentRunner {
             });
             continue;
           }
-          const singleRes = await runClient.runParallelSwarm({
-            model: targetModel,
-            tasks: [task],
-            sharedContext: spec.sharedContext,
-            effort: snapshot.config.reasoningEffort ?? spec.effort,
-            maxTokens: snapshot.config.maxOutputTokens,
-            temperature: snapshot.config.temperature,
-            seed: snapshot.config.seed,
-            sessionId: rootSessionId,
-            parentAgentId: rootSessionId,
-            rootSessionId,
-            role: "solo",
-            hierarchyDepth: 0,
-            ...prefixOpts,
-            runState,
-            ...(expCacheSharing
-              ? {}
-              : {
-                  cacheKey: computeIsolatedCacheKey({
-                    experimentId: snapshot.experimentId,
-                    runId: rootSessionId,
-                    workerId: task.id,
-                  }),
+          const cacheKeyOpts = expCacheSharing
+            ? {}
+            : {
+                cacheKey: computeIsolatedCacheKey({
+                  experimentId: snapshot.experimentId,
+                  runId: rootSessionId,
+                  workerId: task.id,
                 }),
-            signal: runController.signal,
-          });
-          taskResults.push(...singleRes.results);
+              };
+          if (spec.tools && spec.tools.length > 0 && this.executeTool) {
+            const workerWorkspaces = await allocateWorkspaces([task], taskIndex);
+            const waveRes = await runClient.runSwarmWaves({
+              model: targetModel,
+              tasks: [task],
+              tools: spec.tools,
+              executeTool: wrapToolExecutor(this.executeTool, spec.tools),
+              workerWorkspaces,
+              sharedContext: spec.sharedContext,
+              maxTurns: spec.maxTurns,
+              toolTimeoutMs: spec.toolTimeoutMs,
+              effort: snapshot.config.reasoningEffort ?? spec.effort,
+              maxTokens: snapshot.config.maxOutputTokens,
+              temperature: snapshot.config.temperature,
+              seed: snapshot.config.seed,
+              sessionId: rootSessionId,
+              parentAgentId: rootSessionId,
+              rootSessionId,
+              role: "solo",
+              hierarchyDepth: 0,
+              ...prefixOpts,
+              runState,
+              ...cacheKeyOpts,
+              signal: runController.signal,
+            });
+            taskResults.push(...waveRes.results);
+          } else {
+            const singleRes = await runClient.runParallelSwarm({
+              model: targetModel,
+              tasks: [task],
+              sharedContext: spec.sharedContext,
+              effort: snapshot.config.reasoningEffort ?? spec.effort,
+              maxTokens: snapshot.config.maxOutputTokens,
+              temperature: snapshot.config.temperature,
+              seed: snapshot.config.seed,
+              sessionId: rootSessionId,
+              parentAgentId: rootSessionId,
+              rootSessionId,
+              role: "solo",
+              hierarchyDepth: 0,
+              ...prefixOpts,
+              runState,
+              ...cacheKeyOpts,
+              signal: runController.signal,
+            });
+            taskResults.push(...singleRes.results);
+          }
         }
       } else if (
         treatment === "hierarchical_delegation" &&
