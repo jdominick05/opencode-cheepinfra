@@ -129,7 +129,7 @@ export class HeadlessExperimentRunner {
     this.fetchImpl = opts.fetchImpl;
     this.executeTool = opts.executeTool;
     this.executeVerificationCommand = opts.executeVerificationCommand;
-    this.pluginVersion = opts.pluginVersion ?? "0.6.1";
+    this.pluginVersion = opts.pluginVersion ?? "0.6.2";
     this.telemetry = new TelemetryTracker();
     this.topology = new SwarmTopologyTracker();
     this.client = new CheepInfraClient(this.baseConfig, this.telemetry, this.fetchImpl);
@@ -862,7 +862,7 @@ export async function runEqualCapacityMultiplex(
       fetchImpl: spec.fetchImpl,
       executeTool: spec.executeTool,
       executeVerificationCommand: spec.executeVerificationCommand,
-      pluginVersion: spec.pluginVersion ?? "0.6.1",
+      pluginVersion: spec.pluginVersion ?? "0.6.2",
     });
 
     const multiplexTags: MultiplexCohortTags = {

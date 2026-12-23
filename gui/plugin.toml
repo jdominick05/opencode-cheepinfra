@@ -1,6 +1,6 @@
 id = "cheepinfra"
 name = "cheepinfra"
-version = "0.6.1"
+version = "0.6.2"
 contract = "1.22"
 description = "Live parallel swarm telemetry, prefix cache savings, and auto-batch controls for cheepinfra."
 entry = "init.js"
