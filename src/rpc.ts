@@ -36,6 +36,7 @@ const liveSwarmSnapshotSchema = {
     runId: { type: "string" },
     swarmId: { type: "string" },
     sessionId: { type: "string" },
+    rootSessionId: { type: "string" },
     model: { type: "string" },
     mode: { type: "string", enum: ["single_shot", "waves"] },
     executionPath: { type: "string", enum: ["runParallelSwarm", "runSwarmWaves"] },
@@ -87,6 +88,55 @@ const liveSwarmSnapshotSchema = {
   ],
 } as const;
 
+const modelSummarySchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    displayName: { type: "string" },
+    status: { type: "string" },
+    maxParallelAgents: { type: "number" },
+    optimalBatchSizes: { type: "array", items: { type: "number" } },
+    recommendedBatchSize: { type: "number" },
+    inputPer1M: { type: "number" },
+    cacheReadPer1M: { type: "number" },
+    outputPer1M: { type: "number" },
+  },
+  required: ["id", "displayName", "status", "maxParallelAgents", "optimalBatchSizes"],
+} as const;
+
+const autoBatchSummarySchema = {
+  type: "object",
+  properties: {
+    targetBatchSize: { type: "number" },
+    reason: { type: "string" },
+    objective: { type: "string" },
+    bestObservedTasksPerHour: { type: "number" },
+    bestObservedTokPerSec: { type: "number" },
+    optimalBuckets: { type: "array", items: { type: "number" } },
+  },
+  required: ["targetBatchSize", "reason", "objective", "optimalBuckets"],
+} as const;
+
+const pluginHookAuditSchema = {
+  type: "object",
+  properties: {
+    providerIdMatched: { type: "boolean" },
+    systemGuidanceInjected: { type: "boolean" },
+    registeredTools: { type: "array", items: { type: "string" } },
+    delegationToolsStripped: { type: "boolean" },
+    firstTurnPromptTokens: { type: ["number", "null"] },
+    reasoningEffortSent: { type: ["string", "null"] },
+  },
+  required: [
+    "providerIdMatched",
+    "systemGuidanceInjected",
+    "registeredTools",
+    "delegationToolsStripped",
+    "firstTurnPromptTokens",
+    "reasoningEffortSent",
+  ],
+} as const;
+
 export const cheepinfraRpc = Rpc.define({
   id: "cheepinfra",
   methods: {
@@ -104,56 +154,14 @@ export const cheepinfraRpc = Rpc.define({
           experimentalAutoBatchObjective: { type: "string" },
           models: {
             type: "array",
-            items: {
-              type: "object",
-              properties: {
-                id: { type: "string" },
-                displayName: { type: "string" },
-                status: { type: "string" },
-                maxParallelAgents: { type: "number" },
-                optimalBatchSizes: { type: "array", items: { type: "number" } },
-                recommendedBatchSize: { type: "number" },
-                inputPer1M: { type: "number" },
-                cacheReadPer1M: { type: "number" },
-                outputPer1M: { type: "number" },
-              },
-              required: ["id", "displayName", "status", "maxParallelAgents", "optimalBatchSizes"],
-            },
+            items: modelSummarySchema,
           },
-          autoBatch: {
-            type: "object",
-            properties: {
-              targetBatchSize: { type: "number" },
-              reason: { type: "string" },
-              objective: { type: "string" },
-              bestObservedTasksPerHour: { type: "number" },
-              bestObservedTokPerSec: { type: "number" },
-              optimalBuckets: { type: "array", items: { type: "number" } },
-            },
-          },
+          autoBatch: autoBatchSummarySchema,
           telemetry: {
             type: "object",
             additionalProperties: true,
           },
-          pluginHookAudit: {
-            type: "object",
-            properties: {
-              providerIdMatched: { type: "boolean" },
-              systemGuidanceInjected: { type: "boolean" },
-              registeredTools: { type: "array", items: { type: "string" } },
-              delegationToolsStripped: { type: "boolean" },
-              firstTurnPromptTokens: { type: ["number", "null"] },
-              reasoningEffortSent: { type: ["string", "null"] },
-            },
-            required: [
-              "providerIdMatched",
-              "systemGuidanceInjected",
-              "registeredTools",
-              "delegationToolsStripped",
-              "firstTurnPromptTokens",
-              "reasoningEffortSent",
-            ],
-          },
+          pluginHookAudit: pluginHookAuditSchema,
           activeSwarms: {
             type: "array",
             items: liveSwarmSnapshotSchema,
@@ -207,17 +215,7 @@ export const cheepinfraRpc = Rpc.define({
         type: "object",
         properties: {
           enabled: { type: "boolean" },
-          autoBatch: {
-            type: "object",
-            properties: {
-              targetBatchSize: { type: "number" },
-              reason: { type: "string" },
-              objective: { type: "string" },
-              bestObservedTasksPerHour: { type: "number" },
-              bestObservedTokPerSec: { type: "number" },
-              optimalBuckets: { type: "array", items: { type: "number" } },
-            },
-          },
+          autoBatch: autoBatchSummarySchema,
         },
         required: ["enabled"],
       },
@@ -255,16 +253,11 @@ export const cheepinfraRpc = Rpc.define({
             additionalProperties: true,
           },
           experimentalAutoBatchTps: { type: "boolean" },
-          autoBatch: {
-            type: "object",
-            properties: {
-              targetBatchSize: { type: "number" },
-              reason: { type: "string" },
-              objective: { type: "string" },
-              bestObservedTasksPerHour: { type: "number" },
-              bestObservedTokPerSec: { type: "number" },
-              optimalBuckets: { type: "array", items: { type: "number" } },
-            },
+          autoBatch: autoBatchSummarySchema,
+          pluginHookAudit: pluginHookAuditSchema,
+          models: {
+            type: "array",
+            items: modelSummarySchema,
           },
         },
         required: ["telemetry"],

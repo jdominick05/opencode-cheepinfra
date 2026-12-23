@@ -38,6 +38,38 @@ export function formatUsd(amount: number): string {
   return `$${safe.toFixed(2)}`;
 }
 
+/**
+ * Formats a per-1M-token USD list price with consistent decimals (2–4 decimal places,
+ * or up to 6 for tiny non-zero rates), returning `—` for missing or non-finite values.
+ */
+export function formatPricePer1M(amount: number | undefined): string {
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0) {
+    return "—";
+  }
+  if (amount === 0) return "$0.00";
+  const precision = amount < 0.0001 ? 6 : 4;
+  return `$${amount.toFixed(precision).replace(/(\.\d{2,}?)0+$/, "$1")}`;
+}
+
+/**
+ * Escapes a value for safe inclusion inside a single GFM table cell or heading:
+ * collapses newlines into a single space and escapes pipe characters.
+ */
+export function escapeMdCell(s: string): string {
+  return String(s).replace(/(?:\r?\n)+/g, " ").replace(/\|/g, "\\|");
+}
+
+/**
+ * Formats potentially multi-line text as a Markdown blockquote where every line
+ * is prefixed with `> `, with `prefix` placed at the start of the first line.
+ */
+export function formatBlockquote(prefix: string, text: string): string {
+  const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
+  return lines
+    .map((line, idx) => (idx === 0 ? `> ${prefix}${line}` : `> ${line}`))
+    .join("\n");
+}
+
 export interface UsageCostBreakdown {
   uncachedInputCostUsd: number;
   actualInputCostUsd: number;
@@ -1101,7 +1133,11 @@ export class TelemetryTracker {
     };
   }
 
-  formatMarkdownReceipt(opts?: { baseUrl?: string; models?: NormalizedModel[] }): string {
+  formatMarkdownReceipt(opts?: {
+    baseUrl?: string;
+    models?: NormalizedModel[];
+    autoBatchLine?: string;
+  }): string {
     const snap = this.snapshot(opts?.models);
     const lines: string[] = [
       "### cheepinfra session status",
@@ -1111,34 +1147,50 @@ export class TelemetryTracker {
       lines.push(`- **endpoint:** \`${opts.baseUrl}\``);
     }
     const recBatchSuffix =
-      snap.recommendedBatchSize !== null ? ` · recommended \`B=${snap.recommendedBatchSize}\`` : "";
+      snap.recommendedBatchSize !== null && Number.isFinite(snap.recommendedBatchSize)
+        ? ` · recommended \`B=${snap.recommendedBatchSize}\``
+        : "";
     const serverBatchLine =
-      snap.serverReportedBatchSize.peak !== null
+      snap.serverReportedBatchSize.peak !== null && Number.isFinite(snap.serverReportedBatchSize.peak)
         ? `peak \`B=${snap.serverReportedBatchSize.peak}\` · last \`B=${snap.serverReportedBatchSize.last ?? snap.serverReportedBatchSize.peak}\`${recBatchSuffix}`
         : `— (unreported)${recBatchSuffix}`;
-    const fmtPct = (v: number | null) => (v !== null ? `${(v * 100).toFixed(1)}%` : "—");
+    const fmtPct = (v: number | null) =>
+      v !== null && Number.isFinite(v) ? `${(v * 100).toFixed(1)}%` : "—";
     const bucketSuffix =
-      snap.physicalBatchOccupancy.lastBucket !== null
+      snap.physicalBatchOccupancy.lastBucket !== null &&
+      Number.isFinite(snap.physicalBatchOccupancy.lastBucket)
         ? ` (bucket \`${snap.physicalBatchOccupancy.lastBucket}\`)`
         : "";
     const occupancyLine =
       snap.physicalBatchOccupancy.samples > 0
         ? `peak \`${fmtPct(snap.physicalBatchOccupancy.peak)}\` · avg \`${fmtPct(snap.physicalBatchOccupancy.avg)}\` · last \`${fmtPct(snap.physicalBatchOccupancy.last)}\`${bucketSuffix}`
         : "— (unreported)";
+    const avgWaitMs = Number.isFinite(snap.globalBudget.avgQueueWaitMs)
+      ? Math.round(snap.globalBudget.avgQueueWaitMs * 10) / 10
+      : 0;
+    const cacheSegment =
+      snap.promptTokens > 0
+        ? `cached ${snap.cachedPromptTokens.toLocaleString("en-US")}, **${Number.isFinite(snap.cacheHitPct) ? snap.cacheHitPct : 0}%** hit`
+        : "cached —";
+    const avgTtftStr =
+      snap.avgTtftMs !== null && Number.isFinite(snap.avgTtftMs) ? `${snap.avgTtftMs} ms` : "—";
     lines.push(
       `- **requests:** ${snap.totalRequests} · **swarm runs:** ${snap.swarmRuns} (${snap.totalSubagents} subagents)`,
       `- **requested concurrency:** peak \`${snap.requestedConcurrency.peak}\` · last \`${snap.requestedConcurrency.last}\``,
       `- **actual simultaneous execution:** peak \`${snap.actualSimultaneousExecution.peak}\` · last \`${snap.actualSimultaneousExecution.last}\``,
       `- **topology treatment:** \`${snap.topologyTreatment}\` · **max hierarchy depth:** \`${snap.maxHierarchyDepthObserved}\``,
-      `- **global budget:** \`${snap.globalBudget.currentActive}/${snap.globalBudget.maxActiveSequences}\` active · peak \`${snap.globalBudget.peakActive}\` · queued \`${snap.globalBudget.currentQueued}\` · slot reclamations \`${snap.globalBudget.slotReclamations}\` · avg wait \`${snap.globalBudget.avgQueueWaitMs} ms\``,
+      `- **global budget:** \`${snap.globalBudget.currentActive}/${snap.globalBudget.maxActiveSequences}\` active · peak \`${snap.globalBudget.peakActive}\` · queued \`${snap.globalBudget.currentQueued}\` · slot reclamations \`${snap.globalBudget.slotReclamations}\` · avg wait \`${avgWaitMs} ms\``,
       `- **server inference batch size:** ${serverBatchLine}`,
       `- **physical batch occupancy:** ${occupancyLine}`,
-      `- **tokens:** prompt ${snap.promptTokens.toLocaleString("en-US")} (cached ${snap.cachedPromptTokens.toLocaleString("en-US")}, **${snap.cacheHitPct}%** hit) · completion ${snap.completionTokens.toLocaleString("en-US")}`,
-      `- **avg ttft:** ${snap.avgTtftMs !== null ? `${snap.avgTtftMs} ms` : "—"}`,
+      `- **tokens:** prompt ${snap.promptTokens.toLocaleString("en-US")} (${cacheSegment}) · completion ${snap.completionTokens.toLocaleString("en-US")}`,
+      `- **avg ttft:** ${avgTtftStr}`,
     );
     if (snap.prefixAlignedTokens > 0 || snap.prefixUnalignedTokens > 0) {
       const totalPfx = snap.prefixAlignedTokens + snap.prefixUnalignedTokens;
-      const pctStr = snap.prefixAlignmentPct !== null ? ` (${snap.prefixAlignmentPct}%)` : "";
+      const pctStr =
+        snap.prefixAlignmentPct !== null && Number.isFinite(snap.prefixAlignmentPct)
+          ? ` (${snap.prefixAlignmentPct}%)`
+          : "";
       lines.push(
         `- **prefix alignment:** aligned ${snap.prefixAlignedTokens.toLocaleString("en-US")} / ${totalPfx.toLocaleString("en-US")} tok${pctStr} · unaligned ${snap.prefixUnalignedTokens.toLocaleString("en-US")} tok`,
       );
@@ -1151,35 +1203,46 @@ export class TelemetryTracker {
         `- **queue depth:** peak \`${snap.peakQueueDepth ?? 0}\` · last \`${snap.lastQueueDepth ?? 0}\``,
       );
     }
-    if (snap.barrierP95Ms !== null || snap.avgStragglerRatio !== null) {
+    if (
+      (snap.barrierP95Ms !== null && Number.isFinite(snap.barrierP95Ms)) ||
+      (snap.avgStragglerRatio !== null && Number.isFinite(snap.avgStragglerRatio))
+    ) {
       const barrierParts: string[] = [];
-      if (snap.barrierP95Ms !== null) {
+      if (snap.barrierP95Ms !== null && Number.isFinite(snap.barrierP95Ms)) {
         barrierParts.push(`p95 ${snap.barrierP95Ms} ms`);
       }
-      if (snap.avgStragglerRatio !== null) {
+      if (snap.avgStragglerRatio !== null && Number.isFinite(snap.avgStragglerRatio)) {
         barrierParts.push(`avg straggler ${snap.avgStragglerRatio.toFixed(2)}x`);
       }
-      lines.push(`- **barrier:** ${barrierParts.join(" · ")}`);
+      if (barrierParts.length > 0) {
+        lines.push(`- **barrier:** ${barrierParts.join(" · ")}`);
+      }
     }
     const totalCacheStatuses =
       snap.cacheStatusCounts.hit +
       snap.cacheStatusCounts.partial +
       snap.cacheStatusCounts.miss +
       snap.cacheStatusCounts.coalesced;
-    if (totalCacheStatuses > 0 || snap.avgCoalescedWaitMs !== null || snap.lastPinGrantedS !== null) {
+    if (
+      totalCacheStatuses > 0 ||
+      (snap.avgCoalescedWaitMs !== null && Number.isFinite(snap.avgCoalescedWaitMs)) ||
+      (snap.lastPinGrantedS !== null && Number.isFinite(snap.lastPinGrantedS))
+    ) {
       const parts: string[] = [];
       if (totalCacheStatuses > 0) {
         parts.push(
           `hit ${snap.cacheStatusCounts.hit} · partial ${snap.cacheStatusCounts.partial} · miss ${snap.cacheStatusCounts.miss} · coalesced ${snap.cacheStatusCounts.coalesced}`,
         );
       }
-      if (snap.avgCoalescedWaitMs !== null) {
+      if (snap.avgCoalescedWaitMs !== null && Number.isFinite(snap.avgCoalescedWaitMs)) {
         parts.push(`avg coalesce wait ${snap.avgCoalescedWaitMs} ms`);
       }
-      if (snap.lastPinGrantedS !== null) {
+      if (snap.lastPinGrantedS !== null && Number.isFinite(snap.lastPinGrantedS)) {
         parts.push(`last pin ${snap.lastPinGrantedS}s`);
       }
-      lines.push(`- **cache status:** ${parts.join(" · ")}`);
+      if (parts.length > 0) {
+        lines.push(`- **cache status:** ${parts.join(" · ")}`);
+      }
     }
     if (
       snap.estimatedInputSavingsUsd !== null &&
@@ -1187,11 +1250,13 @@ export class TelemetryTracker {
       snap.estimatedActualInputCostUsd !== null
     ) {
       const pctPart =
-        snap.inputSavingsPct !== null && snap.inputSavingsPct > 0
+        snap.inputSavingsPct !== null &&
+        Number.isFinite(snap.inputSavingsPct) &&
+        snap.inputSavingsPct > 0
           ? ` (-${snap.inputSavingsPct}% input spend)`
           : "";
       const outPart =
-        snap.estimatedOutputCostUsd !== null
+        snap.estimatedOutputCostUsd !== null && Number.isFinite(snap.estimatedOutputCostUsd)
           ? ` · est. output ${formatUsd(snap.estimatedOutputCostUsd)}`
           : "";
       lines.push(
@@ -1199,34 +1264,49 @@ export class TelemetryTracker {
       );
     }
     if (
-      snap.prefixAmortization.lastEffectivePromptTokPerSec !== null ||
-      snap.prefixAmortization.lastFirstWaveCacheEfficiencyPct !== null
+      (snap.prefixAmortization.lastEffectivePromptTokPerSec !== null &&
+        Number.isFinite(snap.prefixAmortization.lastEffectivePromptTokPerSec)) ||
+      (snap.prefixAmortization.lastFirstWaveCacheEfficiencyPct !== null &&
+        Number.isFinite(snap.prefixAmortization.lastFirstWaveCacheEfficiencyPct))
     ) {
       const amortParts: string[] = [];
-      if (snap.prefixAmortization.lastEffectivePromptTokPerSec !== null) {
+      if (
+        snap.prefixAmortization.lastEffectivePromptTokPerSec !== null &&
+        Number.isFinite(snap.prefixAmortization.lastEffectivePromptTokPerSec)
+      ) {
         amortParts.push(
           `effective prompt \`${snap.prefixAmortization.lastEffectivePromptTokPerSec.toFixed(1)} tok/s\`` +
-            (snap.prefixAmortization.peakEffectivePromptTokPerSec !== null
+            (snap.prefixAmortization.peakEffectivePromptTokPerSec !== null &&
+            Number.isFinite(snap.prefixAmortization.peakEffectivePromptTokPerSec)
               ? ` (peak \`${snap.prefixAmortization.peakEffectivePromptTokPerSec.toFixed(1)}\`)`
               : ""),
         );
       }
-      if (snap.prefixAmortization.lastFirstWaveCacheEfficiencyPct !== null) {
+      if (
+        snap.prefixAmortization.lastFirstWaveCacheEfficiencyPct !== null &&
+        Number.isFinite(snap.prefixAmortization.lastFirstWaveCacheEfficiencyPct)
+      ) {
         amortParts.push(
           `wave-1 cache efficiency \`${snap.prefixAmortization.lastFirstWaveCacheEfficiencyPct.toFixed(2)}%\`` +
             (snap.prefixAmortization.lastFirstWaveCacheHitPct !== null &&
-            snap.prefixAmortization.lastFirstWaveTheoreticalMaxCachePct !== null
+            Number.isFinite(snap.prefixAmortization.lastFirstWaveCacheHitPct) &&
+            snap.prefixAmortization.lastFirstWaveTheoreticalMaxCachePct !== null &&
+            Number.isFinite(snap.prefixAmortization.lastFirstWaveTheoreticalMaxCachePct)
               ? ` (${snap.prefixAmortization.lastFirstWaveCacheHitPct.toFixed(2)}% / ${snap.prefixAmortization.lastFirstWaveTheoreticalMaxCachePct.toFixed(2)}%)`
               : ""),
         );
       }
-      lines.push(`- **prefix amortization:** ${amortParts.join(" · ")}`);
+      if (amortParts.length > 0) {
+        lines.push(`- **prefix amortization:** ${amortParts.join(" · ")}`);
+      }
     }
     if (snap.frontierTokens.requests > 0 || snap.delegatedTokenSharePct !== null) {
       const fTotal = snap.frontierTokens.promptTokens + snap.frontierTokens.completionTokens;
       const dTotal = snap.delegatedTokens.promptTokens + snap.delegatedTokens.completionTokens;
       const shareStr =
-        snap.delegatedTokenSharePct !== null ? `**${snap.delegatedTokenSharePct}%** delegated` : "—";
+        snap.delegatedTokenSharePct !== null && Number.isFinite(snap.delegatedTokenSharePct)
+          ? `**${snap.delegatedTokenSharePct}%** delegated`
+          : "—";
       lines.push(
         `- **frontier vs delegated:** ${shareStr} · frontier ${fTotal.toLocaleString("en-US")} tok (${snap.frontierTokens.requests} req) · delegated ${dTotal.toLocaleString("en-US")} tok (${snap.delegatedTokens.requests} req)`,
       );
@@ -1236,10 +1316,16 @@ export class TelemetryTracker {
     }
     if (snap.verification.runs > 0) {
       const rateStr =
-        snap.verification.passRate !== null ? ` (${snap.verification.passRate}%)` : "";
+        snap.verification.passRate !== null && Number.isFinite(snap.verification.passRate)
+          ? ` (${snap.verification.passRate}%)`
+          : "";
       lines.push(
         `- **verification:** ${snap.verification.accepted}/${snap.verification.runs} accepted${rateStr} · ${snap.verification.rejected} rejected`,
       );
+    }
+    if (opts?.autoBatchLine && opts.autoBatchLine.trim()) {
+      const trimmed = opts.autoBatchLine.trim();
+      lines.push(trimmed.startsWith("- ") ? trimmed : `- **experimental auto-batch:** ${trimmed}`);
     }
     if (opts?.models && opts.models.length > 0) {
       lines.push(
@@ -1248,12 +1334,21 @@ export class TelemetryTracker {
         "| --- | --- | --- | --- | --- | --- | --- |",
       );
       for (const m of opts.models) {
-        const mods = (m.inputModalities.length > 0 ? m.inputModalities : ["text"]).join(", ");
+        const mods = escapeMdCell(
+          (m.inputModalities.length > 0 ? m.inputModalities : ["text"]).join(", "),
+        );
+        const efforts = m.effortLevels.length > 0 ? escapeMdCell(m.effortLevels.join(", ")) : "—";
         const priceStr = m.pricing
-          ? `$${m.pricing.inputPer1M} / ${m.pricing.cacheReadPer1M !== undefined ? `$${m.pricing.cacheReadPer1M}` : "—"} / $${m.pricing.outputPer1M}`
+          ? `${formatPricePer1M(m.pricing.inputPer1M)} / ${formatPricePer1M(m.pricing.cacheReadPer1M)} / ${formatPricePer1M(m.pricing.outputPer1M)}`
+          : "—";
+        const ctxStr = Number.isFinite(m.contextWindow)
+          ? m.contextWindow.toLocaleString("en-US")
+          : "—";
+        const outStr = Number.isFinite(m.maxOutputTokens)
+          ? m.maxOutputTokens.toLocaleString("en-US")
           : "—";
         lines.push(
-          `| \`${m.id}\` | ${m.status} | ${mods} | ${m.effortLevels.join(", ")} | ${m.swarm.maxParallelAgents} | ${m.contextWindow.toLocaleString("en-US")} / ${m.maxOutputTokens.toLocaleString("en-US")} | ${priceStr} |`,
+          `| \`${escapeMdCell(m.id)}\` | ${escapeMdCell(m.status)} | ${mods} | ${efforts} | ${m.swarm.maxParallelAgents} | ${ctxStr} / ${outStr} | ${priceStr} |`,
         );
       }
     }

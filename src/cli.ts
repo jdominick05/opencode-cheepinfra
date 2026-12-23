@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,57 @@ export interface CliIo {
   env: Record<string, string | undefined>;
 }
 
+const API_KEY_ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+type ValueFlagField =
+  | "baseUrl"
+  | "apiKey"
+  | "apiKeyEnv"
+  | "configPath"
+  | "specPath"
+  | "outDir"
+  | "receiptPath"
+  | "eventsPath";
+
+const VALUE_FLAG_ENTRIES: ReadonlyArray<readonly [string, ValueFlagField]> = [
+  ["--base-url", "baseUrl"],
+  ["--api-key", "apiKey"],
+  ["--api-key-env", "apiKeyEnv"],
+  ["--config", "configPath"],
+  ["--spec", "specPath"],
+  ["--out-dir", "outDir"],
+  ["--receipt", "receiptPath"],
+  ["--events", "eventsPath"],
+];
+
+const VALUE_FLAGS = new Map<string, ValueFlagField>(VALUE_FLAG_ENTRIES);
+
+const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
+  init: new Set([
+    "--base-url",
+    "--api-key-env",
+    "--experimental-auto-batch-tps",
+    "--config",
+    "--global",
+    "--dry-run",
+  ]),
+  doctor: new Set(["--base-url", "--api-key", "--api-key-env"]),
+  "experiment run": new Set([
+    "--config",
+    "--out-dir",
+    "--base-url",
+    "--api-key",
+    "--api-key-env",
+  ]),
+  "experiment multiplex": new Set([
+    "--spec",
+    "--out-dir",
+    "--base-url",
+    "--api-key-env",
+  ]),
+  "experiment validate": new Set(["--receipt", "--events"]),
+};
+
 interface ParsedArgs {
   command?: string;
   subcommand?: string;
@@ -44,6 +95,7 @@ interface ParsedArgs {
   dryRun: boolean;
   help: boolean;
   version: boolean;
+  providedFlags: Set<string>;
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -53,6 +105,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     dryRun: false,
     help: false,
     version: false,
+    providedFlags: new Set<string>(),
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -62,60 +115,48 @@ function parseArgs(argv: string[]): ParsedArgs {
       out.version = true;
     } else if (arg === "--global" || arg === "-g") {
       out.global = true;
+      out.providedFlags.add("--global");
     } else if (arg === "--dry-run") {
       out.dryRun = true;
+      out.providedFlags.add("--dry-run");
     } else if (arg === "--experimental-auto-batch-tps") {
       out.experimentalAutoBatchTps = true;
-    } else if (arg === "--base-url" && i + 1 < argv.length) {
-      out.baseUrl = argv[++i];
-    } else if (arg.startsWith("--base-url=")) {
-      out.baseUrl = arg.slice("--base-url=".length);
-    } else if (arg === "--api-key" && i + 1 < argv.length) {
-      out.apiKey = argv[++i];
-    } else if (arg.startsWith("--api-key=")) {
-      out.apiKey = arg.slice("--api-key=".length);
-    } else if (arg === "--api-key-env" && i + 1 < argv.length) {
-      out.apiKeyEnv = argv[++i];
-    } else if (arg.startsWith("--api-key-env=")) {
-      out.apiKeyEnv = arg.slice("--api-key-env=".length);
-    } else if (arg === "--config" && i + 1 < argv.length) {
-      out.configPath = argv[++i];
-    } else if (arg.startsWith("--config=")) {
-      out.configPath = arg.slice("--config=".length);
-    } else if (arg === "--spec" && i + 1 < argv.length) {
-      out.specPath = argv[++i];
-    } else if (arg.startsWith("--spec=")) {
-      out.specPath = arg.slice("--spec=".length);
-    } else if (arg === "--out-dir" && i + 1 < argv.length) {
-      out.outDir = argv[++i];
-    } else if (arg.startsWith("--out-dir=")) {
-      out.outDir = arg.slice("--out-dir=".length);
-    } else if (arg === "--receipt" && i + 1 < argv.length) {
-      out.receiptPath = argv[++i];
-    } else if (arg.startsWith("--receipt=")) {
-      out.receiptPath = arg.slice("--receipt=".length);
-    } else if (arg === "--events" && i + 1 < argv.length) {
-      out.eventsPath = argv[++i];
-    } else if (arg.startsWith("--events=")) {
-      out.eventsPath = arg.slice("--events=".length);
-    } else if (!arg.startsWith("-") && !out.command) {
-      out.command = arg;
-    } else if (!arg.startsWith("-") && out.command === "experiment" && !out.subcommand) {
-      out.subcommand = arg;
+      out.providedFlags.add("--experimental-auto-batch-tps");
+    } else if (VALUE_FLAGS.has(arg)) {
+      if (i + 1 >= argv.length) {
+        throw new Error(`Missing value for ${arg}`);
+      }
+      const next = argv[i + 1];
+      if (next.startsWith("-")) {
+        throw new Error(
+          `Missing value for ${arg}: got flag "${next}" instead of a value (use ${arg}=<value> if the value starts with "-").`,
+        );
+      }
+      const field = VALUE_FLAGS.get(arg)!;
+      out[field] = next;
+      out.providedFlags.add(arg);
+      i += 1;
     } else {
-      throw new Error(`Unknown argument: ${arg}`);
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx > 0) {
+        const flag = arg.slice(0, eqIdx);
+        const field = VALUE_FLAGS.get(flag);
+        if (field) {
+          out[field] = arg.slice(eqIdx + 1);
+          out.providedFlags.add(flag);
+          continue;
+        }
+      }
+      if (!arg.startsWith("-") && !out.command) {
+        out.command = arg;
+      } else if (!arg.startsWith("-") && out.command === "experiment" && !out.subcommand) {
+        out.subcommand = arg;
+      } else {
+        throw new Error(`Unknown argument: ${arg}`);
+      }
     }
   }
-  for (const [field, flag] of [
-    ["baseUrl", "--base-url"],
-    ["apiKey", "--api-key"],
-    ["apiKeyEnv", "--api-key-env"],
-    ["configPath", "--config"],
-    ["specPath", "--spec"],
-    ["outDir", "--out-dir"],
-    ["receiptPath", "--receipt"],
-    ["eventsPath", "--events"],
-  ] as const) {
+  for (const [flag, field] of VALUE_FLAG_ENTRIES) {
     const value = out[field];
     if (value !== undefined && value.trim() === "") {
       throw new Error(`Empty value for ${flag}: expected a non-empty value.`);
@@ -124,36 +165,275 @@ function parseArgs(argv: string[]): ParsedArgs {
   return out;
 }
 
+function warnInapplicableFlags(commandKey: string, args: ParsedArgs, io: CliIo): void {
+  const allowed = ALLOWED_FLAGS[commandKey];
+  if (!allowed) return;
+  for (const flag of args.providedFlags) {
+    if (!allowed.has(flag)) {
+      io.stderr(`Warning: ${flag} is not applicable to "${commandKey}" and will be ignored.\n`);
+    }
+  }
+}
+
+function validateBaseUrl(rawUrl: string, source = "--base-url"): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid ${source} "${rawUrl}": expected a valid http:// or https:// URL.`);
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new Error(`Invalid ${source} "${rawUrl}": protocol must be http: or https:.`);
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
+function validateApiKeyEnv(rawEnvName: string): string {
+  if (!API_KEY_ENV_PATTERN.test(rawEnvName)) {
+    throw new Error(
+      `Invalid --api-key-env "${rawEnvName}": expected an environment variable name matching /^[A-Za-z_][A-Za-z0-9_]*$/.`,
+    );
+  }
+  return rawEnvName;
+}
+
 function helpText(): string {
   return [
     "opencode-cheepinfra — opencode v2 plugin setup for cheepinfra parallel inference",
     "",
     "usage:",
     "  opencode-cheepinfra init [--base-url <url>] [--api-key-env <ENV>] [--experimental-auto-batch-tps] [--config <path> | --global] [--dry-run]",
-    "  opencode-cheepinfra doctor [--base-url <url>] [--api-key-env <ENV>]",
-    "  opencode-cheepinfra experiment run --config <path> [--out-dir <dir>] [--base-url <url>] [--api-key <key>]",
+    "  opencode-cheepinfra doctor [--base-url <url>] [--api-key <key>] [--api-key-env <ENV>]",
+    "  opencode-cheepinfra experiment run --config <path> [--out-dir <dir>] [--base-url <url>] [--api-key <key>] [--api-key-env <ENV>]",
     "  opencode-cheepinfra experiment multiplex --spec <file> [--out-dir <dir>] [--base-url <url>] [--api-key-env <ENV>]",
     "  opencode-cheepinfra experiment validate --receipt <path> [--events <path>]",
+    "  opencode-cheepinfra <command> --help",
     "  opencode-cheepinfra --help | --version",
     "",
     "defaults:",
     `  --base-url     ${DEFAULT_BASE_URL}`,
     `  --api-key-env  ${DEFAULT_API_KEY_ENV}`,
-    "  --config       ./opencode.json (--global uses ~/.config/opencode/opencode.json)",
+    "  --config       ./opencode.json (--global probes existing config or defaults to ~/.config/opencode/opencode.json)",
     "  --experimental-auto-batch-tps  Enable experimental Auto-TPS / tasks-per-hour batch shaping",
     "",
   ].join("\n");
 }
 
+function initHelpText(): string {
+  return [
+    "opencode-cheepinfra init — configure opencode.json for cheepinfra",
+    "",
+    "usage:",
+    "  opencode-cheepinfra init [--base-url <url>] [--api-key-env <ENV>] [--experimental-auto-batch-tps] [--config <path> | --global] [--dry-run]",
+    "",
+    "options:",
+    `  --base-url <url>               cheepinfra API base URL (default: ${DEFAULT_BASE_URL})`,
+    `  --api-key-env <ENV>            Environment variable holding the API key (default: ${DEFAULT_API_KEY_ENV})`,
+    "  --experimental-auto-batch-tps  Enable experimental Auto-TPS / tasks-per-hour batch shaping",
+    "  --config <path>                Path to opencode.json to create or update (default: ./opencode.json)",
+    "  --global, -g                   Target user global opencode.json (XDG_CONFIG_HOME on POSIX; probes ~/.config/opencode/opencode.json then %APPDATA%\\opencode\\opencode.json on Windows)",
+    "  --dry-run                      Preview resulting JSON without writing to disk",
+    "  --help, -h                     Show this help message",
+    "",
+  ].join("\n");
+}
+
+function doctorHelpText(): string {
+  return [
+    "opencode-cheepinfra doctor — verify connectivity and model discovery against cheepinfra",
+    "",
+    "usage:",
+    "  opencode-cheepinfra doctor [--base-url <url>] [--api-key <key>] [--api-key-env <ENV>]",
+    "",
+    "options:",
+    `  --base-url <url>     cheepinfra API base URL (default: CHEEPINFRA_BASE_URL or ${DEFAULT_BASE_URL})`,
+    "  --api-key <key>      API key override (takes precedence over --api-key-env)",
+    `  --api-key-env <ENV>  Environment variable holding the API key (default: ${DEFAULT_API_KEY_ENV})`,
+    "  --help, -h           Show this help message",
+    "",
+  ].join("\n");
+}
+
+function experimentHelpText(): string {
+  return [
+    "opencode-cheepinfra experiment — run and validate headless cheepinfra experiments",
+    "",
+    "usage:",
+    "  opencode-cheepinfra experiment run --config <path> [--out-dir <dir>] [--base-url <url>] [--api-key <key>] [--api-key-env <ENV>]",
+    "  opencode-cheepinfra experiment multiplex --spec <file> [--out-dir <dir>] [--base-url <url>] [--api-key-env <ENV>]",
+    "  opencode-cheepinfra experiment validate --receipt <path> [--events <path>]",
+    "",
+    "subcommands:",
+    "  run        Execute a headless experiment config JSON",
+    "  multiplex  Execute an equal-capacity multi-tenant cohort spec JSON",
+    "  validate   Validate a research receipt JSON and optional events JSONL file",
+    "",
+    "Run `opencode-cheepinfra experiment <subcommand> --help` for subcommand details.",
+    "",
+  ].join("\n");
+}
+
+function experimentRunHelpText(): string {
+  return [
+    "opencode-cheepinfra experiment run — execute a headless experiment spec",
+    "",
+    "usage:",
+    "  opencode-cheepinfra experiment run --config <path> [--out-dir <dir>] [--base-url <url>] [--api-key <key>] [--api-key-env <ENV>]",
+    "",
+    "options:",
+    "  --config <path>      Path to headless experiment config JSON (required)",
+    "  --out-dir <dir>      Directory to export config, events JSONL, and receipt JSON",
+    `  --base-url <url>     cheepinfra API base URL (default: CHEEPINFRA_BASE_URL or ${DEFAULT_BASE_URL})`,
+    "  --api-key <key>      API key override (takes precedence over --api-key-env)",
+    `  --api-key-env <ENV>  Environment variable holding the API key (default: ${DEFAULT_API_KEY_ENV})`,
+    "  --help, -h           Show this help message",
+    "",
+  ].join("\n");
+}
+
+function experimentMultiplexHelpText(): string {
+  return [
+    "opencode-cheepinfra experiment multiplex — execute an equal-capacity multiplex cohort spec",
+    "",
+    "usage:",
+    "  opencode-cheepinfra experiment multiplex --spec <file> [--out-dir <dir>] [--base-url <url>] [--api-key-env <ENV>]",
+    "",
+    "options:",
+    "  --spec <file>        Path to multiplex experiment spec JSON (required)",
+    "  --out-dir <dir>      Directory to export cohort manifest and per-customer artifacts",
+    `  --base-url <url>     cheepinfra API base URL override (default: spec baseConfig or ${DEFAULT_BASE_URL})`,
+    `  --api-key-env <ENV>  Environment variable holding the API key (default: spec apiKeyEnv or ${DEFAULT_API_KEY_ENV})`,
+    "  --help, -h           Show this help message",
+    "",
+  ].join("\n");
+}
+
+function experimentValidateHelpText(): string {
+  return [
+    "opencode-cheepinfra experiment validate — validate a receipt JSON and optional events JSONL",
+    "",
+    "usage:",
+    "  opencode-cheepinfra experiment validate --receipt <path> [--events <path>]",
+    "",
+    "options:",
+    "  --receipt <path>  Path to research receipt JSON file (required)",
+    "  --events <path>   Optional path to research events JSONL file",
+    "  --help, -h        Show this help message",
+    "",
+    "Outputs a JSON object { valid, eventLinesChecked, errors } to stdout.",
+    "",
+  ].join("\n");
+}
+
+function resolveHelpText(args: ParsedArgs): string {
+  if (args.command === "init") return initHelpText();
+  if (args.command === "doctor") return doctorHelpText();
+  if (args.command === "experiment") {
+    if (args.subcommand === "run") return experimentRunHelpText();
+    if (args.subcommand === "multiplex") return experimentMultiplexHelpText();
+    if (args.subcommand === "validate") return experimentValidateHelpText();
+    return experimentHelpText();
+  }
+  return helpText();
+}
+
+function stripBom(raw: string): string {
+  return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function expectOptionalPlainObject(
+  value: unknown,
+  sectionName: string,
+  targetPath: string,
+): Record<string, unknown> {
+  if (value === undefined) return {};
+  if (!isPlainObject(value)) {
+    throw new Error(
+      `Existing config at ${targetPath} has invalid "${sectionName}" section: expected a JSON object.`,
+    );
+  }
+  return { ...value };
+}
+
+function expectOptionalArray(
+  value: unknown,
+  sectionName: string,
+  targetPath: string,
+): unknown[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new Error(
+      `Existing config at ${targetPath} has invalid "${sectionName}" section: expected a JSON array.`,
+    );
+  }
+  return [...value];
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveGlobalConfigPath(
+  env: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string> {
+  if (platform === "win32") {
+    const homeDir = env.USERPROFILE?.trim() || env.HOME?.trim() || os.homedir();
+    const homeConfig = path.join(homeDir, ".config", "opencode", "opencode.json");
+    const appDataDir = env.APPDATA?.trim();
+    const appDataConfig = appDataDir
+      ? path.join(appDataDir, "opencode", "opencode.json")
+      : undefined;
+    if (await fileExists(homeConfig)) {
+      return homeConfig;
+    }
+    if (appDataConfig && (await fileExists(appDataConfig))) {
+      return appDataConfig;
+    }
+    return homeConfig;
+  }
+
+  const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
+  const homeDir = env.HOME?.trim() || os.homedir();
+  if (xdgConfigHome) {
+    return path.join(xdgConfigHome, "opencode", "opencode.json");
+  }
+  return path.join(homeDir, ".config", "opencode", "opencode.json");
+}
+
+async function writeFileAtomic(targetPath: string, content: string): Promise<void> {
+  await mkdir(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  try {
+    await writeFile(tmpPath, content, "utf8");
+    await rename(tmpPath, targetPath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+const MANAGED_PLUGIN_OPTION_KEYS = [
+  "baseUrl",
+  "apiKeyEnv",
+  "experimentalAutoBatchTps",
+] as const;
+
 function mergePluginEntry(
-  plugins: unknown,
+  plugins: unknown[],
   options?: { baseUrl?: string; apiKeyEnv?: string; experimentalAutoBatchTps?: boolean },
 ): unknown[] {
-  const list = Array.isArray(plugins) ? [...plugins] : [];
-  const hasCustomOpts =
-    (options?.baseUrl && options.baseUrl !== DEFAULT_BASE_URL) ||
-    (options?.apiKeyEnv && options.apiKeyEnv !== DEFAULT_API_KEY_ENV) ||
-    Boolean(options?.experimentalAutoBatchTps);
+  const list = [...plugins];
   const desiredOptions: Record<string, unknown> = {
     ...(options?.baseUrl && options.baseUrl !== DEFAULT_BASE_URL
       ? { baseUrl: options.baseUrl }
@@ -163,12 +443,6 @@ function mergePluginEntry(
       : {}),
     ...(options?.experimentalAutoBatchTps ? { experimentalAutoBatchTps: true } : {}),
   };
-  const desiredEntry = hasCustomOpts
-    ? {
-        package: PLUGIN_PACKAGE,
-        options: desiredOptions,
-      }
-    : PLUGIN_PACKAGE;
 
   const existingIdx = list.findIndex((item) => {
     if (typeof item === "string") return item === PLUGIN_PACKAGE;
@@ -179,21 +453,37 @@ function mergePluginEntry(
   });
 
   if (existingIdx >= 0) {
-    if (hasCustomOpts) {
-      const prev = list[existingIdx];
-      const prevOpts =
-        prev && typeof prev === "object" && typeof (prev as Record<string, unknown>).options === "object"
-          ? ((prev as Record<string, unknown>).options as Record<string, unknown>)
-          : {};
+    const prev = list[existingIdx];
+    const prevObj = isPlainObject(prev) ? prev : undefined;
+    const prevOpts = prevObj && isPlainObject(prevObj.options) ? prevObj.options : undefined;
+    const mergedOptions: Record<string, unknown> = prevOpts ? { ...prevOpts } : {};
+    for (const key of MANAGED_PLUGIN_OPTION_KEYS) {
+      delete mergedOptions[key];
+    }
+    Object.assign(mergedOptions, desiredOptions);
+
+    if (Object.keys(mergedOptions).length > 0) {
       list[existingIdx] = {
+        ...(prevObj ?? {}),
         package: PLUGIN_PACKAGE,
-        options: {
-          ...prevOpts,
-          ...desiredOptions,
-        },
+        options: mergedOptions,
       };
+    } else if (prevObj) {
+      const rest: Record<string, unknown> = { ...prevObj };
+      delete rest.options;
+      const otherKeys = Object.keys(rest).filter((k) => k !== "package");
+      list[existingIdx] = otherKeys.length > 0 ? { ...rest, package: PLUGIN_PACKAGE } : PLUGIN_PACKAGE;
+    } else {
+      list[existingIdx] = PLUGIN_PACKAGE;
     }
   } else {
+    const desiredEntry =
+      Object.keys(desiredOptions).length > 0
+        ? {
+            package: PLUGIN_PACKAGE,
+            options: desiredOptions,
+          }
+        : PLUGIN_PACKAGE;
     list.push(desiredEntry);
   }
   return list;
@@ -210,7 +500,7 @@ function readJsonFile<T>(command: string, flag: string, filePath: string): Promi
       );
     }
     try {
-      return JSON.parse(raw) as T;
+      return JSON.parse(stripBom(raw)) as T;
     } catch (err) {
       throw new Error(
         `${command} could not parse ${flag} ${filePath} as JSON: ${err instanceof Error ? err.message : String(err)}`,
@@ -220,58 +510,88 @@ function readJsonFile<T>(command: string, flag: string, filePath: string): Promi
 }
 
 async function runInit(args: ParsedArgs, io: CliIo): Promise<number> {
-  const baseUrlRaw = (args.baseUrl ?? io.env.CHEEPINFRA_BASE_URL ?? DEFAULT_BASE_URL).trim();
-  const baseUrl = baseUrlRaw.replace(/\/+$/, "") || DEFAULT_BASE_URL;
-  if (!/^https?:\/\//.test(baseUrl)) {
-    throw new Error(`Invalid --base-url "${baseUrlRaw}": expected an http(s):// URL.`);
+  warnInapplicableFlags("init", args, io);
+  if (args.configPath && args.global) {
+    io.stderr(
+      `Warning: --config and --global were both specified; using --config (${path.resolve(args.configPath)}) and ignoring --global.\n`,
+    );
   }
-  const apiKeyEnv = (args.apiKeyEnv ?? DEFAULT_API_KEY_ENV).trim() || DEFAULT_API_KEY_ENV;
+
+  const baseUrlSource = args.baseUrl !== undefined ? "--base-url" : "CHEEPINFRA_BASE_URL";
+  const baseUrlRaw = args.baseUrl ?? io.env.CHEEPINFRA_BASE_URL ?? DEFAULT_BASE_URL;
+  const baseUrl = validateBaseUrl(baseUrlRaw, baseUrlSource);
+  const apiKeyEnv =
+    args.apiKeyEnv !== undefined ? validateApiKeyEnv(args.apiKeyEnv) : DEFAULT_API_KEY_ENV;
+
   const targetPath = args.configPath
     ? path.resolve(args.configPath)
     : args.global
-      ? path.join(os.homedir(), ".config", "opencode", "opencode.json")
+      ? await resolveGlobalConfigPath(io.env)
       : path.resolve("opencode.json");
 
   let existing: Record<string, unknown> = {};
   let existed = false;
+  let rawExisting: string | undefined;
   try {
-    const raw = await readFile(targetPath, "utf8");
+    rawExisting = await readFile(targetPath, "utf8");
     existed = true;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(`Existing config at ${targetPath} must be a JSON object.`);
-    }
-    existing = parsed as Record<string, unknown>;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code !== "ENOENT") {
-      throw err;
+      throw new Error(
+        `Could not read existing config at ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
-  const nextPlugins = mergePluginEntry(existing.plugins, {
+  if (rawExisting !== undefined) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(stripBom(rawExisting)) as unknown;
+    } catch (err) {
+      throw new Error(
+        `Existing config at ${targetPath} is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!isPlainObject(parsed)) {
+      throw new Error(`Existing config at ${targetPath} must be a JSON object.`);
+    }
+    existing = parsed;
+  }
+
+  if (existing.plugin !== undefined) {
+    expectOptionalArray(existing.plugin, "plugin", targetPath);
+  }
+  if (existing.provider !== undefined) {
+    expectOptionalPlainObject(existing.provider, "provider", targetPath);
+  }
+  if (existing.agent !== undefined) {
+    expectOptionalPlainObject(existing.agent, "agent", targetPath);
+  }
+
+  const existingPlugins = expectOptionalArray(existing.plugins, "plugins", targetPath);
+  const nextPlugins = mergePluginEntry(existingPlugins, {
     baseUrl,
     apiKeyEnv,
     experimentalAutoBatchTps: args.experimentalAutoBatchTps,
   });
-  const prevProviders =
-    existing.providers && typeof existing.providers === "object" && !Array.isArray(existing.providers)
-      ? ({ ...(existing.providers as Record<string, unknown>) } as Record<string, unknown>)
-      : {};
-  const prevCheep =
-    prevProviders.cheepinfra &&
-    typeof prevProviders.cheepinfra === "object" &&
-    !Array.isArray(prevProviders.cheepinfra)
-      ? (prevProviders.cheepinfra as Record<string, unknown>)
-      : {};
-  const prevSettings =
-    prevCheep.settings && typeof prevCheep.settings === "object" && !Array.isArray(prevCheep.settings)
-      ? (prevCheep.settings as Record<string, unknown>)
-      : {};
-  const prevHeaders =
-    prevCheep.headers && typeof prevCheep.headers === "object" && !Array.isArray(prevCheep.headers)
-      ? (prevCheep.headers as Record<string, unknown>)
-      : {};
+
+  const prevProviders = expectOptionalPlainObject(existing.providers, "providers", targetPath);
+  const prevCheep = expectOptionalPlainObject(
+    prevProviders.cheepinfra,
+    "providers.cheepinfra",
+    targetPath,
+  );
+  const prevSettings = expectOptionalPlainObject(
+    prevCheep.settings,
+    "providers.cheepinfra.settings",
+    targetPath,
+  );
+  const prevHeaders = expectOptionalPlainObject(
+    prevCheep.headers,
+    "providers.cheepinfra.headers",
+    targetPath,
+  );
 
   prevProviders.cheepinfra = {
     ...prevCheep,
@@ -289,16 +609,12 @@ async function runInit(args: ParsedArgs, io: CliIo): Promise<number> {
     },
   };
 
-  const prevAgents =
-    existing.agents && typeof existing.agents === "object" && !Array.isArray(existing.agents)
-      ? ({ ...(existing.agents as Record<string, unknown>) } as Record<string, unknown>)
-      : {};
-  const prevCheepAgent =
-    prevAgents.cheepinfra &&
-    typeof prevAgents.cheepinfra === "object" &&
-    !Array.isArray(prevAgents.cheepinfra)
-      ? (prevAgents.cheepinfra as Record<string, unknown>)
-      : {};
+  const prevAgents = expectOptionalPlainObject(existing.agents, "agents", targetPath);
+  const prevCheepAgent = expectOptionalPlainObject(
+    prevAgents.cheepinfra,
+    "agents.cheepinfra",
+    targetPath,
+  );
   prevAgents.cheepinfra = {
     mode: "subagent",
     description:
@@ -317,15 +633,22 @@ async function runInit(args: ParsedArgs, io: CliIo): Promise<number> {
     ...prevCheepAgent,
   };
 
-  const prevExperimental =
-    existing.experimental &&
-    typeof existing.experimental === "object" &&
-    !Array.isArray(existing.experimental)
-      ? ({ ...(existing.experimental as Record<string, unknown>) } as Record<string, unknown>)
-      : {};
+  const prevExperimental = expectOptionalPlainObject(
+    existing.experimental,
+    "experimental",
+    targetPath,
+  );
+  if (
+    prevExperimental.subagent_depth !== undefined &&
+    (typeof prevExperimental.subagent_depth !== "number" ||
+      !Number.isFinite(prevExperimental.subagent_depth))
+  ) {
+    throw new Error(
+      `Existing config at ${targetPath} has invalid "experimental.subagent_depth": expected a finite number.`,
+    );
+  }
   const existingDepth =
-    typeof prevExperimental.subagent_depth === "number" &&
-    Number.isFinite(prevExperimental.subagent_depth)
+    typeof prevExperimental.subagent_depth === "number"
       ? Math.floor(prevExperimental.subagent_depth)
       : 0;
   prevExperimental.subagent_depth = Math.max(existingDepth, 2);
@@ -339,31 +662,50 @@ async function runInit(args: ParsedArgs, io: CliIo): Promise<number> {
   };
   const serialized = `${JSON.stringify(merged, null, 2)}\n`;
 
+  const doctorCmd = [
+    "opencode-cheepinfra doctor",
+    ...(baseUrl !== DEFAULT_BASE_URL ? [`--base-url ${baseUrl}`] : []),
+    ...(apiKeyEnv !== DEFAULT_API_KEY_ENV ? [`--api-key-env ${apiKeyEnv}`] : []),
+  ].join(" ");
+
   if (args.dryRun) {
     io.stdout(`# dry-run: would ${existed ? "update" : "create"} ${targetPath}\n${serialized}`);
+    io.stdout(
+      `Next: re-run without --dry-run to write ${targetPath}, then run \`${doctorCmd}\` to verify connectivity.\n`,
+    );
     return 0;
   }
 
-  await mkdir(path.dirname(targetPath), { recursive: true });
-  await writeFile(targetPath, serialized, "utf8");
+  await writeFileAtomic(targetPath, serialized);
   io.stdout(`${existed ? "Updated" : "Created"} ${targetPath} for cheepinfra (${baseUrl}).\n`);
+  const nextGuidance = io.env[apiKeyEnv]
+    ? `${apiKeyEnv} is set; run \`${doctorCmd}\` to verify connectivity.`
+    : `set ${apiKeyEnv} in your environment, then run \`${doctorCmd}\` to verify connectivity.`;
+  io.stdout(`Next: ${nextGuidance}\n`);
   return 0;
 }
 
 async function runDoctor(args: ParsedArgs, io: CliIo): Promise<number> {
-  const apiKeyEnv = (args.apiKeyEnv ?? DEFAULT_API_KEY_ENV).trim() || DEFAULT_API_KEY_ENV;
-  let cfg: ReturnType<typeof resolveConfig> | undefined;
-  let client: CheepInfraClient | undefined;
+  warnInapplicableFlags("doctor", args, io);
+  const apiKeyEnv =
+    args.apiKeyEnv !== undefined ? validateApiKeyEnv(args.apiKeyEnv) : DEFAULT_API_KEY_ENV;
+  const validatedBaseUrl =
+    args.baseUrl !== undefined ? validateBaseUrl(args.baseUrl, "--base-url") : undefined;
+
+  const cfg = resolveConfig(
+    {
+      ...(validatedBaseUrl ? { baseUrl: validatedBaseUrl } : {}),
+      ...(args.apiKey ? { apiKey: args.apiKey } : {}),
+      apiKeyEnv,
+    },
+    io.env,
+  );
+
+  io.stderr(`Checking cheepinfra endpoint ${cfg.baseUrl}...\n`);
+
   try {
-    cfg = resolveConfig(
-      {
-        ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
-        ...(args.apiKey ? { apiKey: args.apiKey } : {}),
-        apiKeyEnv,
-      },
-      io.env,
-    );
-    client = new CheepInfraClient(cfg);
+    validateBaseUrl(cfg.baseUrl, validatedBaseUrl ? "--base-url" : "CHEEPINFRA_BASE_URL");
+    const client = new CheepInfraClient(cfg);
     const models = await client.discoverModels({ force: true });
     io.stdout(`cheepinfra doctor: ok\n`);
     io.stdout(`endpoint: ${cfg.baseUrl}\n`);
@@ -390,38 +732,73 @@ async function runDoctor(args: ParsedArgs, io: CliIo): Promise<number> {
     return 0;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    io.stderr(`cheepinfra doctor: failed (${cfg?.baseUrl ?? args.baseUrl ?? DEFAULT_BASE_URL}): ${msg}\n`);
+    io.stderr(`cheepinfra doctor: failed (${cfg.baseUrl}): ${msg}\n`);
+    io.stderr("Troubleshooting checklist:\n");
+    io.stderr(
+      cfg.apiKey
+        ? `  - Verify the API key in ${cfg.apiKeyEnv} (or --api-key) is valid and active.\n`
+        : `  - Set ${cfg.apiKeyEnv} in your environment or pass --api-key <key> (currently unset).\n`,
+    );
+    io.stderr(
+      `  - Verify --base-url (${cfg.baseUrl}) is reachable and points to a valid cheepinfra /v1 endpoint (or set CHEEPINFRA_BASE_URL).\n`,
+    );
+    io.stderr(
+      `  - Check network connectivity, proxy/TLS settings, and that GET ${cfg.baseUrl}/models responds.\n`,
+    );
     return 1;
   }
 }
 
 async function runExperimentRun(args: ParsedArgs, io: CliIo): Promise<number> {
+  warnInapplicableFlags("experiment run", args, io);
+  const apiKeyEnv =
+    args.apiKeyEnv !== undefined ? validateApiKeyEnv(args.apiKeyEnv) : DEFAULT_API_KEY_ENV;
+  const validatedBaseUrl =
+    args.baseUrl !== undefined ? validateBaseUrl(args.baseUrl, "--base-url") : undefined;
+
   if (!args.configPath) {
     io.stderr("Error: experiment run requires --config <path>\n");
     return 1;
   }
-  const spec = await readJsonFile<HeadlessExperimentSpec>("experiment run", "--config", path.resolve(args.configPath));
-  if (!spec || typeof spec !== "object" || !spec.experiment || typeof spec.experiment !== "object" || Array.isArray(spec.experiment)) {
+  const spec = await readJsonFile<HeadlessExperimentSpec>(
+    "experiment run",
+    "--config",
+    path.resolve(args.configPath),
+  );
+  if (
+    !spec ||
+    typeof spec !== "object" ||
+    !spec.experiment ||
+    typeof spec.experiment !== "object" ||
+    Array.isArray(spec.experiment)
+  ) {
     io.stderr("Error: experiment config JSON must contain an `experiment` object.\n");
     return 1;
   }
-  const apiKeyEnv = (args.apiKeyEnv ?? DEFAULT_API_KEY_ENV).trim() || DEFAULT_API_KEY_ENV;
   const cfg = resolveConfig(
     {
-      ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
+      ...(validatedBaseUrl ? { baseUrl: validatedBaseUrl } : {}),
       ...(args.apiKey ? { apiKey: args.apiKey } : {}),
       apiKeyEnv,
     },
     io.env,
   );
+  validateBaseUrl(cfg.baseUrl, validatedBaseUrl ? "--base-url" : "CHEEPINFRA_BASE_URL");
+
   const runner = createHeadlessExperimentRunner({
     config: cfg,
     pluginVersion: VERSION,
   });
   const output = await runner.run(spec);
   let exported: { configPath: string; eventsPath: string; receiptPath: string } | undefined;
+  let exportError: string | undefined;
   if (args.outDir) {
-    exported = await runner.exportResults(output, args.outDir);
+    try {
+      exported = await runner.exportResults(output, args.outDir);
+    } catch (err) {
+      exportError = err instanceof Error ? err.message : String(err);
+      io.stderr(`Warning: failed to export results to ${args.outDir}: ${exportError}\n`);
+    }
   }
   io.stdout(
     `${JSON.stringify(
@@ -435,20 +812,31 @@ async function runExperimentRun(args: ParsedArgs, io: CliIo): Promise<number> {
         cancelledCount: output.cancelledCount,
         totalRequests: output.receipt.measured.totalRequests,
         ...(exported ? { exported } : {}),
+        ...(exportError ? { exportError } : {}),
       },
       null,
       2,
     )}\n`,
   );
-  return output.failedCount > 0 || output.verification?.passed === false ? 1 : 0;
+  return exportError || output.failedCount > 0 || output.verification?.passed === false ? 1 : 0;
 }
 
 async function runExperimentMultiplex(args: ParsedArgs, io: CliIo): Promise<number> {
+  warnInapplicableFlags("experiment multiplex", args, io);
+  const validatedApiKeyEnv =
+    args.apiKeyEnv !== undefined ? validateApiKeyEnv(args.apiKeyEnv) : undefined;
+  const validatedBaseUrl =
+    args.baseUrl !== undefined ? validateBaseUrl(args.baseUrl, "--base-url") : undefined;
+
   if (!args.specPath) {
     io.stderr("Error: experiment multiplex requires --spec <file>\n");
     return 1;
   }
-  const spec = await readJsonFile<MultiplexExperimentSpec>("experiment multiplex", "--spec", path.resolve(args.specPath));
+  const spec = await readJsonFile<MultiplexExperimentSpec>(
+    "experiment multiplex",
+    "--spec",
+    path.resolve(args.specPath),
+  );
   if (!spec || typeof spec !== "object" || !spec.equalCapacityArm) {
     io.stderr("Error: multiplex spec JSON must contain an `equalCapacityArm` field.\n");
     return 1;
@@ -479,19 +867,33 @@ async function runExperimentMultiplex(args: ParsedArgs, io: CliIo): Promise<numb
   }
   const baseConfig: Record<string, unknown> = {
     ...(spec.baseConfig ?? {}),
-    ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
-    ...(args.apiKeyEnv ? { apiKeyEnv: args.apiKeyEnv } : {}),
+    ...(validatedBaseUrl ? { baseUrl: validatedBaseUrl } : {}),
+    ...(validatedApiKeyEnv ? { apiKeyEnv: validatedApiKeyEnv } : {}),
   };
+  if (typeof baseConfig.baseUrl === "string") {
+    baseConfig.baseUrl = validateBaseUrl(
+      baseConfig.baseUrl,
+      validatedBaseUrl ? "--base-url" : "baseConfig.baseUrl",
+    );
+  } else if (io.env.CHEEPINFRA_BASE_URL) {
+    validateBaseUrl(io.env.CHEEPINFRA_BASE_URL, "CHEEPINFRA_BASE_URL");
+  }
   const output = await runEqualCapacityMultiplex({
     ...spec,
-    ...(args.apiKeyEnv ? { apiKeyEnv: args.apiKeyEnv } : {}),
+    ...(validatedApiKeyEnv ? { apiKeyEnv: validatedApiKeyEnv } : {}),
     baseConfig,
     env: io.env,
     pluginVersion: VERSION,
   });
   let exported: Awaited<ReturnType<typeof exportMultiplexResults>> | undefined;
+  let exportError: string | undefined;
   if (args.outDir) {
-    exported = await exportMultiplexResults(output, args.outDir);
+    try {
+      exported = await exportMultiplexResults(output, args.outDir);
+    } catch (err) {
+      exportError = err instanceof Error ? err.message : String(err);
+      io.stderr(`Warning: failed to export multiplex results to ${args.outDir}: ${exportError}\n`);
+    }
   }
   io.stdout(
     `${JSON.stringify(
@@ -513,63 +915,89 @@ async function runExperimentMultiplex(args: ParsedArgs, io: CliIo): Promise<numb
           cancelledCount: c.cancelledCount,
         })),
         ...(exported ? { exported } : {}),
+        ...(exportError ? { exportError } : {}),
       },
       null,
       2,
     )}\n`,
   );
-  return output.customers.some((c) => c.failedCount > 0) ? 1 : 0;
+  return exportError || output.customers.some((c) => c.failedCount > 0) ? 1 : 0;
 }
 
 async function runExperimentValidate(args: ParsedArgs, io: CliIo): Promise<number> {
+  warnInapplicableFlags("experiment validate", args, io);
   if (!args.receiptPath) {
     io.stderr("Error: experiment validate requires --receipt <path>\n");
     return 1;
   }
   const errors: string[] = [];
-  const receiptObj = await readJsonFile<unknown>("experiment validate", "--receipt", path.resolve(args.receiptPath));
-  const receiptCheck = validateResearchReceipt(receiptObj);
-  if (!receiptCheck.valid) {
-    errors.push(...receiptCheck.errors.map((e) => `receipt: ${e}`));
+  let receiptObj: unknown;
+  let receiptLoaded = false;
+  try {
+    receiptObj = await readJsonFile<unknown>(
+      "experiment validate",
+      "--receipt",
+      path.resolve(args.receiptPath),
+    );
+    receiptLoaded = true;
+  } catch (err) {
+    errors.push(`receipt: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  if (receiptLoaded) {
+    const receiptCheck = validateResearchReceipt(receiptObj);
+    if (!receiptCheck.valid) {
+      errors.push(...receiptCheck.errors.map((e) => `receipt: ${e}`));
+    }
   }
 
   let eventLinesChecked = 0;
   if (args.eventsPath) {
-    let eventsRaw: string;
+    const resolvedEventsPath = path.resolve(args.eventsPath);
+    let eventsRaw: string | undefined;
     try {
-      eventsRaw = await readFile(path.resolve(args.eventsPath), "utf8");
+      eventsRaw = await readFile(resolvedEventsPath, "utf8");
     } catch (err) {
-      io.stderr(
-        `Error: experiment validate could not read --events ${path.resolve(args.eventsPath)}: ${err instanceof Error ? err.message : String(err)}\n`,
+      errors.push(
+        `events: experiment validate could not read --events ${resolvedEventsPath}: ${err instanceof Error ? err.message : String(err)}`,
       );
-      return 1;
     }
-    const lines = eventsRaw.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    const receiptRec =
-      receiptObj && typeof receiptObj === "object" && !Array.isArray(receiptObj)
-        ? (receiptObj as Record<string, unknown>)
-        : undefined;
-    for (let i = 0; i < lines.length; i += 1) {
-      eventLinesChecked += 1;
-      const lineCheck = validateResearchEventLine(lines[i]);
-      if (!lineCheck.valid) {
-        errors.push(...lineCheck.errors.map((e) => `events[${i + 1}]: ${e}`));
-      } else if (receiptRec) {
-        const evt = JSON.parse(lines[i]) as {
-          type?: string;
-          experimentId?: string;
-          data?: Record<string, unknown>;
-        };
-        if (evt.experimentId && receiptRec.experimentId && evt.experimentId !== receiptRec.experimentId) {
-          errors.push(
-            `events[${i + 1}]: experimentId "${evt.experimentId}" does not match receipt "${String(receiptRec.experimentId)}"`,
-          );
-        }
-        if (evt.type === "experiment.end" && evt.data?.observedTreatment !== undefined) {
-          if (evt.data.observedTreatment !== receiptRec.observedTreatment) {
+
+    if (eventsRaw !== undefined) {
+      const rawLines = stripBom(eventsRaw).split(/\r?\n/);
+      const receiptRec =
+        receiptLoaded && isPlainObject(receiptObj)
+          ? (receiptObj as Record<string, unknown>)
+          : undefined;
+      for (let i = 0; i < rawLines.length; i += 1) {
+        const line = rawLines[i];
+        if (line.trim().length === 0) continue;
+        const lineNo = i + 1;
+        eventLinesChecked += 1;
+        const lineCheck = validateResearchEventLine(line);
+        if (!lineCheck.valid) {
+          errors.push(...lineCheck.errors.map((e) => `events[${lineNo}]: ${e}`));
+        } else if (receiptRec) {
+          const evt = JSON.parse(line) as {
+            type?: string;
+            experimentId?: string;
+            data?: Record<string, unknown>;
+          };
+          if (
+            evt.experimentId &&
+            receiptRec.experimentId &&
+            evt.experimentId !== receiptRec.experimentId
+          ) {
             errors.push(
-              `events[${i + 1}]: experiment.end observedTreatment "${String(evt.data.observedTreatment)}" does not match receipt "${String(receiptRec.observedTreatment)}"`,
+              `events[${lineNo}]: experimentId "${evt.experimentId}" does not match receipt "${String(receiptRec.experimentId)}"`,
             );
+          }
+          if (evt.type === "experiment.end" && evt.data?.observedTreatment !== undefined) {
+            if (evt.data.observedTreatment !== receiptRec.observedTreatment) {
+              errors.push(
+                `events[${lineNo}]: experiment.end observedTreatment "${String(evt.data.observedTreatment)}" does not match receipt "${String(receiptRec.observedTreatment)}"`,
+              );
+            }
           }
         }
       }
@@ -577,9 +1005,7 @@ async function runExperimentValidate(args: ParsedArgs, io: CliIo): Promise<numbe
   }
 
   const valid = errors.length === 0;
-  io.stdout(
-    `${JSON.stringify({ valid, eventLinesChecked, errors }, null, 2)}\n`,
-  );
+  io.stdout(`${JSON.stringify({ valid, eventLinesChecked, errors }, null, 2)}\n`);
   return valid ? 0 : 1;
 }
 
@@ -606,7 +1032,7 @@ export async function runCli(
     return 0;
   }
   if (args.help || !args.command) {
-    io.stdout(helpText());
+    io.stdout(resolveHelpText(args));
     return 0;
   }
 
@@ -627,7 +1053,9 @@ export async function runCli(
       if (args.subcommand === "validate") {
         return await runExperimentValidate(args, io);
       }
-      io.stderr(`Unknown experiment subcommand: ${args.subcommand ?? "(missing)"}\n\n${helpText()}`);
+      io.stderr(
+        `Unknown experiment subcommand: ${args.subcommand ?? "(missing)"}\n\n${experimentHelpText()}`,
+      );
       return 1;
     }
     io.stderr(`Unknown command: ${args.command}\n\n${helpText()}`);

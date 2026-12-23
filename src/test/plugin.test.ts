@@ -1,15 +1,25 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { after, before, describe, it } from "node:test";
+import { after, before, beforeEach, describe, it } from "node:test";
+import { promisify } from "node:util";
 import type { AddressInfo } from "node:net";
 import { Effect, Schema } from "effect";
 import { Model, Provider, type Plugin } from "@opencode/plugin";
 import { runCli } from "../cli.js";
-import { GlobalConcurrencyBudget, tapResponseStream } from "../core/index.js";
+import {
+  GlobalConcurrencyBudget,
+  TelemetryTracker,
+  escapeMdCell,
+  formatBlockquote,
+  tapResponseStream,
+} from "../core/index.js";
 import { buildProviderModels, createCheepInfraPlugin, mapRequestKindToPhase } from "../plugin.js";
+
+const execFileAsync = promisify(execFile);
 
 interface CapturedRequest {
   method: string;
@@ -161,6 +171,13 @@ describe("opencode-cheepinfra plugin & cli", () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
+  beforeEach(() => {
+    captured = [];
+    loadCalls = 0;
+    modelState = "ready";
+    statusPollCount = 0;
+  });
+
   it("maps request kinds and builds OpenCode provider models with effort variants", () => {
     assert.equal(mapRequestKindToPhase("primary"), "tool_loop");
     assert.equal(mapRequestKindToPhase("compaction"), "compaction");
@@ -223,14 +240,18 @@ describe("opencode-cheepinfra plugin & cli", () => {
     const tools = new Map<string, any>();
     const commands = new Map<string, any>();
     const synthetics: any[] = [];
+    let registeredCount = 0;
     let disposedCount = 0;
     let reloadCount = 0;
 
-    const reg = () => ({
-      dispose: async () => {
-        disposedCount += 1;
-      },
-    });
+    const reg = () => {
+      registeredCount += 1;
+      return {
+        dispose: async () => {
+          disposedCount += 1;
+        },
+      };
+    };
 
     const mockCtx = {
       location: { project: { id: "proj_test_1" } },
@@ -571,7 +592,8 @@ describe("opencode-cheepinfra plugin & cli", () => {
     // 9. Cleanup disposes all registrations (including cross-provider delegation & read-only frontier usage hooks)
     assert.equal(typeof cleanup, "function");
     await (cleanup as () => Promise<void>)();
-    assert.equal(disposedCount, 10);
+    assert.ok(registeredCount > 0, "expected plugin setup to register disposables");
+    assert.equal(disposedCount, registeredCount, "cleanup must dispose every registered disposable");
   });
 
   it("strips pre-existing x-cheepinfra-* headers and skips extension endpoints when sendExtensionHeaders is false", async () => {
@@ -2893,6 +2915,1131 @@ describe("opencode-cheepinfra plugin & cli", () => {
     } finally {
       customServer.closeAllConnections?.();
       await new Promise<void>((resolve) => customServer.close(() => resolve()));
+    }
+  });
+
+  it("cleans up ghost activeSwarms on mid-run throw/abort, emits terminal swarm_complete, and clears recentSwarms on dispose", async () => {
+    const tools = new Map<string, any>();
+    let rpcHandlers: Record<string, (input: any, ctx: any) => Promise<any>> = {};
+    const emittedEvents: Array<{ event: string; data: any }> = [];
+    const mockCtx = {
+      location: { project: { id: "proj_ghost" } },
+      options: { baseUrl, autoLoad: false },
+      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      rpc: {
+        register: async (_def: any, handlers: any) => {
+          rpcHandlers = handlers;
+          return {
+            events: {
+              emit: async (event: string, data: any) => {
+                emittedEvents.push({ event, data });
+              },
+            },
+            dispose: async () => {},
+          };
+        },
+      },
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        synthetic: async () => ({}),
+      },
+      tool: {
+        transform: async (cb: (editor: any) => void) => {
+          cb({ add: (t: any) => tools.set(t.name, t) });
+          return { dispose: async () => {} };
+        },
+      },
+      command: { transform: async () => ({ dispose: async () => {} }) },
+    } as unknown as Plugin.Context;
+
+    const plugin = createCheepInfraPlugin({ baseUrl, autoLoad: false });
+    const cleanup = await plugin.setup(mockCtx);
+    const rpcCallCtx = { signal: new AbortController().signal, error: {} };
+    try {
+      const swarmTool = tools.get("cheepinfra_swarm");
+      assert.ok(swarmTool);
+
+      // 1. Mid-run synchronous throw before phase="done"
+      await assert.rejects(
+        () =>
+          swarmTool.execute(
+            {
+              tasks: [
+                { id: "g1", title: "Ghost A", prompt: "inspect a" },
+                { id: "g2", title: "Ghost B", prompt: "inspect b" },
+              ],
+            },
+            {
+              sessionID: "ses_ghost_throw",
+              signal: new AbortController().signal,
+              progress: (u: any) => {
+                if (u.phase === "swarm") {
+                  throw new Error("injected progress failure");
+                }
+              },
+            },
+          ),
+        /injected progress failure/,
+      );
+
+      const afterThrow = await rpcHandlers.listActiveSwarms({}, rpcCallCtx);
+      assert.equal(afterThrow.activeSwarms.length, 0, "activeSwarms must be cleared after throw");
+      assert.equal(afterThrow.recentSwarms.length, 1, "recentSwarms must record terminated run");
+      const throwSnap = afterThrow.recentSwarms[0];
+      assert.equal(throwSnap.phase, "done");
+      assert.equal(throwSnap.activeWorkers, 0);
+      assert.equal(throwSnap.completed, 2);
+      assert.ok(
+        throwSnap.workers.every((w: any) => w.state === "error" && w.error === "Swarm terminated before completion"),
+      );
+
+      const throwCompleteEvt = emittedEvents.find(
+        (e) => e.event === "swarm_complete" && e.data?.snapshot?.runId === throwSnap.runId,
+      );
+      assert.ok(throwCompleteEvt, "Expected terminal swarm_complete event on throw");
+      assert.equal(throwCompleteEvt.data.snapshot.phase, "done");
+      assert.equal(throwCompleteEvt.data.snapshot.activeWorkers, 0);
+
+      // 2. Mid-run abort before phase="done"
+      const abortCtrl = new AbortController();
+      await assert.rejects(
+        () =>
+          swarmTool.execute(
+            {
+              tasks: [
+                { id: "a1", title: "Abort A", prompt: "inspect a" },
+                { id: "a2", title: "Abort B", prompt: "inspect b" },
+              ],
+            },
+            {
+              sessionID: "ses_ghost_abort",
+              signal: abortCtrl.signal,
+              progress: (u: any) => {
+                if (u.phase === "swarm") {
+                  abortCtrl.abort();
+                  throw new DOMException("Aborted", "AbortError");
+                }
+              },
+            },
+          ),
+        /Aborted/,
+      );
+
+      const afterAbort = await rpcHandlers.listActiveSwarms({}, rpcCallCtx);
+      assert.equal(afterAbort.activeSwarms.length, 0, "activeSwarms must be cleared after abort");
+      assert.equal(afterAbort.recentSwarms.length, 2, "recentSwarms must record aborted run");
+      const abortSnap = afterAbort.recentSwarms[0];
+      assert.equal(abortSnap.phase, "done");
+      assert.equal(abortSnap.activeWorkers, 0);
+      assert.ok(abortSnap.workers.every((w: any) => w.state === "cancelled"));
+
+      const abortCompleteEvt = emittedEvents.find(
+        (e) => e.event === "swarm_complete" && e.data?.snapshot?.runId === abortSnap.runId,
+      );
+      assert.ok(abortCompleteEvt, "Expected terminal swarm_complete event on abort");
+      assert.equal(abortCompleteEvt.data.snapshot.phase, "done");
+      assert.equal(abortCompleteEvt.data.snapshot.activeWorkers, 0);
+    } finally {
+      await (cleanup as () => Promise<void>)();
+    }
+
+    // 3. Dispose clears recentSwarms as well as activeSwarms
+    const afterDispose = await rpcHandlers.listActiveSwarms({}, rpcCallCtx);
+    assert.deepEqual(afterDispose.activeSwarms, []);
+    assert.deepEqual(afterDispose.recentSwarms, []);
+  });
+
+  it("coalesces rapid telemetry_update bursts with a 250ms trailing-edge throttle and cancels pending timers on dispose", async () => {
+    const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void; opts?: { providerID?: string } }>>();
+    const emittedEvents: Array<{ event: string; data: any }> = [];
+    const mockCtx = {
+      location: { project: { id: "proj_throttle" } },
+      options: { baseUrl, autoLoad: false },
+      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      rpc: {
+        register: async () => ({
+          events: {
+            emit: async (event: string, data: any) => {
+              emittedEvents.push({ event, data });
+            },
+          },
+          dispose: async () => {},
+        }),
+      },
+      session: {
+        hook: async (name: string, cb: any, opts?: { providerID?: string }) => {
+          const list = hooks.get(name) ?? [];
+          list.push({ cb, opts });
+          hooks.set(name, list);
+          return { dispose: async () => {} };
+        },
+        synthetic: async () => ({}),
+      },
+      tool: { transform: async () => ({ dispose: async () => {} }) },
+      command: { transform: async () => ({ dispose: async () => {} }) },
+    } as unknown as Plugin.Context;
+
+    const plugin = createCheepInfraPlugin({ baseUrl, autoLoad: false });
+    const cleanup = await plugin.setup(mockCtx);
+    const cheepResHook = hooks.get("http.response")?.find((h) => h.opts?.providerID === "cheepinfra");
+    assert.ok(cheepResHook);
+
+    const emitResponse = async (promptTokens: number) => {
+      const resIn = {
+        sessionID: "ses_throttle",
+        kind: "primary",
+        model: { providerID: "cheepinfra", id: "gemma-4-26b-a4b" },
+        request: new Request(`${baseUrl}/chat/completions`, { method: "POST" }),
+        response: new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "ok" } }],
+            usage: { prompt_tokens: promptTokens, completion_tokens: 10 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      };
+      await cheepResHook.cb(resIn);
+      await resIn.response.text();
+    };
+
+    const telemetryEvents = () => emittedEvents.filter((e) => e.event === "telemetry_update");
+
+    try {
+      // 1. First update emits immediately (elapsed >= 250ms from initial 0)
+      await emitResponse(100);
+      assert.equal(telemetryEvents().length, 1);
+      assert.equal(telemetryEvents()[0].data.telemetry.promptTokens, 100);
+
+      // 2. Rapid burst within 250ms is throttled and coalesced into one trailing emit
+      await emitResponse(200);
+      await emitResponse(300);
+      await emitResponse(400);
+      assert.equal(telemetryEvents().length, 1, "burst within 250ms must not emit immediately");
+
+      await new Promise((r) => setTimeout(r, 320));
+      assert.equal(telemetryEvents().length, 2, "trailing telemetry_update must flush after 250ms");
+      assert.equal(telemetryEvents()[1].data.telemetry.promptTokens, 1000);
+
+      // 3. Schedule another trailing timer and immediately dispose; no timer should fire after dispose
+      await new Promise((r) => setTimeout(r, 270));
+      await emitResponse(50);
+      assert.equal(telemetryEvents().length, 3);
+      await emitResponse(75);
+      assert.equal(telemetryEvents().length, 3, "second rapid emit should arm trailing timer");
+    } finally {
+      await (cleanup as () => Promise<void>)();
+    }
+
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(
+      telemetryEvents().length,
+      3,
+      "pending trailing telemetry_update timer must not fire after dispose",
+    );
+  });
+
+  it("emits pluginHookAudit on Turn-1 hooks, includes models on discoverModels refreshes, and threads rootSessionId into child swarm snapshots", async () => {
+    const hooks = new Map<string, Array<{ cb: (input: any) => Promise<void> | void; opts?: { providerID?: string } }>>();
+    const tools = new Map<string, any>();
+    const commands = new Map<string, any>();
+    const emittedEvents: Array<{ event: string; data: any }> = [];
+    let rpcHandlers: Record<string, (input: any, ctx: any) => Promise<any>> = {};
+
+    const sessionDirectory = new Map<string, { id: string; parentID?: string; agent?: string }>([
+      ["ses_parent_root", { id: "ses_parent_root", agent: "build" }],
+      ["ses_child_swarm", { id: "ses_child_swarm", parentID: "ses_parent_root", agent: "cheepinfra" }],
+    ]);
+
+    const mockCtx = {
+      location: { project: { id: "proj_live_sync" } },
+      options: { baseUrl, autoLoad: false },
+      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      rpc: {
+        register: async (_def: any, handlers: any) => {
+          rpcHandlers = handlers;
+          return {
+            events: {
+              emit: async (event: string, data: any) => {
+                emittedEvents.push({ event, data });
+              },
+            },
+            dispose: async () => {},
+          };
+        },
+      },
+      session: {
+        get: async ({ sessionID }: { sessionID: string }) => sessionDirectory.get(sessionID),
+        hook: async (name: string, cb: any, opts?: { providerID?: string }) => {
+          const list = hooks.get(name) ?? [];
+          list.push({ cb, opts });
+          hooks.set(name, list);
+          return { dispose: async () => {} };
+        },
+        synthetic: async () => ({}),
+      },
+      tool: {
+        transform: async (cb: (editor: any) => void) => {
+          cb({ add: (t: any) => tools.set(t.name, t) });
+          return { dispose: async () => {} };
+        },
+      },
+      command: {
+        transform: async (cb: (editor: any) => void) => {
+          cb({ add: (c: any) => commands.set(c.name, c) });
+          return { dispose: async () => {} };
+        },
+      },
+    } as unknown as Plugin.Context;
+
+    const plugin = createCheepInfraPlugin({ baseUrl, autoLoad: false });
+    const cleanup = await plugin.setup(mockCtx);
+    try {
+      const ctxHook = hooks.get("context")?.find((h) => h.opts?.providerID === "cheepinfra");
+      const httpReqHook = hooks.get("http.request")?.find((h) => h.opts?.providerID === "cheepinfra");
+      const httpResHook = hooks.get("http.response")?.find((h) => h.opts?.providerID === "cheepinfra");
+      assert.ok(ctxHook && httpReqHook && httpResHook);
+
+      // 1. Turn-1 context hook emits telemetry_update carrying pluginHookAudit
+      await ctxHook.cb({
+        sessionID: "ses_parent_root",
+        model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
+        system: [],
+        messages: [],
+        options: {},
+      });
+      const firstTelemetry = emittedEvents.find((e) => e.event === "telemetry_update");
+      assert.ok(firstTelemetry, "Expected telemetry_update on Turn-1 context hook");
+      assert.equal(firstTelemetry.data.pluginHookAudit.providerIdMatched, true);
+      assert.equal(firstTelemetry.data.pluginHookAudit.systemGuidanceInjected, true);
+      assert.deepEqual(firstTelemetry.data.pluginHookAudit.registeredTools, [
+        "cheepinfra_swarm",
+        "cheepinfra_models",
+      ]);
+      assert.equal(firstTelemetry.data.pluginHookAudit.delegationToolsStripped, false);
+
+      // 2. Turn-1 http.request & http.response populate reasoningEffortSent and firstTurnPromptTokens
+      const reqIn = {
+        sessionID: "ses_parent_root",
+        kind: "primary",
+        model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
+        request: new Request(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "gemma-4-26b-a4b",
+            reasoning_effort: "high",
+            messages: [{ role: "user", content: "hello" }],
+          }),
+        }),
+      };
+      await httpReqHook.cb(reqIn);
+      const resIn = {
+        sessionID: "ses_parent_root",
+        kind: "primary",
+        model: { id: "gemma-4-26b-a4b", providerID: "cheepinfra" },
+        request: reqIn.request,
+        response: new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "hi" } }],
+            usage: { prompt_tokens: 512, completion_tokens: 16 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      };
+      await httpResHook.cb(resIn);
+      await resIn.response.text();
+      await new Promise((r) => setTimeout(r, 300));
+
+      const afterTurn1 = emittedEvents.filter((e) => e.event === "telemetry_update");
+      const latestTurn1 = afterTurn1[afterTurn1.length - 1];
+      assert.equal(latestTurn1.data.pluginHookAudit.reasoningEffortSent, "high");
+      assert.equal(latestTurn1.data.pluginHookAudit.firstTurnPromptTokens, 512);
+
+      // 3. cheepinfra_models list & /cheepinfra-status refresh emit telemetry_update carrying models
+      emittedEvents.length = 0;
+      const modelsTool = tools.get("cheepinfra_models");
+      assert.ok(modelsTool);
+      await modelsTool.execute(
+        { action: "list" },
+        { sessionID: "ses_parent_root", signal: new AbortController().signal, progress: async () => {} },
+      );
+      const modelsEvt = emittedEvents.find((e) => e.event === "telemetry_update");
+      assert.ok(modelsEvt, "Expected telemetry_update from cheepinfra_models list");
+      assert.ok(Array.isArray(modelsEvt.data.models));
+      assert.equal(modelsEvt.data.models[0].id, "gemma-4-26b-a4b");
+
+      emittedEvents.length = 0;
+      await commands.get("cheepinfra-status").execute({
+        sessionID: "ses_parent_root",
+        prompt: {},
+        delivery: "queue",
+      });
+      const statusEvt = emittedEvents.find((e) => e.event === "telemetry_update");
+      assert.ok(statusEvt, "Expected telemetry_update from /cheepinfra-status");
+      assert.ok(Array.isArray(statusEvt.data.models));
+      assert.equal(statusEvt.data.models[0].id, "gemma-4-26b-a4b");
+
+      // 4. Child-session swarm threads rootSessionId into LiveSwarmSnapshot payloads
+      emittedEvents.length = 0;
+      const swarmTool = tools.get("cheepinfra_swarm");
+      assert.ok(swarmTool);
+      await swarmTool.execute(
+        {
+          tasks: [{ id: "ch1", title: "Child Subtask", prompt: "inspect child" }],
+        },
+        {
+          sessionID: "ses_child_swarm",
+          signal: new AbortController().signal,
+          progress: async () => {},
+        },
+      );
+      const swarmUpdates = emittedEvents.filter((e) => e.event === "swarm_update");
+      const swarmCompletes = emittedEvents.filter((e) => e.event === "swarm_complete");
+      assert.ok(swarmUpdates.length >= 1, "Expected swarm_update event for child swarm");
+      assert.equal(swarmCompletes.length, 1, "Expected swarm_complete event for child swarm");
+      for (const evt of [...swarmUpdates, ...swarmCompletes]) {
+        assert.equal(evt.data.snapshot.sessionId, "ses_child_swarm");
+        assert.equal(evt.data.snapshot.rootSessionId, "ses_parent_root");
+      }
+      const listed = await rpcHandlers.listActiveSwarms(
+        {},
+        { signal: new AbortController().signal, error: {} },
+      );
+      assert.equal(listed.recentSwarms[0].rootSessionId, "ses_parent_root");
+    } finally {
+      await (cleanup as () => Promise<void>)();
+    }
+  });
+
+  it("formats /cheepinfra-status auto-batch above models table, cached fallback note, 0/0 cache and empty efforts as —, and escapes markdown cells/blockquotes", async () => {
+    // 1. Unit checks for escapeMdCell & formatBlockquote
+    assert.equal(escapeMdCell("alpha | beta\ngamma\r\ndelta"), "alpha \\| beta gamma delta");
+    assert.equal(escapeMdCell("a|b\n\nc"), "a\\|b c");
+    assert.equal(
+      formatBlockquote("error: ", "first line\nsecond line\r\nthird line"),
+      "> error: first line\n> second line\n> third line",
+    );
+    assert.equal(formatBlockquote("", "single line"), "> single line");
+
+    // 2. Direct TelemetryTracker receipt: 0/0 prompt cache & empty effortLevels render as —; pipes/newlines escaped
+    const freshTelemetry = new TelemetryTracker();
+    const zeroReceipt = freshTelemetry.formatMarkdownReceipt({
+      baseUrl: "https://example.invalid/v1",
+      autoBatchLine: "- **experimental auto-batch:** enabled · target `B*=4` (default)",
+      models: [
+        {
+          id: "org/model|v1\nnext",
+          displayName: "Model V1",
+          status: "ready",
+          effortLevels: [],
+          defaultEffort: "medium",
+          contextWindow: 32768,
+          maxOutputTokens: 4096,
+          inputModalities: ["text", "image|raw\n2d"],
+          outputModalities: ["text"],
+          supportsToolCalls: true,
+          supportsParallelToolCalls: true,
+          supportsPrefixCache: true,
+          swarm: {
+            enabled: true,
+            maxParallelAgents: 4,
+            optimalBatchSizes: [1, 4],
+            supportsReasoningContent: false,
+          },
+        },
+      ],
+    });
+    assert.match(zeroReceipt, /prompt 0 \(cached —\)/);
+    assert.ok(
+      zeroReceipt.indexOf("- **experimental auto-batch:**") <
+        zeroReceipt.indexOf("| model | status |"),
+      "auto-batch bullet must appear above models table",
+    );
+    const modelRow = zeroReceipt.split("\n").find((l) => l.startsWith("| `org/model"));
+    assert.ok(modelRow, "Expected escaped model row");
+    assert.match(modelRow, /\| `org\/model\\\|v1 next` \| ready \| text, image\\\|raw 2d \| — \| 4 \|/);
+
+    // 3. End-to-end /cheepinfra-status live refresh + cached fallback + swarm 0/0 cache + multi-line error/escalation quoting
+    let failModels = false;
+    const statusServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+      if (req.method === "GET" && url.pathname === "/v1/models") {
+        if (failModels) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "temporarily unavailable" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "m-receipt-test",
+                display_name: "Receipt Model",
+                cheepinfra: {
+                  status: "ready",
+                  effort_levels: ["low", "high"],
+                  swarm: { max_parallel_agents: 4, optimal_batch_sizes: [1, 4] },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
+        const parsed = bodyText ? (JSON.parse(bodyText) as Record<string, any>) : {};
+        const lastMsg = Array.isArray(parsed.messages)
+          ? String(parsed.messages[parsed.messages.length - 1]?.content ?? "")
+          : "";
+        if (lastMsg.includes("TRIGGER_FAIL")) {
+          res.writeHead(400, { "content-type": "text/plain" });
+          res.end("upstream line one\nupstream line two");
+          return;
+        }
+        const escPayload = JSON.stringify({
+          needed: true,
+          blocking_decision: "Pick schema migration",
+          reason: "Line one reason\nLine two reason",
+          options: ["Option A", "Option B"],
+          affected_files: ["src/a.ts"],
+        });
+        const content = `Needs decision.\n\`\`\`cheepinfra-escalation\n${escPayload}\n\`\`\``;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { role: "assistant", content } }],
+            usage: { prompt_tokens: 0, completion_tokens: 8 },
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(204).end();
+    });
+    await new Promise<void>((resolve) => statusServer.listen(0, "127.0.0.1", resolve));
+    const statusUrl = `http://127.0.0.1:${(statusServer.address() as AddressInfo).port}/v1`;
+
+    try {
+      const commands = new Map<string, any>();
+      const tools = new Map<string, any>();
+      const synthetics: any[] = [];
+      const mockCtx = {
+        location: { project: { id: "proj_status_md" } },
+        options: { baseUrl: statusUrl, experimentalAutoBatchTps: true, modelCacheTtlMs: 0, maxRetries: 0 },
+        provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        session: {
+          hook: async () => ({ dispose: async () => {} }),
+          synthetic: async (payload: any) => {
+            synthetics.push(payload);
+            return {};
+          },
+        },
+        tool: {
+          transform: async (cb: (editor: any) => void) => {
+            cb({ add: (t: any) => tools.set(t.name, t) });
+            return { dispose: async () => {} };
+          },
+        },
+        command: {
+          transform: async (cb: (editor: any) => void) => {
+            cb({ add: (c: any) => commands.set(c.name, c) });
+            return { dispose: async () => {} };
+          },
+        },
+      } as unknown as Plugin.Context;
+
+      const plugin = createCheepInfraPlugin({
+        baseUrl: statusUrl,
+        experimentalAutoBatchTps: true,
+        modelCacheTtlMs: 0,
+        maxRetries: 0,
+        experiment: {
+          experimentId: "exp_md_err",
+          assignedTreatment: "flat_swarm",
+          seed: 42,
+        },
+      });
+      const cleanup = await plugin.setup(mockCtx);
+      try {
+        // Live refresh succeeds: auto-batch above table, no cached-failure note
+        await commands.get("cheepinfra-status").execute({
+          sessionID: "ses_md_1",
+          prompt: {},
+          delivery: "queue",
+        });
+        const liveReceipt = synthetics[0].text as string;
+        assert.ok(liveReceipt.includes("- **experimental auto-batch:**"));
+        assert.ok(liveReceipt.includes("| model | status |"));
+        assert.ok(
+          liveReceipt.indexOf("- **experimental auto-batch:**") <
+            liveReceipt.indexOf("| model | status |"),
+          "/cheepinfra-status must render auto-batch line above models table",
+        );
+        assert.equal(liveReceipt.includes("(cached — live refresh failed)"), false);
+
+        // Live refresh fails while cached models exist: shows cached note + cached model table
+        failModels = true;
+        await commands.get("cheepinfra-status").execute({
+          sessionID: "ses_md_1",
+          prompt: {},
+          delivery: "queue",
+        });
+        const cachedReceipt = synthetics[1].text as string;
+        assert.ok(
+          cachedReceipt.includes("(cached — live refresh failed)"),
+          "Expected cached fallback note when discoverModels fails",
+        );
+        assert.match(cachedReceipt, /`m-receipt-test`/);
+
+        // Swarm receipt: 0/0 cache -> —, pipe/newline escaped in title, multi-line error & escalation lines prefixed with >
+        const swarmTool = tools.get("cheepinfra_swarm");
+        const swarmOut = await swarmTool.execute(
+          {
+            tasks: [
+              { id: "e1", title: "Esc | Task\nRow2", prompt: "produce escalation" },
+              { id: "f1", title: "Fail | Worker", prompt: "TRIGGER_FAIL" },
+            ],
+          },
+          { sessionID: "ses_md_1", signal: new AbortController().signal, progress: async () => {} },
+        );
+        const md = swarmOut.content as string;
+        assert.equal(swarmOut.metadata.escalationNeeded, true);
+        assert.match(md, /\*\*cache hit:\*\* —/);
+        assert.ok(md.includes("#### [ok] Esc \\| Task Row2"));
+        assert.ok(md.includes("#### [error] Fail \\| Worker"));
+        const lines = md.split("\n");
+        const escIdx = lines.findIndex((l) => l.includes("Pick schema migration") && l.includes("Line one reason"));
+        assert.ok(escIdx >= 0, "Expected escalation first line");
+        assert.ok(lines[escIdx].startsWith("> - **Esc \\| Task Row2"));
+        assert.ok(lines[escIdx + 1]?.startsWith("> "), "Expected escalation second line to be blockquoted");
+        assert.ok(lines[escIdx + 1]?.includes("Line two reason"));
+
+        const errIdx = lines.findIndex((l) => l.includes("upstream line one"));
+        assert.ok(errIdx >= 0, "Expected error first line");
+        assert.ok(lines[errIdx].startsWith("> error: "));
+        assert.ok(lines[errIdx + 1]?.startsWith("> "), "Expected error second line to be blockquoted");
+        assert.ok(lines[errIdx + 1]?.includes("upstream line two"));
+      } finally {
+        await (cleanup as () => Promise<void>)();
+      }
+    } finally {
+      statusServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => statusServer.close(() => resolve()));
+    }
+  });
+
+  it("renders workspace isolation summary in wave receipt header above per-worker sections", async () => {
+    const tmpRepo = await mkdtemp(path.join(os.tmpdir(), "cheepinfra-wt-receipt-"));
+    const wtServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "m-wt-wave",
+                cheepinfra: {
+                  status: "ready",
+                  swarm: { max_parallel_agents: 4, optimal_batch_sizes: [1, 4] },
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { role: "assistant", content: "checked isolated worktree" } }],
+            usage: { prompt_tokens: 120, completion_tokens: 12 },
+          }),
+        );
+        return;
+      }
+      res.writeHead(204).end();
+    });
+    await new Promise<void>((resolve) => wtServer.listen(0, "127.0.0.1", resolve));
+    const wtUrl = `http://127.0.0.1:${(wtServer.address() as AddressInfo).port}/v1`;
+
+    try {
+      await execFileAsync("git", ["init"], { cwd: tmpRepo, windowsHide: true });
+      await execFileAsync("git", ["config", "user.email", "test@example.com"], {
+        cwd: tmpRepo,
+        windowsHide: true,
+      });
+      await execFileAsync("git", ["config", "user.name", "Test User"], {
+        cwd: tmpRepo,
+        windowsHide: true,
+      });
+      await writeFile(path.join(tmpRepo, "README.md"), "# demo\n", "utf8");
+      await execFileAsync("git", ["add", "README.md"], { cwd: tmpRepo, windowsHide: true });
+      await execFileAsync("git", ["commit", "-m", "initial"], { cwd: tmpRepo, windowsHide: true });
+
+      const tools = new Map<string, any>();
+      const mockCtx = {
+        location: { project: { id: "proj_wt_hdr" }, worktree: tmpRepo },
+        options: { baseUrl: wtUrl, autoLoad: false },
+        provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+        session: {
+          hook: async () => ({ dispose: async () => {} }),
+          synthetic: async () => ({}),
+        },
+        tool: {
+          list: async () => [
+            {
+              id: "read",
+              description: "Read file",
+              input: { type: "object", properties: { path: { type: "string" } } },
+              execute: async () => ({ content: "# demo" }),
+            },
+          ],
+          transform: async (cb: (editor: any) => void) => {
+            cb({ add: (t: any) => tools.set(t.name, t) });
+            return { dispose: async () => {} };
+          },
+        },
+        command: { transform: async () => ({ dispose: async () => {} }) },
+      } as unknown as Plugin.Context;
+
+      const plugin = createCheepInfraPlugin({ baseUrl: wtUrl, autoLoad: false });
+      const cleanup = await plugin.setup(mockCtx);
+      try {
+        const swarmTool = tools.get("cheepinfra_swarm");
+        const waveOut = await swarmTool.execute(
+          {
+            mode: "waves",
+            tool_permissions: "edit_isolated",
+            workspace_isolation: true,
+            tasks: [{ id: "wt1", title: "Audit Worktree", prompt: "inspect readme" }],
+          },
+          { sessionID: "ses_wt_hdr", signal: new AbortController().signal, progress: async () => {} },
+        );
+        const content = waveOut.content as string;
+        const isoIdx = content.indexOf("- **workspace isolation:**");
+        const workerIdx = content.indexOf("#### [ok] Audit Worktree");
+        assert.ok(isoIdx >= 0, "Expected workspace isolation summary bullet in wave receipt");
+        assert.ok(workerIdx >= 0, "Expected per-worker section in wave receipt");
+        assert.ok(
+          isoIdx < workerIdx,
+          "workspace isolation summary must appear in receipt header above per-worker sections",
+        );
+      } finally {
+        await (cleanup as () => Promise<void>)();
+      }
+    } finally {
+      wtServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => wtServer.close(() => resolve()));
+      await rm(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("CLI validates flags, rejects flag-as-value and invalid URLs/env names, warns on inapplicable flags & config conflicts, and prints per-subcommand --help", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "cheepinfra-cli-val-"));
+    const run = async (argv: string[], env: Record<string, string | undefined> = {}) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli(argv, {
+        stdout: (t) => {
+          stdout += t;
+        },
+        stderr: (t) => {
+          stderr += t;
+        },
+        env,
+      });
+      return { code, stdout, stderr };
+    };
+
+    try {
+      // 1. Missing value for trailing flag
+      const missingVal = await run(["doctor", "--base-url"]);
+      assert.equal(missingVal.code, 1);
+      assert.match(missingVal.stderr, /Missing value for --base-url/);
+
+      // 2. Flag-as-value rejection
+      const flagAsVal = await run(["doctor", "--base-url", "--api-key", "secret"]);
+      assert.equal(flagAsVal.code, 1);
+      assert.match(flagAsVal.stderr, /Missing value for --base-url: got flag "--api-key"/);
+
+      // 3. Empty flag=value rejection
+      const emptyVal = await run(["doctor", "--base-url="]);
+      assert.equal(emptyVal.code, 1);
+      assert.match(emptyVal.stderr, /Empty value for --base-url/);
+
+      // 4. Stderr warning for inapplicable subcommand flag
+      const inapplicable = await run(["doctor", "--base-url", baseUrl, "--dry-run"]);
+      assert.equal(inapplicable.code, 0);
+      assert.match(
+        inapplicable.stderr,
+        /Warning: --dry-run is not applicable to "doctor" and will be ignored\./,
+      );
+
+      // 5. Stderr warning for --config + --global conflict
+      const conflictPath = path.join(tmpDir, "conflict.json");
+      const conflict = await run(["init", "--config", conflictPath, "--global", "--dry-run"]);
+      assert.equal(conflict.code, 0);
+      assert.match(
+        conflict.stderr,
+        /Warning: --config and --global were both specified; using --config/,
+      );
+      assert.ok(conflict.stdout.includes(path.resolve(conflictPath)));
+
+      // 6. Per-subcommand --help
+      const initHelp = await run(["init", "--help"]);
+      assert.equal(initHelp.code, 0);
+      assert.match(initHelp.stdout, /opencode-cheepinfra init —/);
+      assert.match(initHelp.stdout, /--dry-run/);
+
+      const doctorHelp = await run(["doctor", "--help"]);
+      assert.equal(doctorHelp.code, 0);
+      assert.match(doctorHelp.stdout, /opencode-cheepinfra doctor —/);
+      assert.match(doctorHelp.stdout, /--api-key/);
+
+      const expRunHelp = await run(["experiment", "run", "--help"]);
+      assert.equal(expRunHelp.code, 0);
+      assert.match(expRunHelp.stdout, /opencode-cheepinfra experiment run —/);
+      assert.match(expRunHelp.stdout, /--out-dir/);
+
+      const expHelp = await run(["experiment", "--help"]);
+      assert.equal(expHelp.code, 0);
+      assert.match(expHelp.stdout, /opencode-cheepinfra experiment —/);
+
+      // 7. Invalid --base-url (non-http/https and malformed)
+      const badProto = await run(["init", "--base-url", "ftp://example.com/v1", "--dry-run"]);
+      assert.equal(badProto.code, 1);
+      assert.match(badProto.stderr, /Invalid --base-url.*protocol must be http: or https:/);
+
+      const badUrl = await run(["doctor", "--base-url", "not-a-valid-url"]);
+      assert.equal(badUrl.code, 1);
+      assert.match(badUrl.stderr, /Invalid --base-url.*expected a valid http:\/\/ or https:\/\/ URL/);
+
+      // 8. Invalid --api-key-env
+      const badEnv1 = await run(["init", "--api-key-env", "123BAD-ENV", "--dry-run"]);
+      assert.equal(badEnv1.code, 1);
+      assert.match(badEnv1.stderr, /Invalid --api-key-env/);
+
+      const badEnv2 = await run(["doctor", "--api-key-env", "BAD ENV"]);
+      assert.equal(badEnv2.code, 1);
+      assert.match(badEnv2.stderr, /Invalid --api-key-env/);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("CLI init strips UTF-8 BOM, includes path on malformed JSON, rejects malformed section types without overwriting, clears stale options, and prints Next guidance", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "cheepinfra-cli-init-"));
+    const run = async (argv: string[], env: Record<string, string | undefined> = {}) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli(argv, {
+        stdout: (t) => {
+          stdout += t;
+        },
+        stderr: (t) => {
+          stderr += t;
+        },
+        env,
+      });
+      return { code, stdout, stderr };
+    };
+
+    try {
+      // 1. UTF-8 BOM stripping + Next guidance (unset vs set env)
+      const bomPath = path.join(tmpDir, "bom.json");
+      await writeFile(bomPath, `\uFEFF${JSON.stringify({ preservedKey: "ok" })}`, "utf8");
+      const bomUnset = await run(["init", "--config", bomPath, "--base-url", baseUrl], {});
+      assert.equal(bomUnset.code, 0, bomUnset.stderr);
+      const writtenRaw = await readFile(bomPath, "utf8");
+      assert.notEqual(writtenRaw.charCodeAt(0), 0xfeff, "Written config must not contain UTF-8 BOM");
+      const bomDoc = JSON.parse(writtenRaw) as Record<string, any>;
+      assert.equal(bomDoc.preservedKey, "ok");
+      assert.match(bomUnset.stdout, /Next: set CHEEPINFRA_API_KEY in your environment/);
+
+      const bomSet = await run(["init", "--config", bomPath, "--base-url", baseUrl], {
+        CHEEPINFRA_API_KEY: "test-token",
+      });
+      assert.equal(bomSet.code, 0, bomSet.stderr);
+      assert.match(bomSet.stdout, /Next: CHEEPINFRA_API_KEY is set; run `opencode-cheepinfra doctor/);
+
+      // 2. Malformed JSON includes file path in error
+      const badJsonPath = path.join(tmpDir, "malformed.json");
+      await writeFile(badJsonPath, "{ not valid json", "utf8");
+      const badJson = await run(["init", "--config", badJsonPath, "--base-url", baseUrl]);
+      assert.equal(badJson.code, 1);
+      assert.ok(badJson.stderr.includes(path.resolve(badJsonPath)));
+      assert.match(badJson.stderr, /not valid JSON/);
+
+      // 3. Rejects malformed section types instead of silently overwriting
+      const badPluginsPath = path.join(tmpDir, "bad-plugins.json");
+      const badPluginsRaw = JSON.stringify({ plugins: "not-an-array" });
+      await writeFile(badPluginsPath, badPluginsRaw, "utf8");
+      const badPlugins = await run(["init", "--config", badPluginsPath]);
+      assert.equal(badPlugins.code, 1);
+      assert.ok(badPlugins.stderr.includes(path.resolve(badPluginsPath)));
+      assert.match(badPlugins.stderr, /invalid "plugins" section: expected a JSON array/);
+      assert.equal(await readFile(badPluginsPath, "utf8"), badPluginsRaw);
+
+      const badProviderPath = path.join(tmpDir, "bad-provider.json");
+      const badProviderRaw = JSON.stringify({ provider: ["not-an-object"] });
+      await writeFile(badProviderPath, badProviderRaw, "utf8");
+      const badProvider = await run(["init", "--config", badProviderPath]);
+      assert.equal(badProvider.code, 1);
+      assert.ok(badProvider.stderr.includes(path.resolve(badProviderPath)));
+      assert.match(badProvider.stderr, /invalid "provider" section: expected a JSON object/);
+      assert.equal(await readFile(badProviderPath, "utf8"), badProviderRaw);
+
+      // 4. Clears stale options when reverting to defaults
+      const revertPath = path.join(tmpDir, "revert.json");
+      const customInit = await run([
+        "init",
+        "--config",
+        revertPath,
+        "--base-url",
+        baseUrl,
+        "--api-key-env",
+        "CUSTOM_API_KEY",
+        "--experimental-auto-batch-tps",
+      ]);
+      assert.equal(customInit.code, 0, customInit.stderr);
+      const customDoc = JSON.parse(await readFile(revertPath, "utf8")) as Record<string, any>;
+      assert.deepEqual(customDoc.plugins[0], {
+        package: "opencode-cheepinfra",
+        options: {
+          baseUrl,
+          apiKeyEnv: "CUSTOM_API_KEY",
+          experimentalAutoBatchTps: true,
+        },
+      });
+
+      const defaultInit = await run(["init", "--config", revertPath]);
+      assert.equal(defaultInit.code, 0, defaultInit.stderr);
+      const defaultDoc = JSON.parse(await readFile(revertPath, "utf8")) as Record<string, any>;
+      assert.equal(defaultDoc.plugins[0], "opencode-cheepinfra");
+      assert.deepEqual(defaultDoc.providers.cheepinfra.env, ["CHEEPINFRA_API_KEY"]);
+      assert.equal(defaultDoc.providers.cheepinfra.settings.baseURL, "https://api.cheepinfra.com/v1");
+
+      // 5. Re-running init clears only CLI-managed options while preserving unmanaged user options
+      const preservePath = path.join(tmpDir, "preserve-unmanaged.json");
+      await writeFile(
+        preservePath,
+        JSON.stringify(
+          {
+            plugins: [
+              {
+                package: "opencode-cheepinfra",
+                options: {
+                  baseUrl,
+                  apiKeyEnv: "CUSTOM_API_KEY",
+                  experimentalAutoBatchTps: true,
+                  defaultEffort: "high",
+                  requestTimeoutMs: 45_000,
+                  experiment: { experimentId: "exp_keep" },
+                },
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      const preservedInit = await run(["init", "--config", preservePath]);
+      assert.equal(preservedInit.code, 0, preservedInit.stderr);
+      const preservedDoc = JSON.parse(await readFile(preservePath, "utf8")) as Record<string, any>;
+      assert.deepEqual(preservedDoc.plugins[0], {
+        package: "opencode-cheepinfra",
+        options: {
+          defaultEffort: "high",
+          requestTimeoutMs: 45_000,
+          experiment: { experimentId: "exp_keep" },
+        },
+      });
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("CLI doctor prints stderr progress and troubleshooting checklist on failure, experiment validate handles missing files & blank JSONL lines, and experiment run/multiplex handle export failures", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "cheepinfra-cli-diag-"));
+    const failServer = http.createServer((_req, res) => {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "service down" }));
+    });
+    await new Promise<void>((resolve) => failServer.listen(0, "127.0.0.1", resolve));
+    const failUrl = `http://127.0.0.1:${(failServer.address() as AddressInfo).port}/v1`;
+
+    const run = async (argv: string[], env: Record<string, string | undefined> = {}) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli(argv, {
+        stdout: (t) => {
+          stdout += t;
+        },
+        stderr: (t) => {
+          stderr += t;
+        },
+        env,
+      });
+      return { code, stdout, stderr };
+    };
+
+    try {
+      // 1. doctor stderr progress + actionable checklist on failure
+      const docOk = await run(["doctor", "--base-url", baseUrl]);
+      assert.equal(docOk.code, 0);
+      assert.match(docOk.stderr, new RegExp(`Checking cheepinfra endpoint ${baseUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.\\.\\.`));
+
+      const docFail = await run(["doctor", "--base-url", failUrl]);
+      assert.equal(docFail.code, 1);
+      assert.match(docFail.stderr, /Checking cheepinfra endpoint/);
+      assert.match(docFail.stderr, /cheepinfra doctor: failed/);
+      assert.match(docFail.stderr, /Troubleshooting checklist:/);
+      assert.match(docFail.stderr, /Set CHEEPINFRA_API_KEY in your environment/);
+      assert.match(docFail.stderr, /Verify --base-url/);
+      assert.match(docFail.stderr, /GET .*\/models responds/);
+
+      const docBadEnvUrl = await run(["doctor"], { CHEEPINFRA_BASE_URL: "not-a-valid-url" });
+      assert.equal(docBadEnvUrl.code, 1);
+      assert.match(docBadEnvUrl.stderr, /Checking cheepinfra endpoint not-a-valid-url/);
+      assert.match(docBadEnvUrl.stderr, /cheepinfra doctor: failed/);
+      assert.match(docBadEnvUrl.stderr, /Invalid CHEEPINFRA_BASE_URL/);
+      assert.match(docBadEnvUrl.stderr, /Troubleshooting checklist:/);
+
+      // 2. experiment validate returns valid JSON on missing files
+      const missingReceipt = path.join(tmpDir, "does-not-exist-receipt.json");
+      const missingEvents = path.join(tmpDir, "does-not-exist-events.jsonl");
+      const missingVal = await run([
+        "experiment",
+        "validate",
+        "--receipt",
+        missingReceipt,
+        "--events",
+        missingEvents,
+      ]);
+      assert.equal(missingVal.code, 1);
+      const missingJson = JSON.parse(missingVal.stdout) as {
+        valid: boolean;
+        eventLinesChecked: number;
+        errors: string[];
+      };
+      assert.equal(missingJson.valid, false);
+      assert.equal(missingJson.eventLinesChecked, 0);
+      assert.ok(missingJson.errors.some((e) => e.startsWith("receipt:")));
+      assert.ok(missingJson.errors.some((e) => e.startsWith("events:")));
+
+      // 3. experiment validate reports real 1-based line numbers past blank JSONL lines
+      const dummyReceiptPath = path.join(tmpDir, "receipt.json");
+      await writeFile(dummyReceiptPath, JSON.stringify({}), "utf8");
+      const blankEventsPath = path.join(tmpDir, "events-with-blanks.jsonl");
+      await writeFile(blankEventsPath, "\n   \n\n{not-json\n", "utf8");
+      const lineNumVal = await run([
+        "experiment",
+        "validate",
+        "--receipt",
+        dummyReceiptPath,
+        "--events",
+        blankEventsPath,
+      ]);
+      assert.equal(lineNumVal.code, 1);
+      const lineNumJson = JSON.parse(lineNumVal.stdout) as {
+        valid: boolean;
+        eventLinesChecked: number;
+        errors: string[];
+      };
+      assert.equal(lineNumJson.valid, false);
+      assert.equal(lineNumJson.eventLinesChecked, 1);
+      assert.ok(
+        lineNumJson.errors.some((e) => e.startsWith("events[4]:")),
+        `Expected error referencing 1-based line 4, got: ${JSON.stringify(lineNumJson.errors)}`,
+      );
+
+      // 4. experiment run catches --out-dir export failure, prints JSON summary with exportError, exits non-zero
+      const blockingOutDir = path.join(tmpDir, "not-a-directory");
+      await writeFile(blockingOutDir, "file blocking mkdir", "utf8");
+
+      const runSpecPath = path.join(tmpDir, "exp-run-spec.json");
+      await writeFile(
+        runSpecPath,
+        JSON.stringify({
+          experiment: {
+            experimentId: "exp_cli_export_fail",
+            assignedTreatment: "flat_swarm",
+          },
+          model: "gemma-4-26b-a4b",
+          tasks: [{ id: "t1", title: "Task 1", prompt: "hello" }],
+        }),
+        "utf8",
+      );
+      const expRunRes = await run([
+        "experiment",
+        "run",
+        "--config",
+        runSpecPath,
+        "--base-url",
+        baseUrl,
+        "--out-dir",
+        blockingOutDir,
+      ]);
+      assert.equal(expRunRes.code, 1);
+      assert.match(expRunRes.stderr, /Warning: failed to export results/);
+      const expRunSummary = JSON.parse(expRunRes.stdout) as Record<string, any>;
+      assert.equal(expRunSummary.experimentId, "exp_cli_export_fail");
+      assert.equal(expRunSummary.completedCount, 1);
+      assert.equal(typeof expRunSummary.exportError, "string");
+      assert.ok(expRunSummary.exportError.length > 0);
+
+      // 5. experiment multiplex catches --out-dir export failure, prints JSON summary with exportError, exits non-zero
+      const mpxSpecPath = path.join(tmpDir, "exp-mpx-spec.json");
+      await writeFile(
+        mpxSpecPath,
+        JSON.stringify({
+          cohortId: "cohort_cli_export_fail",
+          equalCapacityArm: "1x1",
+          baseSpec: {
+            experiment: {
+              experimentId: "exp_mpx_export_fail",
+              assignedTreatment: "single_agent",
+            },
+            model: "gemma-4-26b-a4b",
+            tasks: [{ id: "m1", title: "Multiplex Task", prompt: "hello" }],
+          },
+        }),
+        "utf8",
+      );
+      const expMpxRes = await run([
+        "experiment",
+        "multiplex",
+        "--spec",
+        mpxSpecPath,
+        "--base-url",
+        baseUrl,
+        "--out-dir",
+        blockingOutDir,
+      ]);
+      assert.equal(expMpxRes.code, 1);
+      assert.match(expMpxRes.stderr, /Warning: failed to export multiplex results/);
+      const expMpxSummary = JSON.parse(expMpxRes.stdout) as Record<string, any>;
+      assert.equal(expMpxSummary.cohortId, "cohort_cli_export_fail");
+      assert.equal(expMpxSummary.customers[0].completedCount, 1);
+      assert.equal(typeof expMpxSummary.exportError, "string");
+      assert.ok(expMpxSummary.exportError.length > 0);
+    } finally {
+      failServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => failServer.close(() => resolve()));
+      await rm(tmpDir, { recursive: true, force: true });
     }
   });
 });
