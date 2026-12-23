@@ -69,6 +69,7 @@ export interface LiveSwarmSnapshot {
   runId: string;
   swarmId: string;
   sessionId?: string;
+  rootSessionId?: string;
   model: string;
   mode: "single_shot" | "waves";
   executionPath: "runParallelSwarm" | "runSwarmWaves";
