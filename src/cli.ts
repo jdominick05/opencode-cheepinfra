@@ -423,15 +423,17 @@ async function writeFileAtomic(targetPath: string, content: string): Promise<voi
   }
 }
 
+const MANAGED_PLUGIN_OPTION_KEYS = [
+  "baseUrl",
+  "apiKeyEnv",
+  "experimentalAutoBatchTps",
+] as const;
+
 function mergePluginEntry(
   plugins: unknown[],
   options?: { baseUrl?: string; apiKeyEnv?: string; experimentalAutoBatchTps?: boolean },
 ): unknown[] {
   const list = [...plugins];
-  const hasCustomOpts =
-    (options?.baseUrl && options.baseUrl !== DEFAULT_BASE_URL) ||
-    (options?.apiKeyEnv && options.apiKeyEnv !== DEFAULT_API_KEY_ENV) ||
-    Boolean(options?.experimentalAutoBatchTps);
   const desiredOptions: Record<string, unknown> = {
     ...(options?.baseUrl && options.baseUrl !== DEFAULT_BASE_URL
       ? { baseUrl: options.baseUrl }
@@ -441,12 +443,6 @@ function mergePluginEntry(
       : {}),
     ...(options?.experimentalAutoBatchTps ? { experimentalAutoBatchTps: true } : {}),
   };
-  const desiredEntry = hasCustomOpts
-    ? {
-        package: PLUGIN_PACKAGE,
-        options: desiredOptions,
-      }
-    : PLUGIN_PACKAGE;
 
   const existingIdx = list.findIndex((item) => {
     if (typeof item === "string") return item === PLUGIN_PACKAGE;
@@ -457,8 +453,37 @@ function mergePluginEntry(
   });
 
   if (existingIdx >= 0) {
-    list[existingIdx] = desiredEntry;
+    const prev = list[existingIdx];
+    const prevObj = isPlainObject(prev) ? prev : undefined;
+    const prevOpts = prevObj && isPlainObject(prevObj.options) ? prevObj.options : undefined;
+    const mergedOptions: Record<string, unknown> = prevOpts ? { ...prevOpts } : {};
+    for (const key of MANAGED_PLUGIN_OPTION_KEYS) {
+      delete mergedOptions[key];
+    }
+    Object.assign(mergedOptions, desiredOptions);
+
+    if (Object.keys(mergedOptions).length > 0) {
+      list[existingIdx] = {
+        ...(prevObj ?? {}),
+        package: PLUGIN_PACKAGE,
+        options: mergedOptions,
+      };
+    } else if (prevObj) {
+      const rest: Record<string, unknown> = { ...prevObj };
+      delete rest.options;
+      const otherKeys = Object.keys(rest).filter((k) => k !== "package");
+      list[existingIdx] = otherKeys.length > 0 ? { ...rest, package: PLUGIN_PACKAGE } : PLUGIN_PACKAGE;
+    } else {
+      list[existingIdx] = PLUGIN_PACKAGE;
+    }
   } else {
+    const desiredEntry =
+      Object.keys(desiredOptions).length > 0
+        ? {
+            package: PLUGIN_PACKAGE,
+            options: desiredOptions,
+          }
+        : PLUGIN_PACKAGE;
     list.push(desiredEntry);
   }
   return list;
@@ -675,12 +700,12 @@ async function runDoctor(args: ParsedArgs, io: CliIo): Promise<number> {
     },
     io.env,
   );
-  validateBaseUrl(cfg.baseUrl, validatedBaseUrl ? "--base-url" : "CHEEPINFRA_BASE_URL");
 
-  const client = new CheepInfraClient(cfg);
   io.stderr(`Checking cheepinfra endpoint ${cfg.baseUrl}...\n`);
 
   try {
+    validateBaseUrl(cfg.baseUrl, validatedBaseUrl ? "--base-url" : "CHEEPINFRA_BASE_URL");
+    const client = new CheepInfraClient(cfg);
     const models = await client.discoverModels({ force: true });
     io.stdout(`cheepinfra doctor: ok\n`);
     io.stdout(`endpoint: ${cfg.baseUrl}\n`);

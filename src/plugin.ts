@@ -995,6 +995,10 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
       let lastTelemetryEmitMs = 0;
       let telemetryThrottleTimer: ReturnType<typeof setTimeout> | undefined;
       let pendingTelemetryIncludeModels = false;
+      let inFlightStatusDiscover: Promise<void> | undefined;
+      let lastStatusDiscoverAttemptMs = 0;
+      const GET_STATUS_DISCOVER_TIMEOUT_MS = 2_500;
+      const GET_STATUS_DISCOVER_COOLDOWN_MS = 10_000;
 
       const emitRpcSafe = (event: string, data: Record<string, unknown>): void => {
         if (!rpcEmit || disposed) return;
@@ -1271,13 +1275,52 @@ export function createCheepInfraPlugin(overrides?: Partial<CheepInfraPluginConfi
           const rpcReg = await ctx.rpc.register(cheepinfraRpc, {
             getStatus: async (_input, rpcCtx) => {
               let models = client.getCachedModels();
-              if (models.length === 0) {
-                const discovered = await client
-                  .discoverModels({ signal: rpcCtx?.signal })
-                  .catch(() => []);
-                if (discovered.length > 0) {
-                  models = discovered;
-                  emitTelemetryUpdate(false, { includeModels: true });
+              if (models.length === 0 && !disposed) {
+                const now = Date.now();
+                if (
+                  !inFlightStatusDiscover &&
+                  now - lastStatusDiscoverAttemptMs >= GET_STATUS_DISCOVER_COOLDOWN_MS
+                ) {
+                  lastStatusDiscoverAttemptMs = now;
+                  const discoverController = new AbortController();
+                  const onDisposeAbort = () => discoverController.abort();
+                  eventController.signal.addEventListener("abort", onDisposeAbort, { once: true });
+                  const timeoutHandle = setTimeout(
+                    () => discoverController.abort(),
+                    GET_STATUS_DISCOVER_TIMEOUT_MS,
+                  );
+                  timeoutHandle.unref?.();
+                  inFlightStatusDiscover = client
+                    .discoverModels({ signal: discoverController.signal })
+                    .then((discovered) => {
+                      if (!disposed && discovered.length > 0) {
+                        emitTelemetryUpdate(false, { includeModels: true });
+                      }
+                    })
+                    .catch(() => undefined)
+                    .finally(() => {
+                      clearTimeout(timeoutHandle);
+                      eventController.signal.removeEventListener("abort", onDisposeAbort);
+                      inFlightStatusDiscover = undefined;
+                    });
+                }
+                if (inFlightStatusDiscover) {
+                  const activeDiscover = inFlightStatusDiscover;
+                  if (rpcCtx?.signal) {
+                    if (!rpcCtx.signal.aborted) {
+                      await new Promise<void>((resolve) => {
+                        const onRpcAbort = () => resolve();
+                        rpcCtx.signal!.addEventListener("abort", onRpcAbort, { once: true });
+                        void activeDiscover.finally(() => {
+                          rpcCtx.signal!.removeEventListener("abort", onRpcAbort);
+                          resolve();
+                        });
+                      });
+                    }
+                  } else {
+                    await activeDiscover;
+                  }
+                  models = client.getCachedModels();
                 }
               }
               const autoBatch = buildAutoBatchSummary();

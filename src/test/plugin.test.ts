@@ -3830,6 +3830,43 @@ describe("opencode-cheepinfra plugin & cli", () => {
       assert.equal(defaultDoc.plugins[0], "opencode-cheepinfra");
       assert.deepEqual(defaultDoc.providers.cheepinfra.env, ["CHEEPINFRA_API_KEY"]);
       assert.equal(defaultDoc.providers.cheepinfra.settings.baseURL, "https://api.cheepinfra.com/v1");
+
+      // 5. Re-running init clears only CLI-managed options while preserving unmanaged user options
+      const preservePath = path.join(tmpDir, "preserve-unmanaged.json");
+      await writeFile(
+        preservePath,
+        JSON.stringify(
+          {
+            plugins: [
+              {
+                package: "opencode-cheepinfra",
+                options: {
+                  baseUrl,
+                  apiKeyEnv: "CUSTOM_API_KEY",
+                  experimentalAutoBatchTps: true,
+                  defaultEffort: "high",
+                  requestTimeoutMs: 45_000,
+                  experiment: { experimentId: "exp_keep" },
+                },
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      const preservedInit = await run(["init", "--config", preservePath]);
+      assert.equal(preservedInit.code, 0, preservedInit.stderr);
+      const preservedDoc = JSON.parse(await readFile(preservePath, "utf8")) as Record<string, any>;
+      assert.deepEqual(preservedDoc.plugins[0], {
+        package: "opencode-cheepinfra",
+        options: {
+          defaultEffort: "high",
+          requestTimeoutMs: 45_000,
+          experiment: { experimentId: "exp_keep" },
+        },
+      });
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
@@ -3873,6 +3910,13 @@ describe("opencode-cheepinfra plugin & cli", () => {
       assert.match(docFail.stderr, /Set CHEEPINFRA_API_KEY in your environment/);
       assert.match(docFail.stderr, /Verify --base-url/);
       assert.match(docFail.stderr, /GET .*\/models responds/);
+
+      const docBadEnvUrl = await run(["doctor"], { CHEEPINFRA_BASE_URL: "not-a-valid-url" });
+      assert.equal(docBadEnvUrl.code, 1);
+      assert.match(docBadEnvUrl.stderr, /Checking cheepinfra endpoint not-a-valid-url/);
+      assert.match(docBadEnvUrl.stderr, /cheepinfra doctor: failed/);
+      assert.match(docBadEnvUrl.stderr, /Invalid CHEEPINFRA_BASE_URL/);
+      assert.match(docBadEnvUrl.stderr, /Troubleshooting checklist:/);
 
       // 2. experiment validate returns valid JSON on missing files
       const missingReceipt = path.join(tmpDir, "does-not-exist-receipt.json");
